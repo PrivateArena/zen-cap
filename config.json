@@ -25,7 +25,8 @@
     "window_class_grab": "Shift-F4",
     "color_picker": "Shift-F5",
     "snippet_cycle_mode": "Mod4-w",
-    "cycle_task_profile": "Control-Mod1-w"
+    "cycle_task_profile": "Control-Mod1-w",
+    "record_automation": "Control-Shift-m"
   },
   "snippet_picker": {
     "width": 850,
@@ -35,7 +36,10 @@
   },
   "ocr_address": "http://localhost:8765",
   "api_address": "localhost:4444",
-  "ocr_language": "ko-paddle",
+  "deny_api_input": false,
+  "api_max_run_duration_seconds": 60,
+  "api_max_inline_bytes": 8388608,
+  "ocr_language": "en-paddle",
   "ocr_languages": [
     "en-paddle",
     "ja-paddle",
