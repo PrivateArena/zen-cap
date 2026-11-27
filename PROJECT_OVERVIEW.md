@@ -26,7 +26,7 @@ zen-cap/
 ├── cli.go                   CLI flag parsing + usage
 ├── api.go                   HTTP API server (config, screenshot, collaborate)
 ├── service.go               Hotkey service loop + dispatch table
-├── service_*.go             7 files: capture, ocr, recording, picker, misc loops
+├── service_*.go             8 files: capture, ocr, recording, picker, misc, delay loops
 ├── record.go                Recording mode handler
 ├── screenshot.go            Screenshot mode handler
 ├── helpers.go               Shared helpers (screen/window info, clipboard actions)
@@ -66,12 +66,15 @@ zen-cap/
 | `service_recording.go` | Recording loops: fullscreen, region, window, audio-only, annotate toggle | ~399 | `runRecordMarkFullscreenLoop(ch)`, `runRecordMarkRegionLoop(ch)`, `runRecordAnnotateLoop(ch)` |
 | `service_picker.go` | Window class grab + color picker loops | ~108 | `runWindowClassGrabLoop(ch)`, `runColorPickerLoop(ch)` |
 | `service_misc.go` | Signal handler, snippet cycle, task profile cycle loops | ~112 | `runSignalHandler(sigChan, ch)`, `runSnippetCycleModeLoop(ch)`, `runTaskProfileCycleLoop(ch)` |
+| `service_delay.go` | Delayed-capture countdown: cycle hotkey loop, armed-delay state, per-kind cancel | ~120 | `runDelayedCycleLoop(ch)`, `captureDelay() time.Duration`, `armCapture(kind, afterPick) (context.Context, func(), bool)` |
 | `record.go` | Recording mode: starts recorder, manages output | ~149 | `handleRecord() error` |
 | `screenshot.go` | Screenshot mode: capture + pipeline | ~143 | `handleScreenshot() error` |
 | `helpers.go` | Screen/window info, clipboard action processing, notifications | ~172 | `processClipboardAction(img, path, action, cfg)`, `sendNotification(title, message)`, `listScreens()` |
 | `banner.go` | Hotkey banner print | ~44 | `printHotkeyBanner(cfg *Config)` |
 | `pkg/config/config.go` | YAML config: load/save, default profiles, transform rules, notification | ~923 | `LoadConfig() (*Config, string, error)`, `DefaultConfig() *Config`, `SaveConfig(cfg, path) error` |
-| `pkg/capture/capture.go` | Screen capture implementation via X11 | ~136 | `captureScreenImpl(cfg CaptureConfig) (image.Image, error)`, `SavePNG(img, path) error` |
+| `pkg/capture/capture.go` | Screen capture implementation via X11, delayed grab semantics | ~180 | `captureScreenImpl(cfg CaptureConfig) (image.Image, error)`, `SavePNG(img, path) error`, `struct Selection` |
+| `pkg/capture/delay.go` | Countdown wait, post-selection re-grab, doodle re-composite | ~170 | `waitDelay(cfg) error`, `recaptureSelected(cfg, sel) (image.Image, error)`, `overlayAnnotations(img, sel)` |
+| `pkg/capture/countdown.go` | Click-through "CAPTURE IN Ns" overlay box | ~95 | `newCountdownOSD(initial, cx, cy) *countdownOSD`, `(c) set(remaining)`, `(c) close()` |
 | `pkg/capture/region.go` | Interactive region selection with X11 overlay | ~714 | `InteractiveSelectRegionExt(fullImg, outClipboardAction, outX, outY, outW, outH) (image.Image, error)` |
 | `pkg/capture/window.go` | Interactive window selection + OCR overlay window | ~893 | `InteractiveSelectWindowExt(fullImg, outClipboardAction, outX, outY, outW, outH, outWinID) (image.Image, error)` |
 | `pkg/capture/color_picker.go` | Interactive color picker with loupe | ~501 | `InteractiveColorPicker(fullImg, formatStr) (string, error)` |
@@ -171,6 +174,7 @@ zen-cap/
 | Add a new hotkey-triggered mode | `service.go` (handleService switch + channel dispatch), `service_channels.go` (add channel), new `service_*.go` loop |
 | Add a new pipeline task | `pkg/pipeline/pipeline.go` (registry), `pkg/config/config.go` (TaskProfile), new file in `pkg/pipeline/` |
 | Modify region/window selection interaction | `pkg/capture/region.go` (state machine), `pkg/capture/window.go` (window highlight) |
+| Change delayed capture / the countdown | `service_delay.go` (cycle + cancel), `pkg/capture/delay.go` (wait + re-grab), `pkg/capture/countdown.go` (overlay) |
 | Add a new target backend | `pkg/target/target.go` (interface + factory), new `pkg/target/<name>.go` |
 | Change OCR behavior | `pkg/capture/ocr.go` (server comms), `pkg/automation/finder.go` (FindText) |
 | Add smart snippet type | `pkg/snippet/smart.go` (SmartState + smartType enum), new `pkg/snippet/smart_<name>.go` |

@@ -17,6 +17,12 @@ import (
 func (s *serviceState) runOCRScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("fullscreen ocr", false)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -25,8 +31,13 @@ func (s *serviceState) runOCRScreenshotLoop(ch <-chan struct{}) {
 				Display: "",
 				X:       -1,
 				Y:       -1,
+				Delay:   s.captureDelay(),
+				Ctx:     ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing fullscreen for OCR: %v\n", err)
 				return
@@ -43,6 +54,12 @@ func (s *serviceState) runOCRScreenshotLoop(ch <-chan struct{}) {
 func (s *serviceState) runOCRRegionScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("region ocr", true)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -59,8 +76,13 @@ func (s *serviceState) runOCRRegionScreenshotLoop(ch <-chan struct{}) {
 				OutY:            &chosenY,
 				OutWidth:        &chosenW,
 				OutHeight:       &chosenH,
+				Delay:           s.captureDelay(),
+				Ctx:             ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing region for OCR: %v\n", err)
 				return
@@ -80,6 +102,12 @@ func (s *serviceState) runOCRRegionScreenshotLoop(ch <-chan struct{}) {
 func (s *serviceState) runOCRWindowScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("window ocr", true)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -97,8 +125,13 @@ func (s *serviceState) runOCRWindowScreenshotLoop(ch <-chan struct{}) {
 				OutY:            &chosenY,
 				OutWidth:        &chosenW,
 				OutHeight:       &chosenH,
+				Delay:           s.captureDelay(),
+				Ctx:             ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing window for OCR: %v\n", err)
 				return

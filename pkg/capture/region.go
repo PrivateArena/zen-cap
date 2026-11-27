@@ -57,10 +57,18 @@ func InteractiveSelectRegion(fullImg image.Image) (image.Image, error) {
 // It also allows the user to draw annotations/doodles using the Right Mouse Button before selecting.
 // It populates outClipboardAction if a dynamic shortcut was pressed.
 func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string, outX, outY, outW, outH *int) (image.Image, error) {
+	img, _, err := interactiveSelectRegion(fullImg, outClipboardAction, outX, outY, outW, outH)
+	return img, err
+}
+
+// interactiveSelectRegion is InteractiveSelectRegionExt plus the committed doodle
+// layer, returned in full-screen (root) coordinates so a caller that re-grabs the
+// region later (delayed capture) can composite the doodles back onto live pixels.
+func interactiveSelectRegion(fullImg image.Image, outClipboardAction *string, outX, outY, outW, outH *int) (image.Image, *image.RGBA, error) {
 	// Connect to X server
 	xu, err := xgbutil.NewConn()
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to X server: %w", err)
+		return nil, nil, fmt.Errorf("failed to connect to X server: %w", err)
 	}
 	defer xu.Conn().Close()
 
@@ -77,7 +85,7 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 	// Create window ID
 	winID, err := xproto.NewWindowId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create window ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create window ID: %w", err)
 	}
 	TestHookWindowID = uint32(winID)
 
@@ -103,7 +111,7 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		[]uint32{overrideRedirect, eventMask},
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create fullscreen window: %w", err)
+		return nil, nil, fmt.Errorf("failed to create fullscreen window: %w", err)
 	}
 
 	// Make sure window is destroyed on function exit if we error out
@@ -117,7 +125,7 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 	// Setup Graphics Context (GC) for drawing
 	gcID, err := xproto.NewGcontextId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create GC ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create GC ID: %w", err)
 	}
 	err = xproto.CreateGCChecked(
 		xu.Conn(),
@@ -127,13 +135,13 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		nil,
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create GC: %w", err)
+		return nil, nil, fmt.Errorf("failed to create GC: %w", err)
 	}
 
 	// Create a background Pixmap to store the full screen screenshot
 	bgPixmapID, err := xproto.NewPixmapId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create background pixmap ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create background pixmap ID: %w", err)
 	}
 	err = xproto.CreatePixmapChecked(
 		xu.Conn(),
@@ -144,14 +152,14 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		uint16(screenHeight),
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create background pixmap: %w", err)
+		return nil, nil, fmt.Errorf("failed to create background pixmap: %w", err)
 	}
 	defer xproto.FreePixmap(xu.Conn(), bgPixmapID)
 
 	// Create a buffer Pixmap for double-buffering (flicker-free drawing)
 	bufPixmapID, err := xproto.NewPixmapId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create buffer pixmap ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create buffer pixmap ID: %w", err)
 	}
 	err = xproto.CreatePixmapChecked(
 		xu.Conn(),
@@ -162,7 +170,7 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		uint16(screenHeight),
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create buffer pixmap: %w", err)
+		return nil, nil, fmt.Errorf("failed to create buffer pixmap: %w", err)
 	}
 	defer xproto.FreePixmap(xu.Conn(), bufPixmapID)
 
@@ -172,13 +180,13 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 	// Upload background image to bgPixmap in chunks to avoid MaxRequestBytes limits
 	err = uploadImageChunked(xu, xproto.Drawable(bgPixmapID), gcID, screen.RootDepth, screenWidth, screenHeight, bgraData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to upload screenshot to X server: %w", err)
+		return nil, nil, fmt.Errorf("failed to upload screenshot to X server: %w", err)
 	}
 
 	// Create a premium neon-cyan GC for drawing selection borders
 	cyanGCID, err := xproto.NewGcontextId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create cyan GC ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create cyan GC ID: %w", err)
 	}
 	var fgColor uint32 = 0x00f0ff // Neon cyan
 	var lineWidth uint32 = 2
@@ -190,14 +198,14 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		[]uint32{fgColor, lineWidth},
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create cyan GC: %w", err)
+		return nil, nil, fmt.Errorf("failed to create cyan GC: %w", err)
 	}
 	defer xproto.FreeGC(xu.Conn(), cyanGCID)
 
 	// Create a premium neon-pink GC for drawing doodles/annotations
 	pinkGCID, err := xproto.NewGcontextId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create pink GC ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create pink GC ID: %w", err)
 	}
 	var pinkColor uint32 = 0xff007f // Neon pink
 	var brushThickness uint32 = 4
@@ -209,36 +217,36 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		[]uint32{pinkColor, brushThickness, uint32(xproto.LineStyleSolid), uint32(xproto.CapStyleRound), uint32(xproto.JoinStyleRound)},
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create pink GC: %w", err)
+		return nil, nil, fmt.Errorf("failed to create pink GC: %w", err)
 	}
 	defer xproto.FreeGC(xu.Conn(), pinkGCID)
 
 	// Create a gray translucent overlay GC for unselected areas
 	overlayGCID, err := xproto.NewGcontextId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create overlay GC ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create overlay GC ID: %w", err)
 	}
 	// We use black with a stipple/dither pattern for 100% fallback compatibility on any depth.
 	// We'll create a 50% stipple pixmap (alternating pixels) to darken the unselected parts.
 	stipplePixmapID, err := xproto.NewPixmapId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create stipple pixmap ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create stipple pixmap ID: %w", err)
 	}
 	// Stipple needs to be depth 1 (bitmap)
 	err = xproto.CreatePixmapChecked(xu.Conn(), 1, stipplePixmapID, xproto.Drawable(winID), 2, 2).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create stipple pixmap: %w", err)
+		return nil, nil, fmt.Errorf("failed to create stipple pixmap: %w", err)
 	}
 	defer xproto.FreePixmap(xu.Conn(), stipplePixmapID)
 
 	// Create a depth-1 GC to draw on the stipple pixmap
 	bitmapGCID, err := xproto.NewGcontextId(xu.Conn())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create bitmap GC ID: %w", err)
+		return nil, nil, fmt.Errorf("failed to create bitmap GC ID: %w", err)
 	}
 	err = xproto.CreateGCChecked(xu.Conn(), bitmapGCID, xproto.Drawable(stipplePixmapID), 0, nil).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create bitmap GC: %w", err)
+		return nil, nil, fmt.Errorf("failed to create bitmap GC: %w", err)
 	}
 	defer xproto.FreeGC(xu.Conn(), bitmapGCID)
 
@@ -257,14 +265,14 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 		[]uint32{0x000000, uint32(xproto.FillStyleStippled), uint32(stipplePixmapID)},
 	).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create overlay GC: %w", err)
+		return nil, nil, fmt.Errorf("failed to create overlay GC: %w", err)
 	}
 	defer xproto.FreeGC(xu.Conn(), overlayGCID)
 
 	// Map the fullscreen window
 	err = xproto.MapWindowChecked(xu.Conn(), winID).Check()
 	if err != nil {
-		return nil, fmt.Errorf("failed to map window: %w", err)
+		return nil, nil, fmt.Errorf("failed to map window: %w", err)
 	}
 
 	// Grab Pointer (mouse) and Keyboard to capture all events exclusively
@@ -356,11 +364,11 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 	xproto.DestroyWindow(xu.Conn(), winID)
 
 	if state.aborted {
-		return nil, fmt.Errorf("region capture aborted by user safety key")
+		return nil, nil, fmt.Errorf("region capture aborted by user safety key")
 	}
 
 	if !state.selected {
-		return nil, fmt.Errorf("no region was selected")
+		return nil, nil, fmt.Errorf("no region was selected")
 	}
 
 	// Calculate final selection coordinates
@@ -371,7 +379,7 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 
 	// If region is too small (e.g. less than 5x5 pixels), assume it was an accidental click and abort
 	if w < 5 || h < 5 {
-		return nil, fmt.Errorf("selected region too small (%dx%d)", w, h)
+		return nil, nil, fmt.Errorf("selected region too small (%dx%d)", w, h)
 	}
 
 	fmt.Printf("[InteractiveSelectRegion] Selected bounds: x=%d, y=%d, width=%d, height=%d\n", x1, y1, w, h)
@@ -395,7 +403,15 @@ func InteractiveSelectRegionExt(fullImg image.Image, outClipboardAction *string,
 	if outClipboardAction != nil {
 		*outClipboardAction = state.clipboardAction
 	}
-	return cropped, nil
+
+	// Hand out the doodle layer on its own: it is keyed to root coordinates, so a
+	// delayed re-grab of the same rect can composite it onto fresh pixels.
+	var anns *image.RGBA
+	if state.ann.HasCommitted() {
+		anns = state.ann.GetLayer()
+	}
+
+	return cropped, anns, nil
 }
 
 // Redraw function using double buffering

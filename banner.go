@@ -31,10 +31,14 @@ func printHotkeyBanner(cfg *config.Config) {
 	fmt.Printf("  %-14s -> OCR Auto: Start/Stop Realtime OCR\n", cfg.Hotkeys.OCRAutoToggle)
 	fmt.Printf("  %-14s -> OCR Auto: Cycle Capture FPS\n", cfg.Hotkeys.OCRAutoFPS)
 	fmt.Printf("  %-14s -> Snippet Picker: Open GUI\n", cfg.Hotkeys.SnippetPicker)
-	fmt.Printf("  %-14s -> Snippet Editor: Open snippets.yaml\n", "Shift-"+cfg.Hotkeys.SnippetPicker)
+	fmt.Printf("  %-14s -> Snippet Editor: Open snippets.yaml\n", snippetEditorHotkey(cfg))
 	fmt.Printf("  %-14s -> Snippet Mode: Cycle (Paste vs Human Typing)\n", cfg.Hotkeys.SnippetCycleMode)
 	fmt.Printf("  %-14s -> Automation Picker: Open GUI\n", cfg.Hotkeys.AutomationPicker)
-	fmt.Printf("  %-14s -> Automation Editor: Open automations.yaml\n", "Shift-"+cfg.Hotkeys.AutomationPicker)
+	fmt.Printf("  %-14s -> Automation Editor: Open automations.yaml\n", automationEditorHotkey(cfg))
+	fmt.Printf("  %-14s -> Delayed Screenshot: Cycle the capture countdown %v\n", cfg.Hotkeys.DelayedCycleScreenshot, cfg.DelayedProfiles)
+	if cfg.CurrentDelayedProfile > 0 {
+		fmt.Printf("  %-14s    (currently armed: %ds)\n", "", cfg.CurrentDelayedProfile)
+	}
 	fmt.Printf("  %-14s -> Macro Recorder: Start/Stop\n", cfg.Hotkeys.RecordAutomation)
 	fmt.Println("UNIX Signals:")
 	fmt.Println("  SIGUSR1       -> Fullscreen Screenshot")

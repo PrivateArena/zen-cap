@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -305,13 +306,17 @@ func handleService() error {
 	})
 
 	// Register Snippet Editor Hotkey (Shift+Alt+`) for instant manual editing in default app
-	cm.Register("Shift-"+cfg.Hotkeys.SnippetPicker, func() {
-		fmt.Printf("[Service] Opening snippet file for editing: %s\n", cfg.SnippetFile)
-		cmd := exec.Command("xdg-open", cfg.SnippetFile)
-		if err := cmd.Start(); err != nil {
-			fmt.Printf("[Service] Failed to open snippet file: %v\n", err)
-		}
-	})
+	if snippetEditorHotkey(cfg) == cfg.Hotkeys.DelayedCycleScreenshot {
+		log.Printf("Warning: %q is the delayed-capture cycle hotkey, skipping the snippet-editor binding", snippetEditorHotkey(cfg))
+	} else {
+		cm.Register(snippetEditorHotkey(cfg), func() {
+			fmt.Printf("[Service] Opening snippet file for editing: %s\n", cfg.SnippetFile)
+			cmd := exec.Command("xdg-open", cfg.SnippetFile)
+			if err := cmd.Start(); err != nil {
+				fmt.Printf("[Service] Failed to open snippet file: %v\n", err)
+			}
+		})
+	}
 
 	// Register Snippet Mode Cycle Hotkey
 	cm.Register(cfg.Hotkeys.SnippetCycleMode, func() {
@@ -327,6 +332,16 @@ func handleService() error {
 		fmt.Println("Hotkey pressed: Triggering task profile cycle...")
 		select {
 		case ch.TaskProfileCycle <- struct{}{}:
+		default:
+		}
+	})
+
+	// Register Delayed Capture Cycle Hotkey (Shift+Alt+` by default): steps the
+	// screenshot countdown through delayed_profiles, 0 meaning "grab immediately".
+	cm.Register(cfg.Hotkeys.DelayedCycleScreenshot, func() {
+		fmt.Println("Hotkey pressed: Triggering delayed capture cycle...")
+		select {
+		case ch.DelayedCycle <- struct{}{}:
 		default:
 		}
 	})
@@ -356,13 +371,15 @@ func handleService() error {
 	})
 
 	// Register Automation Editor Hotkey (Shift+Alt+a) for instant manual editing in default app
-	cm.Register("Shift-"+cfg.Hotkeys.AutomationPicker, func() {
-		fmt.Printf("[Service] Opening automation directory: %s\n", cfg.AutomationDir)
-		cmd := exec.Command("xdg-open", cfg.AutomationDir)
-		if err := cmd.Start(); err != nil {
-			fmt.Printf("[Service] Failed to open automation directory: %v\n", err)
-		}
-	})
+	if automationEditorHotkey(cfg) != cfg.Hotkeys.DelayedCycleScreenshot {
+		cm.Register(automationEditorHotkey(cfg), func() {
+			fmt.Printf("[Service] Opening automation directory: %s\n", cfg.AutomationDir)
+			cmd := exec.Command("xdg-open", cfg.AutomationDir)
+			if err := cmd.Start(); err != nil {
+				fmt.Printf("[Service] Failed to open automation directory: %v\n", err)
+			}
+		})
+	}
 
 	// Register Global Safety Kill Hotkey (Ctrl+Shift+X) - emergency exit
 	safetyKillHandler := func() {
@@ -375,7 +392,8 @@ func handleService() error {
 	cm.Start()
 
 	s := &serviceState{
-		X: X,
+		X:     X,
+		armed: make(map[string]context.CancelFunc),
 		markedArea: MarkedArea{
 			X:      -1,
 			Y:      -1,
@@ -385,6 +403,12 @@ func handleService() error {
 		},
 	}
 	s.setCfg(cfg)
+	// Seed the armed countdown from the config ("current_delayed_profile"); after
+	// this the in-memory value is the authority until the next cycle.
+	s.delaySeconds.Store(int64(cfg.CurrentDelayedProfile))
+	if d := s.captureDelay(); d > 0 {
+		fmt.Printf("Delayed capture armed: %s\n", d)
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2)
@@ -411,6 +435,8 @@ func handleService() error {
 	go s.runSnippetCycleModeLoop(ch.SnippetCycleMode)
 
 	go s.runTaskProfileCycleLoop(ch.TaskProfileCycle)
+
+	go s.runDelayedCycleLoop(ch.DelayedCycle)
 
 	go s.runMacroRecordLoop(ch.MacroRecord)
 

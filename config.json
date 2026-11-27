@@ -26,7 +26,8 @@
     "color_picker": "Shift-F5",
     "snippet_cycle_mode": "Mod4-w",
     "cycle_task_profile": "Control-Mod1-w",
-    "record_automation": "Control-Shift-m"
+    "record_automation": "Control-Shift-m",
+    "delayed_cycle_screenshot": "Shift-Mod1-grave"
   },
   "snippet_picker": {
     "width": 850,
@@ -222,6 +223,13 @@
     }
   ],
   "current_task_profile": "Copy Image",
+  "delayed_profiles": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "current_delayed_profile": 2,
   "browser_bridge": {
     "address": "127.0.0.1",
     "port": 9999,

@@ -1,10 +1,12 @@
 package capture
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/png"
 	"os"
+	"time"
 
 	"zen-cap/pkg/av"
 
@@ -26,6 +28,41 @@ type CaptureConfig struct {
 	OutWidth        *int
 	OutHeight       *int
 	OutWindowID     *uint32
+
+	// Delay counts down before the pixels are grabbed. For an interactive
+	// (region/window) pick the countdown starts *after* the selection is drawn,
+	// because drawing it needs the pointer: the user then has the remaining time
+	// to summon the transient UI (Alt+Tab switcher, tooltip, hold-to-show HUD)
+	// inside the area that was just chosen.
+	//
+	// Interactive + Delay re-reads live pixels for the selected geometry instead of
+	// returning the frozen frame the selection was drawn on; doodles made during the
+	// selection are composited back onto the fresh pixels.
+	Delay time.Duration
+
+	// Ctx aborts a pending Delay countdown. Only the countdown is cancellable - a
+	// grab that already started runs to completion. nil means context.Background().
+	Ctx context.Context
+}
+
+// Selection is what an interactive pick decided: where to capture, in root
+// coordinates, plus the doodle layer the user drew on the frozen frame.
+type Selection struct {
+	X           int
+	Y           int
+	Width       int
+	Height      int
+	WindowID    uint32      // window picks only; 0 for a region or the fullscreen fallback
+	Annotations *image.RGBA // committed doodles, full-screen bounds, nil when nothing was drawn
+}
+
+// Center is the middle of the selected rect, or the screen centre when the
+// selection covers the whole root (X/Y are the -1 "whole screen" sentinels).
+func (s Selection) Center() (int, int) {
+	if s.Width <= 0 || s.Height <= 0 {
+		return screenCenter()
+	}
+	return s.X + s.Width/2, s.Y + s.Height/2
 }
 
 // CaptureScreen opens the display capture device, grabs one frame,
@@ -47,16 +84,37 @@ func captureScreenImpl(cfg CaptureConfig) (image.Image, error) {
 		fullCfg.Width = 0
 		fullCfg.Height = 0
 		fullCfg.WindowID = 0
+		// The countdown belongs to the final grab, not to the backdrop the user
+		// draws on: waiting here would only freeze a stale screen sooner.
+		fullCfg.Delay = 0
 
 		fullImg, err := CaptureScreen(fullCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to capture base screen for interactive selection: %w", err)
 		}
 
+		var sel Selection
+		var img image.Image
 		if cfg.WindowSelect {
-			return InteractiveSelectWindowExt(fullImg, cfg.ClipboardAction, cfg.OutX, cfg.OutY, cfg.OutWidth, cfg.OutHeight, cfg.OutWindowID)
+			img, err = InteractiveSelectWindowExt(fullImg, cfg.ClipboardAction, &sel.X, &sel.Y, &sel.Width, &sel.Height, &sel.WindowID)
+		} else {
+			img, sel.Annotations, err = interactiveSelectRegion(fullImg, cfg.ClipboardAction, &sel.X, &sel.Y, &sel.Width, &sel.Height)
 		}
-		return InteractiveSelectRegionExt(fullImg, cfg.ClipboardAction, cfg.OutX, cfg.OutY, cfg.OutWidth, cfg.OutHeight)
+		if err != nil {
+			return nil, err
+		}
+
+		sel.reportTo(cfg)
+
+		if cfg.Delay <= 0 {
+			return img, nil
+		}
+		return recaptureSelected(cfg, sel)
+	}
+
+	// Direct capture: wait out the delay, if any, before touching the framebuffer.
+	if err := waitDelay(cfg); err != nil {
+		return nil, err
 	}
 
 	devCfg := av.DeviceConfig{

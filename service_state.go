@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -24,6 +25,13 @@ type MarkedArea struct {
 type serviceState struct {
 	cfg atomic.Pointer[config.Config]
 	X   *xgbutil.XUtil
+
+	// delaySeconds is the armed capture countdown (current_delayed_profile) and
+	// armed tracks in-flight captures so a repeated hotkey cancels instead of
+	// capturing twice. See service_delay.go.
+	delaySeconds atomic.Int64
+	armedMu      sync.Mutex
+	armed        map[string]context.CancelFunc
 
 	recMu           sync.Mutex
 	activeRec       *recorder.Recorder

@@ -10,6 +10,18 @@ import (
 
 // Helper X11 queries
 
+// snippetEditorHotkey and automationEditorHotkey are the implicit "Shift + picker
+// hotkey" bindings that open snippets.yaml / the automations directory. They are
+// named here because they can collide with a configured hotkey: the shipped
+// snippet picker is Mod1-grave, so Shift+Alt+` would otherwise be grabbed twice.
+func snippetEditorHotkey(cfg *config.Config) string {
+	return "Shift-" + cfg.Hotkeys.SnippetPicker
+}
+
+func automationEditorHotkey(cfg *config.Config) string {
+	return "Shift-" + cfg.Hotkeys.AutomationPicker
+}
+
 func listScreens() error {
 	dm, err := display.NewX11DisplayManager()
 	if err != nil {

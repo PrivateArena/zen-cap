@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,6 +164,14 @@ type Config struct {
 	TaskProfiles       []TaskProfile `json:"task_profiles"`
 	CurrentTaskProfile string        `json:"current_task_profile"`
 
+	// --- delayed capture ---
+	// Some applications only show their UI while a hotkey is held (Alt+Tab window
+	// switcher, hold-to-preview, radial menus). A global grab cannot coexist with
+	// "stay pressed", so the capture is postponed instead: the armed delay counts
+	// down first, giving the user time to summon that UI.
+	DelayedProfiles       []int `json:"delayed_profiles"`        // offered delays in seconds, 0 = off
+	CurrentDelayedProfile int   `json:"current_delayed_profile"` // armed delay in seconds, 0 = off
+
 	// --- browser bridge configuration ---
 	BrowserBridge BrowserBridgeConfig `json:"browser_bridge"`
 }
@@ -194,6 +203,43 @@ type HotkeysConfig struct {
 	SnippetCycleMode     string `json:"snippet_cycle_mode"`   // e.g. "Mod4-w"
 	CycleTaskProfile     string `json:"cycle_task_profile"`   // e.g. "Control-Mod1-p"
 	RecordAutomation     string `json:"record_automation"`    // e.g. "Control-Shift-m" (toggle macro recorder)
+	// DelayedCycleScreenshot cycles the capture delay through DelayedProfiles
+	// (0 = off). One hotkey both arms and disarms, so no extra keys are needed.
+	DelayedCycleScreenshot string `json:"delayed_cycle_screenshot"` // e.g. "Shift-Mod1-grave" (Shift+Alt+`)
+}
+
+// DefaultDelayedProfiles is the offered delay set used when the config omits
+// "delayed_profiles": off, then 1s, 2s, 3s.
+var DefaultDelayedProfiles = []int{0, 1, 2, 3}
+
+// NormalizeDelayedProfiles returns the selectable delay list: 0 (off) first,
+// then the positive entries of profiles in ascending order, de-duplicated.
+// Negative and zero entries in the input are dropped, so an empty or garbage
+// list still yields a usable "off only" cycle.
+func NormalizeDelayedProfiles(profiles []int) []int {
+	seen := make(map[int]bool, len(profiles))
+	out := make([]int, 0, len(profiles)+1)
+	for _, p := range profiles {
+		if p <= 0 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return append([]int{0}, out...)
+}
+
+// NextDelayedProfile returns the entry that follows current when cycling
+// profiles, wrapping back to 0 (off) after the longest delay. A current value
+// that is no longer in the list (hand-edited array) restarts the cycle at off.
+func NextDelayedProfile(profiles []int, current int) int {
+	normalized := NormalizeDelayedProfiles(profiles)
+	idx := slices.Index(normalized, current)
+	if idx < 0 {
+		idx = -1 // unknown value: land on "off"
+	}
+	return normalized[(idx+1)%len(normalized)]
 }
 
 func DefaultTransformRules() []TransformRule {
@@ -251,32 +297,33 @@ func DefaultConfig() *Config {
 	return &Config{
 		OutputDir: defaultOutputDir,
 		Hotkeys: HotkeysConfig{
-			Screenshot:           "Control-Shift-s",
-			RegionScreenshot:     "Control-Shift-a",
-			WindowScreenshot:     "Shift-F2",
-			OCRScreenshot:        "Control-Shift-o",
-			OCRRegionScreenshot:  "Control-Shift-p",
-			OCRWindowScreenshot:  "Shift-F3",
-			RecordToggle:         "Control-Shift-r",
-			RecordAnnotate:       "Control-Shift-Mod1-a",
-			RecordMarkFullscreen: "Control-Mod1-f",
-			RecordMarkRegion:     "Control-Mod1-r",
-			RecordMarkWindow:     "Control-Mod1-w",
-			RecordShowArea:       "Mod1-Shift-F4",
-			RecordAudioOnly:      "Control-Shift-Mod1-F5",
-			ClipboardCopyMod:     "Control-Shift",
-			ClipboardPasteMod:    "Mod1-Shift",
-			ClipboardCycleRule:   "Control-grave",
-			OcrCycleModel:        "Control-Mod1-grave",
-			OCRAutoToggle:        "Control-Mod1-F1",
-			OCRAutoFPS:           "Control-Mod1-F2",
-			SnippetPicker:        "Mod1-grave",
-			AutomationPicker:     "Mod1-a",
-			WindowClassGrab:      "Shift-F4",
-			ColorPicker:          "Shift-F5",
-			SnippetCycleMode:     "Mod4-w",
-			CycleTaskProfile:     "Control-Mod1-p",
-			RecordAutomation:     "Control-Shift-m",
+			Screenshot:             "Control-Shift-s",
+			RegionScreenshot:       "Control-Shift-a",
+			WindowScreenshot:       "Shift-F2",
+			OCRScreenshot:          "Control-Shift-o",
+			OCRRegionScreenshot:    "Control-Shift-p",
+			OCRWindowScreenshot:    "Shift-F3",
+			RecordToggle:           "Control-Shift-r",
+			RecordAnnotate:         "Control-Shift-Mod1-a",
+			RecordMarkFullscreen:   "Control-Mod1-f",
+			RecordMarkRegion:       "Control-Mod1-r",
+			RecordMarkWindow:       "Control-Mod1-w",
+			RecordShowArea:         "Mod1-Shift-F4",
+			RecordAudioOnly:        "Control-Shift-Mod1-F5",
+			ClipboardCopyMod:       "Control-Shift",
+			ClipboardPasteMod:      "Mod1-Shift",
+			ClipboardCycleRule:     "Control-grave",
+			OcrCycleModel:          "Control-Mod1-grave",
+			OCRAutoToggle:          "Control-Mod1-F1",
+			OCRAutoFPS:             "Control-Mod1-F2",
+			SnippetPicker:          "Mod1-grave",
+			AutomationPicker:       "Mod1-a",
+			WindowClassGrab:        "Shift-F4",
+			ColorPicker:            "Shift-F5",
+			SnippetCycleMode:       "Mod4-w",
+			CycleTaskProfile:       "Control-Mod1-p",
+			RecordAutomation:       "Control-Shift-m",
+			DelayedCycleScreenshot: "Shift-Mod1-grave",
 		},
 		SnippetMode:              "paste",
 		ColorPickerFormat:        "hex",
@@ -422,7 +469,9 @@ func DefaultConfig() *Config {
 				AppliesTo: []string{"macro"},
 			},
 		},
-		CurrentTaskProfile: "Copy Image",
+		CurrentTaskProfile:    "Copy Image",
+		DelayedProfiles:       DefaultDelayedProfiles,
+		CurrentDelayedProfile: 0,
 		BrowserBridge: BrowserBridgeConfig{
 			Address:  "127.0.0.1",
 			Port:     9999,
@@ -437,32 +486,33 @@ func DefaultPortableConfig(binDir string) *Config {
 	return &Config{
 		OutputDir: filepath.Join(binDir, "zen-cap-outputs"),
 		Hotkeys: HotkeysConfig{
-			Screenshot:           "Control-Shift-s",
-			RegionScreenshot:     "Control-Shift-a",
-			WindowScreenshot:     "Shift-F2",
-			OCRScreenshot:        "Control-Shift-o",
-			OCRRegionScreenshot:  "Control-Shift-p",
-			OCRWindowScreenshot:  "Shift-F3",
-			RecordToggle:         "Control-Shift-r",
-			RecordAnnotate:       "Control-Shift-Mod1-a",
-			RecordMarkFullscreen: "Control-Mod1-f",
-			RecordMarkRegion:     "Control-Mod1-r",
-			RecordMarkWindow:     "Control-Mod1-w",
-			RecordShowArea:       "Mod1-Shift-F4",
-			RecordAudioOnly:      "Control-Shift-Mod1-F5",
-			ClipboardCopyMod:     "Control-Shift",
-			ClipboardPasteMod:    "Mod1-Shift",
-			ClipboardCycleRule:   "Control-grave",
-			OcrCycleModel:        "Control-Mod1-grave",
-			OCRAutoToggle:        "Control-Mod1-F1",
-			OCRAutoFPS:           "Control-Mod1-F2",
-			SnippetPicker:        "Mod1-grave",
-			AutomationPicker:     "Mod1-a",
-			WindowClassGrab:      "Shift-F4",
-			ColorPicker:          "Shift-F5",
-			SnippetCycleMode:     "Mod4-w",
-			CycleTaskProfile:     "Control-Mod1-p",
-			RecordAutomation:     "Control-Shift-m",
+			Screenshot:             "Control-Shift-s",
+			RegionScreenshot:       "Control-Shift-a",
+			WindowScreenshot:       "Shift-F2",
+			OCRScreenshot:          "Control-Shift-o",
+			OCRRegionScreenshot:    "Control-Shift-p",
+			OCRWindowScreenshot:    "Shift-F3",
+			RecordToggle:           "Control-Shift-r",
+			RecordAnnotate:         "Control-Shift-Mod1-a",
+			RecordMarkFullscreen:   "Control-Mod1-f",
+			RecordMarkRegion:       "Control-Mod1-r",
+			RecordMarkWindow:       "Control-Mod1-w",
+			RecordShowArea:         "Mod1-Shift-F4",
+			RecordAudioOnly:        "Control-Shift-Mod1-F5",
+			ClipboardCopyMod:       "Control-Shift",
+			ClipboardPasteMod:      "Mod1-Shift",
+			ClipboardCycleRule:     "Control-grave",
+			OcrCycleModel:          "Control-Mod1-grave",
+			OCRAutoToggle:          "Control-Mod1-F1",
+			OCRAutoFPS:             "Control-Mod1-F2",
+			SnippetPicker:          "Mod1-grave",
+			AutomationPicker:       "Mod1-a",
+			WindowClassGrab:        "Shift-F4",
+			ColorPicker:            "Shift-F5",
+			SnippetCycleMode:       "Mod4-w",
+			CycleTaskProfile:       "Control-Mod1-p",
+			RecordAutomation:       "Control-Shift-m",
+			DelayedCycleScreenshot: "Shift-Mod1-grave",
 		},
 		SnippetMode:              "paste",
 		ColorPickerFormat:        "hex",
@@ -608,7 +658,9 @@ func DefaultPortableConfig(binDir string) *Config {
 				AppliesTo: []string{"macro"},
 			},
 		},
-		CurrentTaskProfile: "Copy Image",
+		CurrentTaskProfile:    "Copy Image",
+		DelayedProfiles:       DefaultDelayedProfiles,
+		CurrentDelayedProfile: 0,
 		BrowserBridge: BrowserBridgeConfig{
 			Address:  "127.0.0.1",
 			Port:     9999,
@@ -817,6 +869,9 @@ func readConfig(path string, binDir string, isPortable bool) (*Config, error) {
 	if cfg.Hotkeys.RecordAutomation == "" {
 		cfg.Hotkeys.RecordAutomation = defaults.Hotkeys.RecordAutomation
 	}
+	if cfg.Hotkeys.DelayedCycleScreenshot == "" {
+		cfg.Hotkeys.DelayedCycleScreenshot = defaults.Hotkeys.DelayedCycleScreenshot
+	}
 	if cfg.SnippetMode == "" {
 		cfg.SnippetMode = defaults.SnippetMode
 	}
@@ -923,6 +978,9 @@ func readConfig(path string, binDir string, isPortable bool) (*Config, error) {
 		if len(cfg.TaskProfiles[i].AppliesTo) == 0 {
 			cfg.TaskProfiles[i].AppliesTo = []string{"capture"}
 		}
+	}
+	if len(cfg.DelayedProfiles) == 0 {
+		cfg.DelayedProfiles = defaults.DelayedProfiles
 	}
 	if cfg.Edit.Mode == "" {
 		cfg.Edit.Mode = defaults.Edit.Mode

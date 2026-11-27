@@ -22,6 +22,7 @@ type serviceChannels struct {
 	SnippetCycleMode     chan struct{}
 	TaskProfileCycle     chan struct{}
 	MacroRecord          chan struct{}
+	DelayedCycle         chan struct{}
 }
 
 func newServiceChannels() *serviceChannels {
@@ -47,5 +48,6 @@ func newServiceChannels() *serviceChannels {
 		SnippetCycleMode:     make(chan struct{}, 1),
 		TaskProfileCycle:     make(chan struct{}, 1),
 		MacroRecord:          make(chan struct{}, 1),
+		DelayedCycle:         make(chan struct{}, 1),
 	}
 }

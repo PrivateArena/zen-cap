@@ -15,6 +15,12 @@ import (
 func (s *serviceState) runScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("fullscreen", false)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -28,8 +34,13 @@ func (s *serviceState) runScreenshotLoop(ch <-chan struct{}) {
 				Display: "",
 				X:       -1,
 				Y:       -1,
+				Delay:   s.captureDelay(),
+				Ctx:     ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing screenshot: %v\n", err)
 				return
@@ -57,6 +68,12 @@ func (s *serviceState) runScreenshotLoop(ch <-chan struct{}) {
 func (s *serviceState) runRegionScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("region", true)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -73,8 +90,13 @@ func (s *serviceState) runRegionScreenshotLoop(ch <-chan struct{}) {
 				Y:               -1,
 				Interactive:     true,
 				ClipboardAction: &chosenAction,
+				Delay:           s.captureDelay(),
+				Ctx:             ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing region screenshot: %v\n", err)
 				return
@@ -103,6 +125,12 @@ func (s *serviceState) runRegionScreenshotLoop(ch <-chan struct{}) {
 func (s *serviceState) runWindowScreenshotLoop(ch <-chan struct{}) {
 	for range ch {
 		go func() {
+			ctx, done, ok := s.armCapture("window", true)
+			if !ok {
+				return
+			}
+			defer done()
+
 			if freshCfg, _, err := config.LoadConfig(); err == nil {
 				s.setCfg(freshCfg)
 			}
@@ -120,8 +148,13 @@ func (s *serviceState) runWindowScreenshotLoop(ch <-chan struct{}) {
 				Interactive:     true,
 				WindowSelect:    true,
 				ClipboardAction: &chosenAction,
+				Delay:           s.captureDelay(),
+				Ctx:             ctx,
 			}
 			img, err := capture.CaptureScreen(capCfg)
+			if captureCancelled(err) {
+				return
+			}
 			if err != nil {
 				fmt.Printf("Error capturing window screenshot: %v\n", err)
 				return
