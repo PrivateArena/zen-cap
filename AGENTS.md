@@ -11,8 +11,9 @@ pointing at `ffmpeg8/lib`) the test binary aborts at load time with
 `libavdevice.so.61/62: cannot open shared object file` — the `ffmpeg8` bundle is
 built for this tree, and the system FFmpeg is a different soname major.
 
-Live-X tests (`-run Live`) are part of `./pkg/target/...` and `./pkg/automation/...`
-and **self-skip when `$DISPLAY` is empty**, so the plain command above is safe on a
+Live-X tests (`-run Live`) are part of `./pkg/target/...`, `./pkg/automation/...` and
+`./pkg/capture/...` (region/window selection and the delayed-capture re-grab) and
+**self-skip when `$DISPLAY` is empty**, so the plain command above is safe on a
 headless machine. To run them without disturbing your own pointer or desktop, point
 them at a scratch server:
 
@@ -34,8 +35,14 @@ Run them against your real session once before shipping a window-management chan
 - `RUN_WATCH_DELAY_MS` (default `4000`) — debounce after the last change before a
   rebuild starts, so a burst of edits is one build.
 - Practically: **edit, wait ~6s, then probe the running service.**
+- That restart is automatic: **do not restart `run.sh` and do not tell the user to
+  do it** — the watcher already replaced the `zen-cap service` process, so the
+  change is live. Verify by probing, not by restarting.
 - A build failure keeps the **last good binary running** — check the watcher's
-  console for `build failed` rather than trusting that your change is live.
+  console for `build failed` rather than trusting that your change is live. If
+  `./zen-cap` is older than your edits, the watcher is not rebuilding (a second
+  `run.sh` instance racing for the same output file does this) — say so instead of
+  assuming your code is running.
 - The watcher excludes `_test.go`, so tests never trigger a restart.
 - **Never `go build` by hand** into `./zen-cap`: you will race the watcher over the
   same output file, and a manual build without the rpath flags above produces a

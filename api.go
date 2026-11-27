@@ -36,6 +36,10 @@ type ScreenshotOptions struct {
 	Title    string `json:"title"`
 	Launch   string `json:"launch"`
 	ClipMode string `json:"clip_mode"`
+	// Delay is the countdown before the grab, in seconds (0.5 = 500ms). Like the
+	// hotkey flow, an "interactive" region/window request counts down *after* the
+	// selection so the caller can watch a transient UI appear inside it.
+	Delay float64 `json:"delay"`
 	// Inline asks for the PNG back as base64 in the response, capped by
 	// api_max_inline_bytes. Additive: without it the response is unchanged.
 	Inline bool `json:"inline"`
@@ -98,6 +102,11 @@ func startAPIServer(cfg *config.Config) {
 		}
 		var opts ScreenshotOptions
 		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Checked here so a bad value is a 400 rather than a capture failure.
+		if _, err := requestDelay(opts.Delay, cfg); err != nil {
 			http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -186,7 +195,28 @@ func startAPIServer(cfg *config.Config) {
 	}
 }
 
+// requestDelay turns the JSON "delay" (seconds) into a countdown. It is capped by
+// api_max_run_duration_seconds: a request that outlives that budget is a mistake,
+// not a slow capture, and should fail immediately instead of pinning a worker.
+func requestDelay(seconds float64, cfg *config.Config) (time.Duration, error) {
+	if seconds < 0 {
+		return 0, fmt.Errorf("delay must not be negative, got %g seconds", seconds)
+	}
+	if seconds == 0 {
+		return 0, nil
+	}
+	if limit := cfg.APIMaxRunDurationSeconds; limit > 0 && seconds > float64(limit) {
+		return 0, fmt.Errorf("delay of %g seconds exceeds api_max_run_duration_seconds (%ds)", seconds, limit)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
 func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (string, error) {
+	delay, err := requestDelay(opts.Delay, cfg)
+	if err != nil {
+		return "", err
+	}
+
 	var windowID uint32
 	var interactive bool
 	var windowSelect bool
@@ -260,6 +290,7 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 		Interactive:     interactive,
 		WindowSelect:    windowSelect,
 		ClipboardAction: &chosenAction,
+		Delay:           delay,
 	}
 
 	img, err := capture.CaptureScreen(capCfg)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"zen-cap/pkg/capture"
 	"zen-cap/pkg/config"
@@ -21,9 +22,13 @@ func handleScreenshot() error {
 	screen := fs.String("s", "", "Target screen index: 'list' or screen index (e.g. 0, 1)")
 	disp := fs.String("d", os.Getenv("DISPLAY"), "X11 display (default: $DISPLAY)")
 	clipMode := fs.String("c", "", "Clipboard mode: 'image', 'path', 'ocr', 'translate', 'none' (overrides config)")
+	delaySeconds := fs.Float64("delay", 0, "Seconds to wait before the grab, e.g. 2 or 0.5. With -r/-w interactive the countdown starts after you finish selecting")
 
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		return err
+	}
+	if *delaySeconds < 0 {
+		return fmt.Errorf("-delay must not be negative, got %g seconds", *delaySeconds)
 	}
 
 	x, y, w, h := -1, -1, 0, 0
@@ -112,6 +117,10 @@ func handleScreenshot() error {
 		Interactive:     interactive,
 		WindowSelect:    windowSelect,
 		ClipboardAction: &chosenAction,
+		// Deliberately not the hotkey-armed delay from config: this is a scripted
+		// path, so it waits only when the caller asked it to. Seconds, like
+		// delayed_profiles and the API's "delay".
+		Delay: time.Duration(*delaySeconds * float64(time.Second)),
 	}
 
 	img, err := capture.CaptureScreen(capCfg)

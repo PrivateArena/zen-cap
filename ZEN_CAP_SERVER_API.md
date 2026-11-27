@@ -48,9 +48,16 @@ Takes a screenshot according to target parameters, raises/focuses the window if 
   "title": "GitHub",                   // Focus and capture window matching Title
   "launch": "firefox --new-window",    // Command to launch if the targeted window isn't open yet
   "clip_mode": "none",                 // Post-capture clipboard action: "image", "path", "ocr", "translate", "none"
+  "delay": 2,                          // Seconds to wait before the grab (0.5 = 500ms), max api_max_run_duration_seconds
   "inline": false                      // true = also return the PNG as base64 in the response
 }
 ```
+
+With `"delay"`, a countdown box is drawn over the area being captured and removed just
+before the grab, so the box itself is never in the image. Combined with
+`"region": "interactive"` or `"window": "interactive"` the wait starts **after** the
+selection is drawn, which is how a transient UI (an Alt+Tab switcher, a hold-to-show
+HUD) gets captured: select the area, then summon the UI while the counter runs.
 
 #### Response (Success - 200 OK)
 ```json
@@ -70,6 +77,9 @@ With `"inline": true` the response additionally carries `base64`, `encoding`, `m
   "error": "window not found (pid=0, class=\"firefox\", title=\"\")"
 }
 ```
+
+A `delay` that is negative or longer than `api_max_run_duration_seconds` is rejected
+with `400 Bad Request` before anything is captured.
 
 > This endpoint runs the **capture pipeline** (clipboard, upload, LLM, annotation
 > overlay) according to your `after_capture_tasks`. For a bare capture with no
