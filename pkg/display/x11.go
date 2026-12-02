@@ -239,6 +239,12 @@ func (m *X11DisplayManager) describe(winID xproto.Window, active bool) (WindowDe
 		},
 		Active:   active,
 		MapState: mapStateName(attrs.MapState),
+
+		HasPixels:        attrs.Class == xproto.WindowClassInputOutput,
+		OverrideRedirect: attrs.OverrideRedirect,
+	}
+	if g, gerr := xproto.GetGeometry(m.xu.Conn(), xproto.Drawable(winID)).Reply(); gerr == nil {
+		d.Depth = int(g.Depth)
 	}
 
 	if classInfo, err := icccm.WmClassGet(m.xu, winID); err == nil && classInfo != nil {

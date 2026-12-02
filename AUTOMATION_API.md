@@ -484,11 +484,22 @@ message: "Clicking target element..."
 
 
 ### `run`
-Spawns background OS shell commands.
+Runs a shell command (the string goes to `bash -c`), waits for it, and reports what
+it printed.
 ```yaml
 action: run
-command: "xdg-open https://google.com"
+command: "adb devices; echo done"
+output: devices          # optional variable name for the combined stdout+stderr
+timeout: 10s             # default 10s
 ```
+The first 8 KiB of combined stdout and stderr land in the step's
+`data.output` (`data.output_truncated` when there was more) and in the `output`
+variable if you named one, so a script can read a program's answer without
+redirecting it to a file and following up with a `file` step.
+
+The command inherits the *daemon's* environment, including its `DISPLAY`: a
+`run` step aimed at a virtual screen has to say so itself, `DISPLAY=:55 scrcpy …`.
+Use `launch` to start a program *as the target* — that one honours `display`.
 
 ### `clipboard`
 Manipulates the system clipboard (copy, clear, and read-back).

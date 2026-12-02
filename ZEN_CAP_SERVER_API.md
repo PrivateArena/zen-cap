@@ -47,6 +47,7 @@ Takes a screenshot according to target parameters, raises/focuses the window if 
   "class": "firefox",                  // Focus and capture window matching WM_CLASS
   "title": "GitHub",                   // Focus and capture window matching Title
   "launch": "firefox --new-window",    // Command to launch if the targeted window isn't open yet
+  "display": ":55",                     // X display to work on; default = the daemon's $DISPLAY
   "clip_mode": "none",                 // Post-capture clipboard action: "image", "path", "ocr", "translate", "none"
   "delay": 2,                          // Seconds to wait before the grab (0.5 = 500ms), max api_max_run_duration_seconds
   "inline": false                      // true = also return the PNG as base64 in the response
@@ -189,7 +190,7 @@ interpolation — works over HTTP with no translation layer.
   "class": "firefox",                   // target by WM_CLASS substring
   "title": "GitHub",                    // target by title substring
   "launch": "firefox --new-window",     // start this, then wait for its window
-  "display": ":0",                      // X display, default = the daemon's $DISPLAY
+  "display": ":0",                      // X display: aimed at launch, capture and search alike
   "no_activate": false,                 // true = never raise or focus the window (neither while resolving the target, nor before a click)
   "steps": [ { "action": "click", "x": 480, "y": 320, "clicks": 2 } ],
   "timeout": "30s",                     // clamped by api_max_run_duration_seconds
@@ -320,14 +321,26 @@ which drops them.
       "geometry": { "x": 0, "y": 27, "w": 1707, "h": 933 },
       "state": { "fullscreen": false, "maximized": true, "minimized": false,
                  "demands_attention": false, "states": ["_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT"] },
-      "active": true, "map_state": "viewable"
+      "active": true, "map_state": "viewable",
+      "frame_geometry": { "x": 0, "y": 0, "w": 1707, "h": 960 },
+      "has_pixels": true, "depth": 24, "override_redirect": false
     }
   ]
 }
 ```
 
+| field | what it is, and why it is here |
+|---|---|
+| `geometry` | the **client** rectangle in root coordinates — the space a window-scoped run captures and clicks in |
+| `frame_geometry` | the **decorated** rectangle the user sees. Different from `geometry` exactly when a window manager reparented and drew a title bar; equal on a bare `Xvfb` |
+| `has_pixels` | `false` for an `InputOnly` window. SDL2, GTK and friends map a 1x1 `InputOnly` helper carrying the *app's own* `WM_CLASS`, and on a display without a window manager that helper is enumerated **before** the visible one. Grabbing one fails with an X Match error that FFmpeg reports as `failed to read frame: Permission denied`. Such windows are excluded from this list, and the reason is now reported instead of silent |
+| `depth` | the window's own colour depth (bits); `0` means there is nothing to read |
+| `override_redirect` | `true` for popups, menus and tooltips, which the window manager does not manage |
+
 A minimized window is unmapped as far as X is concerned, so it is **not** in this
 list; address it by id with `GET /automation/window?id=` instead.
+Selection over this list takes the **largest** match, not the first: see
+[Window targeting](AUTOMATION_API.md).
 
 ### `GET /automation/window` — read one window
 
@@ -367,6 +380,55 @@ behind the run it is trying to kill.
 ```json
 { "status": "success", "aborted": 1, "run_ids": ["r7"], "released_buttons": true }
 ```
+
+An optional body names **one** run, which is what an agent wants when a second
+automation is also clicking on the same desktop:
+
+```bash
+curl -s $BASE/automation/state | jq -r '.active_runs[]'        # what is running
+curl -s -X POST $BASE/automation/abort -d '{"run_id":"r7"}'    # stop that one only
+```
+
+An unknown id is `400` with the ids still in flight, and an empty or absent body
+keeps the old meaning: abort everything.
+
+#### `launch` and `display` together
+
+`display` names one screen for the whole request: the program starts there, and the
+window is looked for there. That pairing is what makes a headless sandbox drivable
+over HTTP — `{"display":":55","class":"scrcpy","launch":"scrcpy --window-title 'Pixel 3a'"}`
+starts the mirror on a virtual display and finds it. Two details matter:
+
+- The command runs through a shell, so **quoted arguments survive** (they used to be
+  split on every space, which silently truncated `--window-title "Pixel 3a"`).
+- It is then `exec`'d, so the started process *is* the program and `_NET_WM_PID`
+  matching still works. If the command contains shell syntax (`;`, `|`, `&&`) it is
+  not `exec`'d, and the window is then owned by a child of the pid the API waited on —
+  pass `class` or `title` in that case, which is also how you address an app that
+  does not set `_NET_WM_PID` at all (any raw X client, anything on a bare `Xvfb`).
+- The child is reaped; launched programs no longer accumulate as zombies.
+
+### `POST /automation/validate` — check a script without running it
+
+Same validation `/automation/exec` performs internally, run *before* anything moves
+a pointer, waits for a window, or costs a template read. It answers the question an
+agent normally has to guess at: is this body even a script?
+
+```bash
+curl -s -X POST $BASE/automation/validate -d '{"script":"Auto Save Shopee"}'
+# {"status":"success","ok":true,"script":"…/automations","steps":7}
+curl -s -X POST $BASE/automation/validate -d '{"steps":[{"action":"wait_until","wait_for":"window"}]}'
+# {"status":"error","ok":false,"steps":1,"error":"step 0: action \"wait_until\" needs at least one of window or image or text or color","code":"bad_request"}
+```
+
+| request | meaning |
+|---|---|
+| `{"script":"Name or file.yaml"}` | loads from `automation_dir` (name or file stem, as the CLI does) and validates the script, nested steps included |
+| `{"steps":[…]}` | validates an inline list |
+| `{"steps":[…], "class":"scrcpy"}` | validates it *as it would run*: a `wait_until`/`if_window` step may then inherit the window the request names, exactly like a YAML `window:` block |
+
+`200` and `{"ok":true}` when it would run; `400` with the first offending step
+otherwise. Nothing is executed and no display is opened.
 
 ### New actions and step fields
 

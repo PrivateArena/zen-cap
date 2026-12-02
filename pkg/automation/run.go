@@ -169,6 +169,20 @@ func (r *RunRegistry) AbortAll() []string {
 	return ids
 }
 
+// Abort cancels one run by id and reports whether that id was known. An agent that
+// started a run and wants only *its own* run stopped — while another one keeps
+// clicking — uses this instead of AbortAll.
+func (r *RunRegistry) Abort(id string) bool {
+	r.mu.Lock()
+	t := r.runs[id]
+	r.mu.Unlock()
+	if t == nil {
+		return false
+	}
+	t.Cancel()
+	return true
+}
+
 // Active lists the ids of the runs currently executing.
 func (r *RunRegistry) Active() []string {
 	r.mu.Lock()

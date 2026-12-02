@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -93,6 +94,89 @@ func newAutomationAPI(cfg *config.Config) *automationAPI {
 	return &automationAPI{cfg: cfg, runs: automation.NewRunRegistry(), inputGate: make(chan struct{}, 1)}
 }
 
+// validateRequest is a script or a step list, offered for checking before it runs.
+type validateRequest struct {
+	Steps  []automation.Step `json:"steps"`
+	Script string            `json:"script"` // name or file under automation_dir
+	// Class/Title say which window the request would target, so a step may leave
+	// its own selector out exactly as it may when run — validating a body that the
+	// server would then accept is the whole point of the endpoint.
+	Class string `json:"class"`
+	Title string `json:"title"`
+}
+
+type validateResponse struct {
+	Status string `json:"status"`
+	OK     bool   `json:"ok"`
+	Script string `json:"script,omitempty"`
+	Steps  int    `json:"steps"`
+	Error  string `json:"error,omitempty"`
+	Code   string `json:"code,omitempty"`
+}
+
+// handleValidate answers "would this run?" without touching the display, the input
+// gate or the clock. Validation is the same code /automation/exec runs internally,
+// so a typo (an unknown action, a wait_until with no selector, a template that no
+// step can reach) is reported here instead of halfway through a live run.
+func (a *automationAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req validateRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes)).Decode(&req); err != nil {
+		writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest, "bad request body: %v", err))
+		return
+	}
+
+	resp := validateResponse{Status: "success", OK: true}
+	var err error
+	switch {
+	case req.Script != "":
+		script, path, lerr := loadScript(req.Script, a.cfg.AutomationDir)
+		if lerr != nil {
+			writeJSON(w, http.StatusBadRequest, validateResponse{Status: "error", Code: codeBadRequest, Error: lerr.Error()})
+			return
+		}
+		resp.Script, resp.Steps = path, len(flattenStepsForCount(script.Steps))
+		err = automation.ValidateScript(script)
+	case len(req.Steps) > 0:
+		resp.Steps = len(flattenStepsForCount(req.Steps))
+		if req.Class != "" || req.Title != "" {
+			err = automation.ValidateScript(automation.Script{
+				Steps:  req.Steps,
+				Window: &automation.WindowTarget{Class: req.Class, Title: req.Title},
+			})
+		} else {
+			err = automation.ValidateSteps(req.Steps)
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, validateResponse{Status: "error", Code: codeBadRequest,
+			Error: "send either a steps array or a script name"})
+		return
+	}
+
+	if err != nil {
+		resp.OK, resp.Status = false, "error"
+		resp.Error, resp.Code = err.Error(), codeBadRequest
+		writeJSON(w, http.StatusBadRequest, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// flattenStepsForCount counts nested steps too, so the response says how much work
+// the server actually looked at.
+func flattenStepsForCount(steps []automation.Step) []automation.Step {
+	var out []automation.Step
+	for _, s := range steps {
+		out = append(out, s)
+		out = append(out, flattenStepsForCount(s.Steps)...)
+		out = append(out, flattenStepsForCount(s.Else)...)
+	}
+	return out
+}
+
 // register wires the routes. Called from startAPIServer, and the only place the
 // automation routes are attached (A13).
 func (a *automationAPI) register(mux *http.ServeMux) {
@@ -103,6 +187,7 @@ func (a *automationAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/automation/window", a.handleWindow)
 	mux.HandleFunc("/automation/state", a.handleState)
 	mux.HandleFunc("/automation/abort", a.handleAbort)
+	mux.HandleFunc("/automation/validate", a.handleValidate)
 
 	fmt.Printf("[API] Automation routes registered (deny_api_input=%t, max_run=%ds)\n",
 		a.cfg.DenyAPIInput, a.cfg.APIMaxRunDurationSeconds)
@@ -203,7 +288,10 @@ func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 		return adopt(info.ID)
 
 	case t.Launch != "":
-		id, err := resolveAndActivateWindow(xu, 0, "", "", t.Launch)
+		// Pass the selector through: an app that does not set _NET_WM_PID (any raw
+		// X client, anything on a display without a session manager) is otherwise
+		// unfindable by pid, while the request already said which window it wants.
+		id, err := resolveAndActivateWindow(xu, t.Display, t.PID, t.Class, t.Title, t.Launch)
 		if err != nil {
 			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "launch %q: %v", t.Launch, err)
 		}
@@ -217,7 +305,7 @@ func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 			}
 			return info.ID, nil
 		}
-		id, err := resolveAndActivateWindow(xu, t.PID, t.Class, t.Title, "")
+		id, err := resolveAndActivateWindow(xu, t.Display, t.PID, t.Class, t.Title, "")
 		if err != nil {
 			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", err)
 		}
@@ -305,7 +393,19 @@ func (a *automationAPI) handleExec(w http.ResponseWriter, r *http.Request) {
 	// Ordered so that a malformed request is refused before it can touch X at all:
 	// every check up to and including runTimeout is pure, so a typo costs no
 	// connection and no pointer movement.
-	if err := automation.ValidateSteps(req.Steps); err != nil {
+	// Same rule as the run: a request that names a window lets a step inherit it,
+	// so validating a script the runner would then accept is the point (this used to
+	// answer 400 for a body that runs fine from the CLI).
+	var err error
+	if req.Class != "" || req.Title != "" {
+		err = automation.ValidateScript(automation.Script{
+			Steps:  req.Steps,
+			Window: &automation.WindowTarget{Class: req.Class, Title: req.Title},
+		})
+	} else {
+		err = automation.ValidateSteps(req.Steps)
+	}
+	if err != nil {
 		writeAPIError(w, badRequestToAPI(err))
 		return
 	}
@@ -355,10 +455,20 @@ func (a *automationAPI) handleExec(w http.ResponseWriter, r *http.Request) {
 		stopOnError = *req.StopOnError
 	}
 
+	// Hand the resolved target to the script as its window selector, so a step may
+	// say `wait_until: window` without repeating the class the request already gave
+	// (the YAML path has always inherited it; HTTP could not, and answered 400 for a
+	// script that runs fine from the CLI).
+	var runWindow *automation.WindowTarget
+	if req.Class != "" || req.Title != "" {
+		runWindow = &automation.WindowTarget{Class: req.Class, Title: req.Title}
+	}
+
 	res, runErr := automation.RunSteps(automation.RunOptions{
 		Script: automation.Script{
 			Name:   "http-exec",
 			Steps:  req.Steps,
+			Window: runWindow,
 			Target: &automation.TargetConfig{Type: "x11", Display: req.Display},
 		},
 		WindowID:       winID,
@@ -690,7 +800,29 @@ func (a *automationAPI) handleAbort(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ids := a.runs.AbortAll()
+	// Optional body: {"run_id":"r7"} cancels that run only. Without it, or with an
+	// empty body, this keeps its old meaning of "stop everything", which is what a
+	// human wants from a shell and not necessarily what an agent wants.
+	var body struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil && body.RunID == "" {
+		// A body that is absent or not JSON is the documented "abort everything"
+		// request, so a parse failure must not reject it.
+		body.RunID = ""
+	}
+
+	var ids []string
+	if body.RunID != "" {
+		if !a.runs.Abort(body.RunID) {
+			writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest,
+				"no run with id %q (in flight: %v)", body.RunID, a.runs.Active()))
+			return
+		}
+		ids = []string{body.RunID}
+	} else {
+		ids = a.runs.AbortAll()
+	}
 
 	// Cancelling the token stops the run at its next check; the buttons come free
 	// in case it was interrupted between a press and its release.

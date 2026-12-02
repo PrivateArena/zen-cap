@@ -43,6 +43,11 @@ type ScreenshotOptions struct {
 	// Inline asks for the PNG back as base64 in the response, capped by
 	// api_max_inline_bytes. Additive: without it the response is unchanged.
 	Inline bool `json:"inline"`
+	// Display names the X display to work on (":55", or a second seat). Empty
+	// means the daemon's own $DISPLAY. Without it, a request that launches a
+	// program and a request that looks for its window could not be aimed at the
+	// same screen, which is the normal shape of a headless sandbox.
+	Display string `json:"display"`
 }
 
 type CollaborateRequest struct {
@@ -222,14 +227,14 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 	var windowSelect bool
 	x, y, w, h := -1, -1, 0, 0
 
-	xu, err := xgbutil.NewConn()
+	xu, err := automation.Connect(opts.Display)
 	if err != nil {
 		return "", fmt.Errorf("failed to connect to X: %w", err)
 	}
 	defer xu.Conn().Close()
 
 	if opts.Launch != "" || opts.PID > 0 || opts.Class != "" || opts.Title != "" {
-		winID, err := resolveAndActivateWindow(xu, opts.PID, opts.Class, opts.Title, opts.Launch)
+		winID, err := resolveAndActivateWindow(xu, opts.Display, opts.PID, opts.Class, opts.Title, opts.Launch)
 		if err != nil {
 			return "", err
 		}
@@ -250,7 +255,7 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 				windowID = id
 			} else {
 				// Try matching as title or class name directly
-				winID, err := resolveAndActivateWindow(xu, 0, opts.Window, opts.Window, "")
+				winID, err := resolveAndActivateWindow(xu, opts.Display, 0, opts.Window, opts.Window, "")
 				if err != nil {
 					return "", fmt.Errorf("failed to find window matching %q: %w", opts.Window, err)
 				}
@@ -281,7 +286,7 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 
 	var chosenAction string
 	capCfg := capture.CaptureConfig{
-		Display:         "",
+		Display:         opts.Display,
 		X:               x,
 		Y:               y,
 		Width:           w,
@@ -322,19 +327,52 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 	return absPath, nil
 }
 
-func resolveAndActivateWindow(xu *xgbutil.XUtil, pid int, class string, title string, launchCmd string) (uint32, error) {
+// resolveAndActivateWindow optionally starts launchCmd and waits for its window.
+//
+// display is the screen the child is started on and the one searched afterwards.
+// They must be the same screen: "launch" + "display" used to start the app on the
+// daemon's display and then look for its window on the requested one, which cannot
+// ever be found.
+func resolveAndActivateWindow(xu *xgbutil.XUtil, display string, pid int, class string, title string, launchCmd string) (uint32, error) {
 	var spawnedPID int
 	if launchCmd != "" {
-		parts := strings.Fields(launchCmd)
-		if len(parts) > 0 {
-			cmd := exec.Command(parts[0], parts[1:]...)
-			err := cmd.Start()
-			if err != nil {
-				return 0, fmt.Errorf("failed to launch application: %w", err)
+		// Run it through a shell so a quoted argument survives: "scrcpy
+		// --window-title 'Pixel 3a'" used to be split on every space, which reached
+		// the program as four arguments and a truncated title. The command is then
+		// exec'd, so the process started here becomes the program itself and
+		// _NET_WM_PID still identifies it (a plain shell wrapper would leave the
+		// window owned by a child of the pid being waited on).
+		shell := "bash"
+		if _, err := exec.LookPath(shell); err != nil {
+			shell = "sh"
+			if _, err2 := exec.LookPath(shell); err2 != nil {
+				return 0, fmt.Errorf("no shell available to launch %q", launchCmd)
 			}
-			spawnedPID = cmd.Process.Pid
-			fmt.Printf("[API] Launched application %q (PID: %d). Waiting for window...\n", launchCmd, spawnedPID)
 		}
+		line := launchCmd
+		if !strings.ContainsAny(line, ";|&") && !strings.HasPrefix(line, "exec ") {
+			line = "exec " + line
+		}
+		cmd := exec.Command(shell, "-c", line)
+		if display != "" {
+			// The child inherits this daemon's environment, so without this an app
+			// asked for on ":55" appears on the daemon's display instead — and the
+			// window search then runs on ":55", so it can never be found.
+			cmd.Env = append(os.Environ(), "DISPLAY="+display)
+		}
+		if err := cmd.Start(); err != nil {
+			return 0, fmt.Errorf("failed to launch application: %w", err)
+		}
+		spawnedPID = cmd.Process.Pid
+		// Reap it: nothing here ever waited, so every launched program that exited
+		// left a zombie child on a long-lived daemon.
+		go func() { _ = cmd.Wait() }()
+		shown := display
+		if shown == "" {
+			shown = os.Getenv("DISPLAY")
+		}
+		fmt.Printf("[API] Launched %q (PID %d) on display %s. Waiting for its window...\n",
+			launchCmd, spawnedPID, shown)
 	}
 
 	if pid == 0 && class == "" && title == "" {

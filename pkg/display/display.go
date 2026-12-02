@@ -31,6 +31,15 @@ type WindowDetail struct {
 	MapState string   // viewable | unviewable | unmapped
 	Active   bool     // the window named by _NET_ACTIVE_WINDOW
 	States   []string // raw _NET_WM_STATE atom names
+
+	// Grabbability, reported rather than silently used to filter the listing.
+	// Without these a caller cannot tell "this window is not in the list" from
+	// "this window cannot be read", and a 1x1 InputOnly helper window (SDL2, GTK
+	// and friends map one per app, carrying the app's own WM_CLASS) is exactly the
+	// case that looks like a bug in the matcher instead of a bug in the selector.
+	Depth            int  // colour depth in bits; 0 for an InputOnly window
+	HasPixels        bool // InputOutput: it has a drawable that can be captured
+	OverrideRedirect bool // popups, menus, tooltips: unmanaged by the window manager
 }
 
 type DisplayManager interface {

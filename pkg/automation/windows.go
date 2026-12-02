@@ -34,6 +34,22 @@ type WindowInfo struct {
 	State    WindowState `json:"state"`
 	Active   bool        `json:"active"`
 	MapState string      `json:"map_state"` // viewable | unviewable | unmapped
+
+	// Geometry is the CLIENT rectangle in root coordinates: what a window-scoped
+	// run captures and clicks in. FrameGeometry is the decorated rectangle the user
+	// sees (title bar and borders included), when a window manager added them.
+	// Comparing the two is how you tell a reparenting window manager from a bare
+	// Xvfb, and how you spot a coordinate bug of the kind AGENTS.md warns about.
+	FrameGeometry WindowGeom `json:"frame_geometry,omitempty"`
+
+	// Whether this window can actually be looked at. An InputOnly window has no
+	// pixels: SDL2, GTK and friends map a 1x1 InputOnly helper carrying the app's
+	// own WM_CLASS, and grabbing one fails with an X Match error that FFmpeg
+	// reports as "Permission denied". Such windows are excluded from the listing,
+	// so report the reason instead of omitting it in silence.
+	HasPixels        bool `json:"has_pixels"`
+	Depth            int  `json:"depth"` // bits; 0 means there is nothing to read
+	OverrideRedirect bool `json:"override_redirect"`
 }
 
 // WindowState is the derived, agent-friendly reading of _NET_WM_STATE plus the
@@ -337,15 +353,21 @@ func DescribeDisplayOn(xu *xgbutil.XUtil, displayName string) (DisplayState, err
 // the frame geometry with the client geometry the automation space uses.
 func windowInfoFrom(xu *xgbutil.XUtil, d display.WindowDetail) WindowInfo {
 	info := WindowInfo{
-		ID:       d.ID,
-		IDHex:    fmt.Sprintf("0x%x", d.ID),
-		PID:      d.PID,
-		Class:    d.Class,
-		Instance: d.Instance,
-		Title:    d.Title,
-		Active:   d.Active,
-		MapState: d.MapState,
-		Geometry: WindowGeom{X: d.Geometry.X, Y: d.Geometry.Y, W: d.Geometry.Width, H: d.Geometry.Height},
+		ID:               d.ID,
+		IDHex:            fmt.Sprintf("0x%x", d.ID),
+		PID:              d.PID,
+		Class:            d.Class,
+		Instance:         d.Instance,
+		Title:            d.Title,
+		Active:           d.Active,
+		MapState:         d.MapState,
+		HasPixels:        d.HasPixels,
+		Depth:            d.Depth,
+		OverrideRedirect: d.OverrideRedirect,
+		Geometry:         WindowGeom{X: d.Geometry.X, Y: d.Geometry.Y, W: d.Geometry.Width, H: d.Geometry.Height},
+		// d.Geometry is the decorated rectangle; the next line overwrites it with
+		// the client one, so keep the frame rect here.
+		FrameGeometry: WindowGeom{X: d.Geometry.X, Y: d.Geometry.Y, W: d.Geometry.Width, H: d.Geometry.Height},
 	}
 	if g, err := CurrentGeometry(xu, d.ID, false); err == nil {
 		info.Geometry = g

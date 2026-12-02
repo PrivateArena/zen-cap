@@ -555,7 +555,47 @@ func runCommand(step Step, ctx *ExecContext) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(c, "bash", "-c", step.Command)
-	return cmd.Run()
+	// The output used to be thrown away, so a script that wanted to read anything
+	// had to redirect it to a file and follow up with a "file" step. It is kept
+	// bounded because the response is JSON and the log is capped.
+	out := &cappedWriter{max: 8 * 1024}
+	cmd.Stdout, cmd.Stderr = out, out
+	runErr := cmd.Run()
+	if text := strings.TrimRight(string(out.buf), "\n"); text != "" {
+		ctx.setData(map[string]interface{}{"output": text, "output_truncated": out.dropped})
+		if step.Output != "" {
+			ctx.Variables[step.Output] = text
+		}
+		preview := text
+		if len(preview) > 200 {
+			preview = preview[:200] + "…"
+		}
+		ctx.logf("[Automation] Command output (%d bytes): %s", len(text), strings.ReplaceAll(preview, "\n", " | "))
+	}
+	return runErr
+}
+
+// cappedWriter keeps the first max bytes of a command's output and remembers that
+// it dropped the rest, so a chatty command cannot grow a JSON response without
+// bound.
+type cappedWriter struct {
+	buf     []byte
+	max     int
+	dropped bool
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if room := w.max - len(w.buf); room > 0 {
+		if len(p) > room {
+			w.dropped = true
+			w.buf = append(w.buf, p[:room]...)
+		} else {
+			w.buf = append(w.buf, p...)
+		}
+	} else {
+		w.dropped = true
+	}
+	return len(p), nil
 }
 
 func runClipboard(step Step, ctx *ExecContext) error {
@@ -1112,21 +1152,37 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 	if sel == nil {
 		sel = ctx.RunWindow
 	}
-	if sel == nil {
-		return fmt.Errorf("wait_until %q requires a window selector (none on the step, and the script targets the screen)", cond)
-	}
 	x11 := ctx.x11ctx()
 	if x11 == nil {
 		return fmt.Errorf("wait_until %q requires an x11 or vfb target", cond)
 	}
 	xu := x11.XUtil()
 
+	// One probe answers the condition, whichever way the window was named: the
+	// step's own selector, the script's selector (inherited), or — when the run is
+	// already scoped to a window, which is how an HTTP request resolves its target
+	// — the id the run is aimed at.
+	var probe func() (uint32, error)
+	switch {
+	case sel != nil:
+		probe = func() (uint32, error) { return ResolveWindow(xu, sel) }
+	case x11.WinID() != 0:
+		id := x11.WinID()
+		probe = func() (uint32, error) {
+			if _, err := DescribeWindow(xu, id); err != nil {
+				return 0, err
+			}
+			return id, nil
+		}
+	default:
+		return fmt.Errorf("wait_until %q requires a window selector (none on the step, and the run is not window-scoped)", cond)
+	}
+
 	want := cond == "window"
 	poller := newScreenPoller(ctx, timeout, statePollInterval)
 	for {
 		res, err := poller.tick(func() (bool, error) {
-			_, err := ResolveWindow(xu, sel)
-			if err != nil {
+			if _, err := probe(); err != nil {
 				return !want, nil
 			}
 			return want, nil
@@ -1136,10 +1192,8 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		}
 		if res == outDone {
 			// Re-resolve for the report: the id the condition matched is the id the
-			// agent wants to address next. Note `sel`, not `step.Window` — with an
-			// inherited selector the step's own field is nil, which used to make this
-			// report "window 0x0 \"\"" and store an empty window in the step data.
-			id, _ := ResolveWindow(xu, sel)
+			// agent wants to address next.
+			id, _ := probe()
 			info, infoErr := DescribeWindow(xu, id)
 			if infoErr != nil {
 				info = WindowInfo{ID: id, IDHex: fmt.Sprintf("0x%x", id)}
@@ -1150,11 +1204,11 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 			return nil
 		}
 		if res == outTimeout {
-			// `sel`, again: step.Window is nil for an inherited selector, and this
-			// message used to panic on exactly the path that produces it.
 			title, class := "", ""
 			if sel != nil {
 				title, class = sel.Title, sel.Class
+			} else {
+				class = fmt.Sprintf("0x%x", x11.WinID())
 			}
 			return fmt.Errorf("timed out after %v waiting for %s: no window matching title=%q class=%q%s",
 				timeout, cond, title, class, poller.captureNote())
