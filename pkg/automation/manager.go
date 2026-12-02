@@ -71,7 +71,11 @@ func (m *Manager) loadScripts() error {
 			continue
 		}
 		ext := filepath.Ext(file.Name())
-		if ext != ".yaml" && ext != ".yml" {
+		// Compared lowercased, the way ListStoredScripts compares: `Foo.YAML` is the
+		// same kind of file as `Foo.yaml`, and a listing that reported it valid while the
+		// loader refused to even open it left the two disagreeing about what exists
+		// (2026-12-02 review). Keep this rule in step with scripts.go.
+		if low := strings.ToLower(ext); low != ".yaml" && low != ".yml" {
 			continue
 		}
 

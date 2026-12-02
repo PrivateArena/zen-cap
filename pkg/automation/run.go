@@ -49,6 +49,21 @@ func RunCodes() []string {
 const (
 	maxTrackedResults = 4096
 	maxTrackedLogs    = 2048
+	// maxTrackedBytes bounds the trace by BYTES next to the entry count, because
+	// the count alone is not a bound when one entry can be megabytes: `screenshot
+	// inline: true` puts the whole base64 PNG into StepResult.Data (up to
+	// api_max_inline_bytes, default 8 MiB of file = 11.2 MB of base64), and 4096
+	// such entries counted by maxTrackedResults would retain 45.8 GB — the AGENTS.md
+	// incident shape, now reachable from a `loop` in YAML. 16 MiB keeps a couple of
+	// inline frames (the documented one-shot `exec` + `inline` use still returns the
+	// image). Only payloads bigger than maxTraceRefBytes are subject to the budget:
+	// ordinary step data (coordinates, paths) always fits the trace, and the count
+	// cap already bounds how many of them a run can keep.
+	maxTrackedBytes = 16 << 20
+	// maxTraceRefBytes bounds what a budgeted-out payload may still keep of its
+	// small fields; a "reference" bigger than this is not a reference. It is also
+	// the size above which a payload counts as "big" for the byte budget.
+	maxTraceRefBytes = 8 << 10
 )
 
 // RunError is the typed failure of a run. StepIndex is -1 when the failure is
@@ -376,19 +391,43 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 
 	tgt, winID, runErr := openRunTarget(opts, token, logf)
 	if runErr != nil {
+		// A run that dies before the engine starts must still say why: this line is
+		// what `lines`/`last_log` of a background run carry for exactly the failures
+		// people debug (no display, no window, dead target) — without it they are
+		// empty for every failure that never reached a step.
+		logf("[Automation] Run %s failed before the first step: %v", token.ID, runErr)
 		// Still hand back the (empty) envelope: a caller reading .ok/.steps must get
-		// a well-formed answer even when the window was already gone.
+		// a well-formed answer even when the window was already gone — and the log
+		// so far, which is where the reason lives.
 		res.OK = false
+		res.Log = tracker.logs
 		return res, runErr
 	}
 	defer func() { _ = tgt.Close() }()
 
 	// Watchdog: the hard ceiling. Cancelling the token is the same mechanism a
-	// user abort uses, so no step has to know about timeouts specifically.
+	// user abort uses, so no step has to know about timeouts specifically. Stopped
+	// once, by the defer below: a second explicit Stop (the old code had both) is
+	// noise — the timer is single-shot and the defer already covers the panics.
 	var watchdog *time.Timer
 	if opts.Timeout > 0 {
 		watchdog = time.AfterFunc(opts.Timeout, func() { token.CancelWith(CodeTimeout) })
 		defer watchdog.Stop()
+	}
+
+	// A seeded match belongs to the coordinate space of the run that produced it.
+	// A stale point from a bigger window would click outside a smaller one (or
+	// past the capture entirely, which the input layer clamps or loses), so the
+	// point is clamped into the space THIS run addresses — and the clamp is
+	// logged, because a click that moved is exactly what the reader must see.
+	sx, sy := seedX(opts.SeedLastFound), seedY(opts.SeedLastFound)
+	if opts.SeedLastFound != nil {
+		if w, h := tgt.ScreenSize(); w > 0 && h > 0 {
+			if cx, cy := clampPoint(sx, sy, w, h); cx != sx || cy != sy {
+				logf("[Automation] Seeded last-found point (%d,%d) is outside the %dx%d target; clicking (%d,%d) instead", sx, sy, w, h, cx, cy)
+				sx, sy = cx, cy
+			}
+		}
 	}
 
 	vars := make(map[string]interface{}, len(opts.SeedVars)+8)
@@ -398,8 +437,8 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 
 	ctx := &ExecContext{
 		runTimeout:     opts.Timeout,
-		LastFoundX:     seedX(opts.SeedLastFound),
-		LastFoundY:     seedY(opts.SeedLastFound),
+		LastFoundX:     sx,
+		LastFoundY:     sy,
 		hasFound:       opts.SeedLastFound != nil,
 		Target:         tgt,
 		AbortChan:      token.Abort,
@@ -444,9 +483,6 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 			// stuck": the releases are fired blind. Say exactly that.
 			ctx.logf("[Automation] Pointer buttons force-released (safety net)")
 		}
-	}
-	if watchdog != nil {
-		watchdog.Stop()
 	}
 
 	// Report the terminal reason: a watchdog cancellation is a timeout, a
@@ -562,6 +598,9 @@ func (e stepErr) Error() string {
 // abortCode reports why a cancelled run stopped: the watchdog's timeout is not a
 // user abort, and reporting "aborted by user" for a ceiling the caller itself set
 // sends an agent looking for a phantom.
+// seedX/seedY read the optional seeded match position (RunOptions.SeedLastFound);
+// a nil seed means "nothing has matched yet" and contributes (0,0) only because
+// hasFound gates its use.
 func seedX(p *FoundPoint) int {
 	if p == nil {
 		return 0
@@ -576,6 +615,28 @@ func seedY(p *FoundPoint) int {
 	return p.Y
 }
 
+// clampPoint pulls a point into the [0,w-1]x[0,h-1] coordinate space of a target,
+// which is what RunSteps does to a seeded last-found point (a stale match from a
+// bigger window must not click outside a smaller one).
+func clampPoint(x, y, w, h int) (int, int) {
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	if w > 0 && x >= w {
+		x = w - 1
+	}
+	if h > 0 && y >= h {
+		y = h - 1
+	}
+	return x, y
+}
+
+// abortCode reports why a cancelled run stopped: the watchdog's timeout is not a
+// user abort, and reporting "aborted by user" for a ceiling the caller itself set
+// sends an agent looking for a phantom.
 func abortCode(token *RunToken) string {
 	if token != nil {
 		if r := token.Reason(); r != "" {
@@ -649,6 +710,7 @@ type stepTracker struct {
 	results          []StepResult
 	logs             []string
 	Seq              int
+	dataBytes        int
 	resultsTruncated bool
 	logsTruncated    bool
 }
@@ -658,7 +720,46 @@ func (s *stepTracker) appendResult(r StepResult) {
 		s.resultsTruncated = true
 		return
 	}
+	if len(r.Data) > maxTraceRefBytes && s.dataBytes+len(r.Data) > maxTrackedBytes {
+		// A big payload no longer fits the run's byte budget. The trace keeps a
+		// bounded reference; the bytes stay on the returned step data
+		// (ctx.LastResult), which the next step overwrites — the file on disk is
+		// the durable copy. Without this, N `screenshot inline: true` steps in a
+		// `loop` accumulate unbounded memory inside one retained RunResult.
+		r.Data = traceByteRef(r.Data)
+	}
+	s.dataBytes += len(r.Data)
 	s.results = append(s.results, r)
+}
+
+// traceByteRef renders what the trace keeps of an over-budget step payload: the
+// one field the engine puts megabytes into ("base64") is replaced by its size, so
+// a reader still sees the step ran, where its file is, and that the image was
+// dropped for budget reasons rather than never inlined. A payload that is not a
+// JSON object, or that stays oversized without the image, collapses to just its
+// size — a reference must itself be small (maxTraceRefBytes).
+func traceByteRef(data json.RawMessage) json.RawMessage {
+	sizeOnly := json.RawMessage(fmt.Sprintf(`{"data_dropped_bytes":%d}`, len(data)))
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return sizeOnly
+	}
+	dropped := 0
+	if b, ok := fields["base64"]; ok {
+		dropped = len(b)
+		delete(fields, "base64")
+	}
+	if dropped == 0 {
+		// Nothing recognisably big to strip: keep only the shape's size, since
+		// whatever made this payload big is still in there.
+		return sizeOnly
+	}
+	fields["data_dropped_bytes"] = json.RawMessage(strconv.Itoa(dropped))
+	b, err := json.Marshal(fields)
+	if err != nil || len(b) > maxTraceRefBytes {
+		return sizeOnly
+	}
+	return b
 }
 
 func (s *stepTracker) appendLog(line string) {

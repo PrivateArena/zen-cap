@@ -6,13 +6,13 @@ steps:
     duration: 1s
   - action: if_found
     type: image
-    target: templates/save.png
+    target: templates/save_december_crop.png
     region: BL
     similarity: 0.9            # alias of confidence; see AUTOMATION_API.md section 5
     wait_timeout: 1s
     steps:
       - action: log
-        message: "Image save.png found, clicking it..."
+        message: "Image save_december_crop.png found, clicking it..."
       - action: click
         x: -1
         y: -1
@@ -24,7 +24,7 @@ steps:
       #  message: "Found and clicked the target image!"
     else:
       - action: log
-        message: "Target image save.png was not found!"
+        message: "Target image save_december_crop.png was not found!"
       #- action: notify
       #  title: "Failed"
       #  message: "Target image not found on screen within timeout."

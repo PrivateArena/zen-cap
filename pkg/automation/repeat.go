@@ -1,12 +1,20 @@
 package automation
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
 	"zen-cap/pkg/config"
 	"zen-cap/pkg/target"
 )
+
+// errStopRequested marks a round that ended because the script itself said so (`action: stop`).
+// It is a private sentinel, never returned to a caller: RunRepeated turns it into a clean nil.
+// It exists because a bool cannot distinguish "this round happened to be clean" from "the script
+// declared itself finished", and the first version of the loop conflated them — a bot whose last
+// step says "done for today" restarted forever (measured: 50 rounds, all 50 reporting Stopped).
+var errStopRequested = errors.New("the script ended itself with `action: stop`")
 
 // RepeatOptions configures RunRepeated.
 type RepeatOptions struct {
@@ -39,6 +47,9 @@ type RepeatOptions struct {
 	TargetOverride target.Target
 
 	// Between is the pause before restarting a script that finished or failed.
+	// RunRepeated floors it at minBetween: a forever bot whose round fails fast
+	// must not hot-spin against X and the log (see RunRepeated). Negative values
+	// are refused by the callers (CLI flag, HTTP `between`), not clamped silently.
 	Between time.Duration
 
 	// Stop ends the loop: closed, the current round is cancelled and the round is
@@ -70,6 +81,14 @@ type RepeatOptions struct {
 	OnResult func(round int, res *RunResult, runErr *RunError)
 }
 
+// minBetween is the floor RunRepeated enforces on RepeatOptions.Between. The
+// failure it prevents is measured, not hypothetical: with `--between 0` and a step
+// that fails instantly the CLI ran 986,117 rounds in 3 s (~277/s), hammering X and
+// the log with a forever bot that ends every round in microseconds. 100 ms caps a
+// fast-failing loop at 10 rounds/s — still brisk enough to catch a mirror that just
+// came back, slow enough that a wrong selector cannot flood the session.
+const minBetween = 100 * time.Millisecond
+
 // RunRepeated runs a script over and over until Stop is closed, which is the whole
 // point: the failure it is designed for is "the window is not there yet". A scrcpy
 // mirror that dies halfway through a shift must be picked up by the next round, not
@@ -84,6 +103,11 @@ type RepeatOptions struct {
 func RunRepeated(opts RepeatOptions) error {
 	if opts.OnLog == nil {
 		opts.OnLog = func(string, ...interface{}) {}
+	}
+	// The floor lives here, in the single restart path both callers share, so the
+	// CLI and the HTTP API cannot drift into one hot-spinning and one not.
+	if opts.Between < minBetween {
+		opts.Between = minBetween
 	}
 	for round := 1; ; round++ {
 		// Checked *before* the round starts: a Stop that lands between two rounds must
@@ -111,6 +135,11 @@ func RunRepeated(opts RepeatOptions) error {
 		if stopped(opts.Stop) {
 			return nil
 		}
+		// A script that stopped itself is done, in the loop sense: it asked to end, not to be
+		// retried. Checked before Once so a one-shot run never sees the sentinel either.
+		if errors.Is(err, errStopRequested) {
+			return nil
+		}
 		if opts.Once {
 			return err
 		}
@@ -119,16 +148,30 @@ func RunRepeated(opts RepeatOptions) error {
 			// round (typo in a template path) looks identical to one that succeeds.
 			opts.OnLog("[Automation] round %d failed: %v (restarting)", round, err)
 		}
-		if opts.Between > 0 {
-			timer := time.NewTimer(opts.Between)
-			select {
-			case <-timer.C:
-			case <-chanOf(opts.Stop):
-				timer.Stop()
-				return nil
-			}
+		// Between is floored above, so every restart waits at least minBetween. A
+		// nil Stop selects on a nil channel, which blocks forever — the semantics
+		// wanted when there is nothing to wait for (the old chanOf wrapper existed
+		// to say that; it was a no-op).
+		timer := time.NewTimer(opts.Between)
+		select {
+		case <-timer.C:
+		case <-opts.Stop:
+			timer.Stop()
+			return nil
 		}
 	}
+}
+
+// roundTokenName labels the run token of one round. A restarting run is
+// `loop:<name>#<round>`; a ONE-SHOT run (RepeatOptions.Once, which is plain
+// `automation-run` without --loop) is `run:<name>` — calling the single pass of
+// a non-loop run "loop:name#1" put a token id on the abort endpoint that
+// contradicted what the caller asked for.
+func roundTokenName(opts RepeatOptions, round int) string {
+	if opts.Once {
+		return fmt.Sprintf("run:%s", opts.Script.Name)
+	}
+	return fmt.Sprintf("loop:%s#%d", opts.Script.Name, round)
 }
 
 // runOnce executes a single round: token, Stop bridge, the steps, the report.
@@ -136,11 +179,17 @@ func runOnce(opts RepeatOptions, round int) error {
 	if opts.OnRoundStart != nil {
 		opts.OnRoundStart(round)
 	}
-	token := NewRunToken(fmt.Sprintf("loop:%s#%d", opts.Script.Name, round))
-	// Bridge Stop to the token, retiring the bridge when the round ends: a goroutine
-	// parked on an open channel for every round of a forever bot would be a leak.
+	token := NewRunToken(roundTokenName(opts, round))
+	// Bridge Stop to the token, retiring the bridge when the round ends. Exactly one
+	// party owns close(finished) — the caller, via the defer below — because closing
+	// in both places double-closes and panics. The goroutine used to close it itself,
+	// which nothing else ever did: every round that ended without an abort parked its
+	// bridge goroutine (holding the whole RepeatOptions: Script, SeedVars) for the
+	// life of the process — 299 leaked goroutines measured after 300 rounds. This is
+	// the shape RunScript already gets right (engine.go).
 	if opts.Stop != nil {
 		finished := make(chan struct{})
+		defer close(finished)
 		go func() {
 			select {
 			case <-opts.Stop:
@@ -148,7 +197,6 @@ func runOnce(opts RepeatOptions, round int) error {
 			case <-token.Done():
 			case <-finished:
 			}
-			close(finished)
 		}()
 	}
 
@@ -169,10 +217,15 @@ func runOnce(opts RepeatOptions, round int) error {
 	if opts.OnResult != nil {
 		opts.OnResult(round, res, runErr)
 	}
-	if runErr == nil {
-		return nil
+	if runErr != nil {
+		return runErr
 	}
-	return runErr
+	// res.Stopped is set for a `stop` step (run.go); the run is clean, and the script's intent
+	// is that nothing after it runs again — today or in a later round.
+	if res != nil && res.Stopped {
+		return errStopRequested
+	}
+	return nil
 }
 
 // stopped reports whether a Stop channel is closed (nil channel: never).
@@ -186,15 +239,4 @@ func stopped(stop <-chan struct{}) bool {
 	default:
 		return false
 	}
-}
-
-// chanOf turns a possibly-nil channel into one that can be selected on without
-// panicking: a nil channel blocks forever, which is exactly the semantics wanted
-// when there is nothing to wait for.
-func chanOf(c <-chan struct{}) <-chan struct{} {
-	if c == nil {
-		blocked := make(chan struct{})
-		return blocked
-	}
-	return c
 }

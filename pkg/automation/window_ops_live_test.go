@@ -639,3 +639,37 @@ func TestLiveMaximizeAndRestore(t *testing.T) {
 		t.Errorf("window is still %s after restore", why)
 	}
 }
+
+// TestLiveSetInputFocusFallback pins the exact API misuse that made the RaiseAndFocus
+// fallback dead code that lies: SetInputFocus is a *void* request, and Check() on the
+// unchecked cookie always returns "Cannot call 'Check' on a cookie that is not
+// expecting a possible error" — so a fallback that worked was reported as a failed
+// click step. The Checked form must return nil for a valid window and the real X error
+// (BadWindow) for a bogus id. Run under Xvfb:
+//
+//	Xvfb :99 -screen 0 1280x800x24 &  DISPLAY=:99 go test ./pkg/automation/ -run Live
+func TestLiveSetInputFocusFallback(t *testing.T) {
+	xu := liveConn(t)
+	id := newLiveWindow(t, xu, 60, 60, 200, 150, true)
+	if err := setInputFocus(xu, id); err != nil {
+		t.Fatalf("setInputFocus on a valid window: %v — the Checked cookie must be able to report success", err)
+	}
+	if err := setInputFocus(xu, 0xdeadbeef); err == nil {
+		t.Error("setInputFocus on a bogus window id reported success; the X error is being swallowed")
+	}
+}
+
+// TestLiveRaiseAndFocusPlainWindow covers the sequence end to end: raising a mapped
+// window and asking for activation must succeed, and a dead id must be an error.
+// Under Xvfb (no WM) ActiveWindowReq's client event is accepted, so this exercises
+// the polite route; the fallback itself is pinned by TestLiveSetInputFocusFallback.
+func TestLiveRaiseAndFocusPlainWindow(t *testing.T) {
+	xu := liveConn(t)
+	id := newLiveWindow(t, xu, 40, 40, 200, 150, true)
+	if err := RaiseAndFocus(xu, id); err != nil {
+		t.Fatalf("RaiseAndFocus on a mapped window: %v", err)
+	}
+	if err := RaiseAndFocus(xu, 0xdeadbeef); err == nil {
+		t.Error("RaiseAndFocus on a dead window id reported success")
+	}
+}

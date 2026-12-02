@@ -173,10 +173,15 @@ func (p *screenPoller) step(regionStr string, fn func(haystack image.Image, offX
 		b := haystack.Bounds()
 		rx, ry, rw, rh, err := ParseRegion(regionStr, b.Dx(), b.Dy())
 		if err != nil {
-			if p.ctx.Logger != nil {
-				p.ctx.logf("[Automation] Warning parsing region: %v", err)
-			}
-		} else {
+			// A bad region is a script error that repeats identically every frame:
+			// searching the whole capture instead turns "you typed a box that is not
+			// on screen" into a silent miss that costs the whole timeout.
+			return outDone, fmt.Errorf("invalid region %q: %w", regionStr, err)
+		}
+		// A region that covers the whole capture — `region: FULL`, or a box that happens
+		// to be the frame — is the documented no-op alias for leaving `region` out, so it
+		// must not copy the frame (8.3 MB at 1920x1080) on every poll.
+		if !regionIsWhole(rx, ry, rw, rh, b) {
 			haystack, offX, offY = CropImage(haystack, rx, ry, rw, rh)
 		}
 	}

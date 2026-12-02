@@ -383,17 +383,29 @@ func windowInfoFrom(xu *xgbutil.XUtil, d display.WindowDetail) WindowInfo {
 		info.State = st
 	}
 	if sw, sh := screenPixels(xu); sw > 0 && sh > 0 {
-		g := info.Geometry
-		info.FullyVisible = g.X >= 0 && g.Y >= 0 && g.X+g.W <= sw && g.Y+g.H <= sh
+		info.FullyVisible = clientFullyVisible(info.Geometry, sw, sh)
 	}
 	return info
 }
 
-// screenPixels reports the virtual screen size (width in pixels, height).
-// Multi-head Xinerama setups report the screen of the connection, which is what
-// XGetImage reads from, so it is the right bound for the visibility test.
+// clientFullyVisible reports whether the CLIENT rectangle g lies wholly inside the
+// sw×sh virtual screen. This is the client-vs-frame invariant from AGENTS.md: the
+// window listing shows the frame, but capture and input work on the client area, so the
+// grabbability flag must follow the client rect. It is the same predicate as
+// pkg/target's visibleClip (`clip.Eq(r)` for the client rect intersected with the
+// screen); a window failing it can only be captured as its visible part pasted onto a
+// black canvas, and a template in the clipped-away part will never be found.
+func clientFullyVisible(g WindowGeom, sw, sh int) bool {
+	return g.X >= 0 && g.Y >= 0 && g.X+g.W <= sw && g.Y+g.H <= sh
+}
+
+// screenPixels reports the virtual screen size (width in pixels, height), from
+// the same accessor every other size question in this package asks (xu.Screen,
+// used by picker.go and window_ops.go). Multi-head Xinerama setups report the
+// screen of the connection, which is what XGetImage reads from, so it is the
+// right bound for the visibility test.
 func screenPixels(xu *xgbutil.XUtil) (int, int) {
-	screen := xproto.Setup(xu.Conn()).DefaultScreen(xu.Conn())
+	screen := xu.Screen()
 	if screen == nil {
 		return 0, 0
 	}

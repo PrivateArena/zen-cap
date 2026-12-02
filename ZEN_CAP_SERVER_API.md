@@ -234,7 +234,7 @@ into `"window_id": "…"`.
 {
   "status": "success",
   "ok": true,
-  "run_id": "r7",
+  "run_id": "r9c4d-1",
   "window_id": 4194305,
   "window_title": "Preview",
   "window_class": "org.gnome.Nautilus",
@@ -257,7 +257,12 @@ coordinates, a screenshot path, a window state. `x`/`y` are the coordinates the 
 used, so the next request can be built from them.
 
 A runaway `loop` cannot grow the response without limit: past 4096 trace entries (or
-2048 log lines) the arrays stop and `steps_truncated` / `log_truncated` say so.
+2048 log lines) the arrays stop and `steps_truncated` / `log_truncated` say so. Entries
+are also bounded in **bytes** (16 MiB of step `data` per run): once a run's inline image
+payloads have filled that budget, later entries keep their small fields and replace the
+image with `data_dropped_bytes` (the size of the base64 that was dropped), so a
+`screenshot inline: true` in a `loop forever` cannot accumulate megabytes per round. The
+file at `path` is always complete.
 
 #### Response (Error)
 ```json
@@ -266,7 +271,7 @@ A runaway `loop` cannot grow the response without limit: past 4096 trace entries
   "error": "text \"Submit\" not found within timeout",
   "code": "step_failed",
   "step_index": 1,
-  "run_id": "r8",
+  "run_id": "r9c4d-2",
   "ok": false,
   "steps": [ /* the partial trace, exactly as in a success response */ ]
 }
@@ -285,6 +290,9 @@ part of the answer; even when the target could not be opened at all the body kee
 | 400 | `dangling_goto` | `goto` out of the top-level step list; never a silent success |
 | 403 | `input_disabled` | `deny_api_input` is set and the batch injects input |
 | 404 | `window_not_found` | the selector matched no window |
+| 404 | `run_not_found` | `GET /automation/run?id=` named a run the table does not hold (finished runs are kept for 30 minutes, at most 32 of them) |
+| 404 | `no_output_dir` | `GET /automation/files` on a daemon whose `output_dir` is missing or unreadable |
+| 400 | `no_automation_dir` | `GET /automation/scripts` on a daemon with no `automation_dir` configured — a missing knob, not a server fault (the old 500 `x_error` read as a crash and invited retries) |
 | 409 | `window_gone` | the window died between requests |
 | 429 | `busy_timeout` | another run held the pointer and this request ran out of time |
 | 413 | `too_large` | an explicit `max_inline_bytes` was exceeded |
@@ -306,7 +314,7 @@ which grabs the pointer and keyboard and would deadlock the agent's own input.
   "output": "/tmp/after.png",           // path under output_dir, or an absolute path
   "region": "0,0,800,600",              // "x,y,w,h" or a shorthand (full/TL/BR/…), against the captured area
   "inline": true,
-  "max_inline_bytes": 262144            // optional, never above api_max_inline_bytes
+  "max_inline_bytes": 262144            // optional, never above api_max_inline_bytes (both caps are measured on the base64 text, not the PNG bytes)
 }
 ```
 
@@ -387,7 +395,7 @@ Never blocked by the input gate, so it answers while a run is mid-click.
   "pointer": { "x": 812, "y": 233 },
   "held_buttons": [],
   "deny_api_input": false,
-  "active_runs": ["r7"],
+  "active_runs": ["r9c4d-1"],
   "max_run_seconds": 60
 }
 ```
@@ -398,12 +406,15 @@ what `POST /automation/abort` is for.
 
 ### `POST /automation/abort` — stop everything
 
-Cancels every in-flight run *and* force-releases pointer buttons 1-3, so an aborted
-`drag` cannot leave the desktop acting as if the mouse were held. It never queues
-behind the run it is trying to kill.
+Cancels every in-flight run, **every looping background run** (see
+`POST /automation/run`: a run that restarts itself forever is not something
+"stop everything" may leave going), *and* force-releases pointer buttons 1-3, so an
+aborted `drag` cannot leave the desktop acting as if the mouse were held. It never
+queues behind the run it is trying to kill. A *single-pass* background run is the one
+thing left alone — it ends on its own, and stopping it mid-flight is done by name.
 
 ```json
-{ "status": "success", "aborted": 1, "run_ids": ["r7"], "released_buttons": true }
+{ "status": "success", "aborted": 1, "run_ids": ["r9c4d-1"], "released_buttons": true }
 ```
 
 An optional body names **one** run, which is what an agent wants when a second
@@ -411,11 +422,12 @@ automation is also clicking on the same desktop:
 
 ```bash
 curl -s $BASE/automation/state | jq -r '.active_runs[]'        # what is running
-curl -s -X POST $BASE/automation/abort -d '{"run_id":"r7"}'    # stop that one only
+curl -s -X POST $BASE/automation/abort -d '{"run_id":"r9c4d-1"}'    # stop that one only
 ```
 
 An unknown id is `400` with the ids still in flight, and an empty or absent body
-keeps the old meaning: abort everything.
+means: abort every in-flight run and every looping background run. The ids of the
+background loops stopped appear in `run_ids` alongside the token ids.
 
 #### `launch` and `display` together
 
@@ -444,56 +456,126 @@ with `loop: forever` is now runnable over HTTP — the thing only the CLI could 
 ```bash
 curl -s -X POST $BASE/automation/run -d '{
   "script": "Auto Save Shopee", "display": ":55",
-  "loop": true, "between": "20s", "timeout": "none"}'
-# {"status":"started","run_id":"b1","watch":"/automation/run?id=b1","abort_by":"POST /automation/abort {"run_id":"b1"}"}
+  "loop": true, "between": "20s"}'
+# {"status":"started","run_id":"b7e3a-1","timeout_applied":"none","watch":"/automation/run?id=b7e3a-1","abort_by":"POST /automation/abort {"run_id":"b7e3a-1"}"}
 ```
 
 | field | meaning |
 |---|---|
-| everything `/automation/exec` takes | same body, same validation, same `resolve()`; `script` and `steps`, selectors, `vars`, `last_found` |
+| everything `/automation/exec` takes | same body, same validation, same `resolve()`; `script` and `steps`, selectors, `vars`, `last_found`. The `loop` rows below then **add** refusals (selectors a round cannot re-resolve) and a different `timeout` default |
 | `loop` | restart the script when a round ends — `automation-run --loop`, same function (`automation.RunRepeated`) |
-| `between` | pause between rounds, default `5s` (the CLI default) |
-| `timeout` | `"none"` runs uncapped, which a background run may ask for and a blocking one may not; `api_max_run_duration_seconds` still caps a bounded request |
+| `between` | pause between rounds, default `5s` (the CLI default); `RunRepeated` floors it at 100 ms (a fast-failing round must not hot-spin) and a negative value is a 400 |
+| `timeout` | the ceiling of **one round** for a loop (of the whole run otherwise). **A loop with no `timeout` has no ceiling**, like `automation-run --loop` without `--timeout`; an explicit one is still capped by `api_max_run_duration_seconds`, and `"none"` is accepted for a background run and not for a blocking one. A *single* background pass with no `timeout` keeps the blocking default of `30s` — it is the exec body over another transport |
+| `timeout_applied` (response) | which of those the run actually got: a duration, or `"none"` — also on `GET /automation/run` |
+
+A looping run's `window` must be something each round can find again: a `class`, a
+`title`, or a plain fragment — which is adopted as the script's title selector,
+**overriding** a `title:` the stored script carries, exactly as `--title` overrides the
+file on the command line. What names one concrete window is refused with a 400 that
+starts nothing: `window_id`, a `window` that parses as an id (`0x…` hex or decimal —
+the same parser every other endpoint uses), `window:"active"`/`"interactive"`,
+`window:"screen"`/`"root"`/`"none"` (the whole-screen aliases), a `pid`, and a `launch`.
+Reinterpreting one of those as a title fragment — which an earlier build did — sends a
+`StrictWindow` bot clicking whatever window contains the text.
+
+A round that ends with a top-level `action: stop` is the script's own last word: it ends
+the **loop**, not just the round, and the run finishes as a success. `abort` is the
+other ending — the current step finishes, the round is reported as `aborted`, and no
+next round starts.
+
+The third ending is the supervisor's: **five rounds in a row that each fail in under a
+second end the run as `failed`**, with the reason in `error` and in the log. A round
+that fast never reached the display, so its successor fails the same way, and the
+between-floor turns that into a slow permanent flood. Rounds that fail because the
+window is not there *yet* (`window_not_found`, `window_gone`) are the reason a loop
+exists — waiting for the phone mirror — and they never count toward the cap.
 
 Watching one, three ways:
 
 ```bash
-curl -s "$BASE/automation/run?id=b1&since=0"          # status + log tail + cursor
-curl -s "$BASE/automation/run?id=b1&since=18412"      # only what is new (cheap polling)
-curl -s "$BASE/automation/run?id=b1&since=7&wait=40s" # block up to 40s, return on finish
-curl -s "$BASE/automation/run?id=b1&trace=1"          # include the finished round's step trace
-curl -N "$BASE/automation/run?id=b1&stream=1"         # Server-Sent Events until it ends
+curl -s "$BASE/automation/run?id=b7e3a-1&since=0"          # status + log tail + cursor
+curl -s "$BASE/automation/run?id=b7e3a-1&since=18412"      # only what is new (cheap polling)
+curl -s "$BASE/automation/run?id=b7e3a-1&since=7&wait=40s" # block up to 40s, return on finish
+curl -s "$BASE/automation/run?id=b7e3a-1&trace=1"          # include the finished round's step trace
+curl -N "$BASE/automation/run?id=b7e3a-1&stream=1"         # Server-Sent Events until it ends
 curl -s "$BASE/automation/runs"                       # what is running, and its last log line
 ```
 
+(`GET /automation/runs` carries no log body and takes no cursor parameter — the per-run
+`since` cursor belongs to `GET /automation/run?id=`; an earlier `since_all` parameter
+here was parsed, used, and thrown away, and has been removed.)
+
 ```json
 { "status": "success",
-  "run": { "run_id": "b1", "script": "Auto Save Shopee", "display": ":55", "loop": true,
-           "status": "running", "round": 3, "round_started_at": "…", "steps": 9,
+  "run": { "run_id": "b7e3a-1", "script": "Auto Save Shopee", "display": ":55", "loop": true,
+           "timeout_applied": "none", "status": "running", "round": 3,
+           "round_started_at": "…", "steps": 9,
            "next": 18420, "lines": ["[Automation] Loop iteration 3", "…"],
            "finished": false } }
 ```
 
+`status` is `running` while the bot works; the **terminal states** are `done`, `failed`,
+`aborted`, `timeout` and `error` (mapped from the engine's outcome by `backgroundStatus`).
+The *why* — the engine's own code (`step_failed`, `window_gone`, …) — lives in `error`,
+never in `status`, so "is it still going" is a comparison against six strings.
+`ended_at` and `round_started_at` are **absent** while they have no value (a finished
+run carries `ended_at`; a run between rounds may still omit `round_started_at`) — a
+missing field means "not set", never a zero timestamp.
+
+`id` is required on `GET /automation/run` (its absence is a 400 pointing at
+`GET /automation/runs`; an unknown id is 404 `run_not_found`). `since` must be a plain
+non-negative integer — `1e5`, `1.5` and `12abc` are 400s, not silently `1` — and it
+applies to **`stream=1` too**: a reconnecting stream that sends its last cursor resumes
+there instead of replaying the retained log.
+
 `wait` returns as soon as the run **ends**; if the wait expires first you get the current
-state and the same cursor, which is what makes polling cheap without a subscription.
+state and the same cursor, which is what makes polling cheap without a subscription. Its
+ceiling is **the deadline the server actually enforces**, not a number typed into the
+handler: `api_max_run_duration_seconds + 60s` (the server's write timeout), less the
+15 s the answer needs to be written — `1m45s` with the shipped default of 60 — and
+never more than `5m` (past that, `stream=1` is the form built for it). A `wait` longer
+than the limit is a 400 that names the limit, rather than an EOF arriving later.
 
 `next` is an absolute line count, not an index into the returned tail, so a client that
 polls every few seconds ships a few hundred bytes instead of the whole log. The tail
 keeps 4000 lines (`dropped_lines` says how many went by). A finished run keeps its trace
-for 30 minutes; at most 8 background runs may be live.
+for 30 minutes **or until the table overflows**: reclamation runs on every read as well
+as on every start, and the table holds at most 32 finished runs, oldest-ended first —
+so the retention window is a promise about freshness, and 32 is the promise about memory.
+At most 8 background runs may be live; a 9th `POST /automation/run` is refused with
+**429 `busy_timeout`** — the same wire code the pointer gate uses, so check the `code`
+against a "the queue timed out" 429 only on `exec`. `GET /automation/runs` says which
+bots are holding the slots.
 
 `cancel_on_disconnect=1` on the streaming form stops the bot when the reader hangs up.
+It is that one run and never another: a stream that closes — client or network —
+aborts the run it watched and nothing else. A stream is **not** cut by the server's
+write deadline (which is sized for the longest *blocking* request, not for an all-day
+bot): the response re-arms its own deadline on every tick, so the stream lives as long
+as the run, while a reader that stops draining the connection still loses the stream
+after 60 s without losing the bot.
 
 Stopping one:
 
 ```bash
-curl -s -X POST $BASE/automation/abort -d '{"run_id":"b1"}'
+curl -s -X POST $BASE/automation/abort -d '{"run_id":"b7e3a-1"}'
 ```
 
 A background run's id is its own: `abort` looks there first, then in the in-flight token
-table. Abort-without-body deliberately does **not** stop background bots — "stop
-everything" from a shell must not silently kill an automation someone left running on
-purpose.
+table. **Name the run** — that is the documented way to stop a background bot.
+
+**Run-id format.** Ids are minted per process, not guessed: a background run gets
+`b<hex>-<counter>` (`newBackgroundRuns` in `api_run.go`) and an in-flight engine token
+`r<hex>-<counter>` (`RunRegistry.idPrefix` in `pkg/automation/run.go`), where `<hex>` is
+a 4-digit per-process nonce (`b7e3a-1`, `r9c4d-3`) so ids from two daemons cannot
+address each other's runs. The examples in this document are placeholders in exactly
+that shape — copy the id out of the response, never a printed example: `?id=b1` is not
+a possible id and answers 404 `run_not_found`. An abort
+with no body stops every in-flight run *and every looping background run*: a run that
+restarts itself forever is the one job "stop everything" must be able to end, because
+nothing else does (a `loop:true` body can re-write a file or re-run a program on every
+round). A *single-pass* background run is the one thing a body-less abort leaves alone —
+it ends on its own — so stop one by id.
 
 ### `GET /automation/scripts` — what exists, and would it run
 
@@ -502,9 +584,19 @@ curl -s "$BASE/automation/scripts" | jq '.scripts[] | {name, steps, valid, error
 ```
 
 Reads `automation_dir` and validates every YAML, from the *same function* as
-`zen-cap automation-list` (`automation.ListStoredScripts`). A file that does not parse is
-listed with its error rather than disappearing. `"steps"` counts the children of control
-flow, so a loop with three children is four.
+`zen-cap automation-list` (`automation.ListStoredScripts`). With **no `automation_dir`
+configured** the answer is `400 no_automation_dir`, not a 500: nothing was looked up and
+nothing crashed. A file that does not parse is
+listed with its error rather than disappearing, and a file with **no steps** is listed
+with `valid: false` — that is what the loader does with it (`"… has no steps"`), so the
+listing never calls runnable a script that cannot run. Names are compared with the
+extension lowercased on both sides, so `Foo.YAML` is listed and resolved under the same
+name.
+
+Every path that reaches this directory from HTTP is read-only: an empty `automation_dir`
+stays empty, and no endpoint writes the example script into it. The example is created by
+the picker (`automation-picker`), which is where a human asks for it. A `script` name that
+is not there is a `400` naming the missing script and listing what is.
 
 ### `GET /automation/files` — where did that screenshot go
 
@@ -513,7 +605,9 @@ curl -s "$BASE/automation/files?kind=image&limit=5"
 # {"files":[{"name":"v_files_probe.png","path":"/media/…/out/v_files_probe.png","kind":"image","bytes":…,"mtime":…}]}
 ```
 
-`kind` is `image | video | text | other`, newest first, capped at 500. The answer exists
+`kind` is `image | video | text | other`, newest first. `limit` accepts 1..500 (default
+**50** when absent; anything else — including `1e3` or `2.5`, which a lenient parser
+would silently read as 1 and 2 — is a 400). The answer exists
 because a `screenshot` *step* writes to `output_dir` and the log only printed it; an agent
 should not have to scrape its own stdout to find a file it asked for.
 
@@ -718,18 +812,18 @@ names the function both sides call, so a row cannot rot on one side without an e
 |---|---|---|---|
 | run a stored script by name, stem, or path | `automation-run <which>` | `{"script":"…"}` (exec **and** run) | `automation.LoadScript` |
 | run an inline step list | — (a file is the CLI's unit) | `{"steps":[…]}` | `automationAPI.resolve` |
-| restart forever with a pause | `--loop --between 20s` | `{"loop":true,"between":"20s"}` | `automation.RunRepeated` |
+| restart forever with a pause | `--loop --between 20s` | `{"loop":true,"between":"20s"}` | `automation.RunRepeated`; same per-round timeout rule — no `--timeout`/`timeout` means no ceiling |
 | override display / class / title | `--display --class --title` | `display`, `class`, `title` | `resolve` (request beats file, both directions) |
-| say whether it would run, first | `automation-list [-all]`, `automation-run --dry-run` | `POST /automation/validate`, `GET /automation/scripts` | `LoadScript`, `ValidateScript` |
+| say whether it would run, first | `automation-list [-valid]`, `automation-run --dry-run` | `POST /automation/validate`, `GET /automation/scripts` | `LoadScript`, `ValidateScript` |
 | watch progress live | stdout | log tail with a cursor, or `stream=1` | `RunOptions.OnLog` |
 | stop it | `Ctrl+C`, second one exits | `POST /automation/abort {"run_id":…}` | `RunToken` / `RunRegistry`, `spec.stop` |
 | step trace after the fact | stdout | always in `steps`; `?trace=1` on `GET /automation/run` | `RunResult.Steps` |
 | thread state between runs | variables live inside one *run* only (a restart starts clean) | `vars` in, `variables` out; `last_found` in | `RunOptions.SeedVars`, `SeedLastFound` |
-| read the screen | `zen-cap screenshot -w/-d/-r` (screen or window via `capture` + the clip/clipboard/upload pipeline) | `POST /automation/screenshot` (`pkg/target`, region crops, `inline`) | **not shared**: different reader, shared `ResolveOutputPath` and region parser. `-w` takes `active|list|interactive|<id>`, not a class |
+| read the screen | `zen-cap screenshot -w/-d/-r` (screen or window via `capture` + the clip/clipboard/upload pipeline; `-o` follows the API's containment — a relative path that walks out of `output_dir` is refused, an absolute path is honoured) | `POST /automation/screenshot` (`pkg/target`, region crops, `inline`) | **not shared**: different reader, shared `ResolveOutputPath` and region parser. `-w` takes `active|list|interactive|<id>`, not a class |
 | list/describe windows | `zen-cap windows [-json] [-class] [-title]` | `GET /automation/windows`, `/window` | `automation.ListWindows` |
 | describe one window, including a minimized one | — (`zen-cap windows` lists mapped windows; `-all` adds unmapped) | `GET /automation/window?id=` | `automation.DescribeWindow` |
 | discover output files | `ls $output_dir` | `GET /automation/files` | `cfg.OutputDir` |
-| one run at a time on the pointer | nothing (single process) | `inputGate`, 429 `busy` | `automationAPI.gate` |
+| one run at a time on the pointer | nothing (single process) | `inputGate`, 429 `busy_timeout` | `automationAPI.gate` |
 
 Deliberate asymmetries, not debt:
 
@@ -740,8 +834,17 @@ Deliberate asymmetries, not debt:
   and answer 4xx *before* touching X. Those live in `guardInput`, `runTimeout`, `gate`.
 - **A background run may be uncapped (`timeout: none`); a blocking one may not.** The cap
   exists to protect a client waiting on a socket, and a background run instead has an id,
-  a listing and an abort.
-- **`abort` without a body does not stop background bots** (see above).
+  a listing and an abort. A **loop with no `timeout`** is uncapped per round on both
+  sides now (the CLI's `--timeout` default is 0 = none); an explicit HTTP `timeout` is
+  the ceiling of one round, still capped by `api_max_run_duration_seconds`, and the
+  answer states which applied (`timeout_applied`).
+- **`abort` without a body stops in-flight runs and looping background bots**, not the
+  single-pass ones (see above): a loop is what "stop everything" must be able to end.
+- **The runaway guard is HTTP-only.** Five consecutive rounds that each fail in under a
+  second end a background `loop:true` run as `failed` (window-not-found rounds are
+  exempt — that is the loop waiting for its mirror). The CLI's `--loop` has `Ctrl+C`
+  and a terminal full of evidence instead; until the guard moves into `RunRepeated`,
+  `automation-run --loop` on a wall spins forever.
 
 Still open, in rough order of value (each of these is a real behavioural difference,
 not a missing convenience):

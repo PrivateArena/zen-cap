@@ -3,6 +3,7 @@ package automation
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -99,6 +100,22 @@ func FindImage(haystack, needle image.Image, threshold float64) (int, int, float
 // FindImageDetail is FindImage with the score explained. The detail is returned
 // even when the threshold was not met, so a caller can log how close it got and
 // whether it failed on colour (wrong shade) or correlation (wrong picture).
+// errPermanentMatch marks a match failure that repeats identically on every frame: an
+// implausible scale factor, a template that cannot fit the frame it is searched in.
+// Polling cannot fix a configuration mistake, so the poll loops check isPermanentMatch
+// and fail fast with the real reason instead of burning the whole timeout and then
+// reporting "not found (best score 0.0000)".
+var errPermanentMatch = errors.New("permanent match error")
+
+// permanentMatchErrf builds an errPermanentMatch-wrapped message.
+func permanentMatchErrf(format string, args ...interface{}) error {
+	return fmt.Errorf("%w: %s", errPermanentMatch, fmt.Sprintf(format, args...))
+}
+
+// isPermanentMatch reports whether a match error will recur unchanged on the next
+// frame — i.e. whether the step should stop polling and say why.
+func isPermanentMatch(err error) bool { return errors.Is(err, errPermanentMatch) }
+
 // FindImageScaled matches a template that was cut at a known capture width against a
 // capture that may have a different one, by resampling the *template* to the capture's
 // scale first.
@@ -112,26 +129,59 @@ func FindImage(haystack, needle image.Image, threshold float64) (int, int, float
 // (which compares scale_ref against the *whole* capture, not the region being searched).
 //
 // The template is what gets resampled (a few thousand pixels), not the screenshot (a
-// million), so the cost is negligible and the reported coordinates are already in capture
-// space. scaleRefWidth <= 0 keeps the historical 1:1 behaviour exactly.
+// million), so the cost is small and the reported coordinates are already in capture
+// space. scale <= 0 keeps the historical 1:1 behaviour exactly.
+//
+// Both passes run when scale != 1 and the *better* one wins (see chooseMatch); the
+// returned MatchDetail always carries the Scale of the pass that produced it, because
+// that number is logged, returned over HTTP, and stored in the step data.
 func FindImageScaled(haystack, needle image.Image, threshold float64, scale float64) (MatchDetail, error) {
 	if scale <= 0 {
 		scale = 1
 	}
 	// Refuse before allocating: a factor that came from a mistake must not resize a
-	// template into a 79 GB image and take the machine down.
+	// template into a ~78 GB image and take the machine down (270000x72000x4 = 77.8 GB).
 	if err := checkScale(haystack, needle, scale); err != nil {
 		return MatchDetail{Scale: 1}, err
 	}
 	d, err := FindImageDetail(haystack, needle, threshold)
 	d.Scale = 1
 	if scale != 1 {
-		if nd, nerr := FindImageDetail(haystack, scaleImage(needle, scale), threshold); nerr == nil || nd.Score >= d.Score {
-			d, err = nd, nerr
-		}
-		d.Scale = scale
+		nd, nerr := FindImageDetail(haystack, scaleImage(needle, scale), threshold)
+		nd.Scale = scale
+		d, err = chooseMatch(d, err, nd, nerr)
 	}
 	return d, err
+}
+
+// chooseMatch decides which of the two passes a step acts on: the 1:1 detail d (err
+// non-nil means it missed the threshold) or the resampled detail nd (nerr likewise).
+//
+// A resample that merely *clears* the threshold must not replace a better 1:1 match:
+// measured on a 1:1 scene with `scale_ref` slightly off, the 1:1 pass scores 1.0000 and
+// the x1.02 resample 0.6342, and adopting the resample moved the click point. On an
+// exact tie between two passing passes the 1:1 result wins: the evidence is equally
+// good, without resampling artefacts, and its coordinates live in the space the script
+// author measured the template out of.
+func chooseMatch(d MatchDetail, err error, nd MatchDetail, nerr error) (MatchDetail, error) {
+	switch {
+	case nerr == nil && err != nil:
+		// Only the resample clears the threshold: it is the sole pass allowed to act.
+		return nd, nil
+	case nerr == nil && err == nil:
+		// Both clear: act on the better hypothesis; a tie keeps 1:1 (see comment).
+		if nd.Score > d.Score {
+			return nd, nil
+		}
+		return d, nil
+	case nd.Score > d.Score:
+		// Both miss: report the nearer one (detail *and* its error, so the message and
+		// the score shown belong to the same pass) — that is the number a threshold is
+		// set against when debugging a miss.
+		return nd, nerr
+	default:
+		return d, err
+	}
 }
 
 // maxScaleFactor is the widest resample a template may ask for, in either direction. A
@@ -141,21 +191,30 @@ const maxScaleFactor = 4.0
 // checkScale reports whether a resample is plausible: within maxScaleFactor of 1:1, at
 // least a pixel on each axis, and small enough to fit the frame it will be searched in.
 // It is checked *before* the resample exists, so an impossible request costs nothing.
+// Every rejection is a permanent one (see errPermanentMatch): the same factor fails the
+// same way on the next frame.
 func checkScale(haystack, needle image.Image, f float64) error {
-	if f < 1/maxScaleFactor || f > maxScaleFactor {
-		return fmt.Errorf("template scale %.3f is outside %.2f..%.2f: check scale_ref", f, 1/maxScaleFactor, maxScaleFactor)
+	// The negated form is deliberate: every comparison against NaN is false, so the
+	// usual `f < lo || f > hi` test lets NaN through, and a MatchDetail.Scale of NaN
+	// makes json.Marshal of the step data fail ("could not encode step data").
+	if !(f >= 1/maxScaleFactor && f <= maxScaleFactor) {
+		return permanentMatchErrf("template scale %.3f is outside %.2f..%.2f: check scale_ref", f, 1/maxScaleFactor, maxScaleFactor)
 	}
 	nb := needle.Bounds()
-	w, h := float64(nb.Dx())*f, float64(nb.Dy())*f
-	if w < 1 || h < 1 {
-		return fmt.Errorf("template scaled by %.3f would be %gx%g px", f, w, h)
+	// Compare the size scaleImage will actually produce: it rounds, so a 100 px template
+	// at f=1.004 becomes exactly 100 px and fits a 100 px frame; refusing it on the
+	// unrounded 100.4 was a false "does not fit".
+	nw := int(math.Round(float64(nb.Dx()) * f))
+	nh := int(math.Round(float64(nb.Dy()) * f))
+	if nw < 1 || nh < 1 {
+		return permanentMatchErrf("template scaled by %.3f would be %dx%d px", f, nw, nh)
 	}
 	hb := haystack.Bounds()
 	// Fit is per axis: a template wider than the frame can never be found, and accepting it
 	// wastes a resample plus a full scan. Comparing areas instead let a 351x94 template
 	// "fit" a 300x200 frame.
-	if w > float64(hb.Dx()) || h > float64(hb.Dy()) {
-		return fmt.Errorf("template scaled by %.3f (%.0fx%.0f) does not fit the %dx%d frame", f, w, h, hb.Dx(), hb.Dy())
+	if nw > hb.Dx() || nh > hb.Dy() {
+		return permanentMatchErrf("template scaled by %.3f (%dx%d) does not fit the %dx%d frame", f, nw, nh, hb.Dx(), hb.Dy())
 	}
 	return nil
 }
@@ -179,52 +238,84 @@ func scaleImage(src image.Image, f float64) image.Image {
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
 	if f < 1 {
 		// Minify: box-average. An interpolator without a pre-filter (CatmullRom) aliases when
-		// shrinking, and at template sizes that is not subtle — the plate was found at the
-		// right pixel but scored 0.67 where an area average scores 0.94.
+		// shrinking, and at template sizes that is not subtle — on the pre-area-weighted
+		// matcher the plate was found at the right pixel but scored 0.67 where the
+		// whole-pixel average scored 0.94 (old arithmetic; not re-derivable from the files
+		// in this repo). The current average is pinned by TestAreaScaleIsAreaWeighted.
 		return areaScale(src, b, dst)
 	}
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, b, xdraw.Src, nil)
 	return dst
 }
 
-// areaScale box-averages src's rectangle into dst: every destination pixel takes the mean
-// of the whole-pixel source block it lands in. That keeps thin strokes readable when a
-// template is shrunk, which an interpolation without a pre-filter does not.
+// areaScale box-averages src's rectangle into dst: every destination pixel takes the
+// area-weighted mean of the source pixels its rectangle covers, fractional edge rows and
+// columns included. That keeps thin strokes readable when a template is shrunk, which an
+// interpolation without a pre-filter does not.
+//
+// The whole-pixel bins this used to use were an honest attempt at the same idea, but
+// integer division made every bin start at its leading edge: on a 0..60 ramp rescaled
+// 7->4 they produced [0,15,35,55] where the true area averages are [4.3,21.4,38.6,55.7]
+// — up to 6/255 off and biased toward the leading edge. The weights below make the name
+// true, and the difference is measurable, not just nominal: on the f=0.7 scene in
+// TestFindImageScaledMatchesAcrossMirrorSizes the resampled template scores 0.9920 with
+// area weights where the whole-pixel bins scored 0.9862 (the biased bins are also what
+// the test *scenes* are made with, so a consistent bias partly cancelled there).
 func areaScale(src image.Image, b image.Rectangle, dst *image.RGBA) *image.RGBA {
 	sa := toRGBA(src, b)
 	sb, db := sa.Bounds(), dst.Bounds()
+	// Source pixels covered per destination pixel, per axis.
+	sxf := float64(sb.Dx()) / float64(db.Dx())
+	syf := float64(sb.Dy()) / float64(db.Dy())
 	for y := db.Min.Y; y < db.Max.Y; y++ {
-		// Source rows covered by this destination row.
-		y0 := b.Min.Y + (y-db.Min.Y)*sb.Dy()/db.Dy()
-		y1 := b.Min.Y + (y-db.Min.Y+1)*sb.Dy()/db.Dy()
-		if y1 <= y0 {
-			y1 = y0 + 1
-		}
+		// The source rows this destination row covers, in float source coordinates.
+		ry0 := float64(sb.Min.Y) + float64(y-db.Min.Y)*syf
+		ry1 := float64(sb.Min.Y) + float64(y-db.Min.Y+1)*syf
 		for x := db.Min.X; x < db.Max.X; x++ {
-			x0 := b.Min.X + (x-db.Min.X)*sb.Dx()/db.Dx()
-			x1 := b.Min.X + (x-db.Min.X+1)*sb.Dx()/db.Dx()
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			var r, g, bl, al, n uint32
-			for sy := y0; sy < y1; sy++ {
-				for sx := x0; sx < x1; sx++ {
+			rx0 := float64(sb.Min.X) + float64(x-db.Min.X)*sxf
+			rx1 := float64(sb.Min.X) + float64(x-db.Min.X+1)*sxf
+			var r, g, bl, al, wsum float64
+			// A row/column is included only where the coverage weights are positive,
+			// which also keeps sy/sx inside sb without extra clamping.
+			for sy := int(math.Floor(ry0)); sy < int(math.Ceil(ry1)); sy++ {
+				wy := math.Min(ry1, float64(sy+1)) - math.Max(ry0, float64(sy))
+				if wy <= 0 {
+					continue
+				}
+				for sx := int(math.Floor(rx0)); sx < int(math.Ceil(rx1)); sx++ {
+					wx := math.Min(rx1, float64(sx+1)) - math.Max(rx0, float64(sx))
+					w := wx * wy
+					if w <= 0 {
+						continue
+					}
 					c := sa.PixOffset(sx, sy)
-					r += uint32(sa.Pix[c])
-					g += uint32(sa.Pix[c+1])
-					bl += uint32(sa.Pix[c+2])
-					al += uint32(sa.Pix[c+3])
-					n++
+					r += float64(sa.Pix[c]) * w
+					g += float64(sa.Pix[c+1]) * w
+					bl += float64(sa.Pix[c+2]) * w
+					al += float64(sa.Pix[c+3]) * w
+					wsum += w
 				}
 			}
 			o := dst.PixOffset(x, y)
-			dst.Pix[o] = uint8(r / n)
-			dst.Pix[o+1] = uint8(g / n)
-			dst.Pix[o+2] = uint8(bl / n)
-			dst.Pix[o+3] = uint8(al / n)
+			dst.Pix[o] = quantizeChannel(r / wsum)
+			dst.Pix[o+1] = quantizeChannel(g / wsum)
+			dst.Pix[o+2] = quantizeChannel(bl / wsum)
+			dst.Pix[o+3] = quantizeChannel(al / wsum)
 		}
 	}
 	return dst
+}
+
+// quantizeChannel rounds a weighted channel mean back to 8-bit, clamped: a weighted
+// mean of values in [0,255] can only leave that range by float epsilon.
+func quantizeChannel(v float64) uint8 {
+	if v < 0 {
+		v = 0
+	}
+	if v > 255 {
+		v = 255
+	}
+	return uint8(math.Round(v))
 }
 
 // toRGBA returns src as an *image.RGBA with the same bounds, copying when it has to, so the
@@ -672,29 +763,42 @@ func FindText(img image.Image, ocrAddr, lang, targetText string) (int, int, floa
 }
 
 // ParseRegion parses region definitions and returns absolute bounds (x, y, w, h) inside haystack coordinates.
+//
+// A numeric region that names a box with no intersection with the capture, or a
+// non-positive extent, is a script error and is refused here rather than clamped away:
+// silently searching a 1 px sliver made a typo'd region cost the whole timeout and
+// report "not found", and `region: "0,0,-5,-5"` produced negative crop bounds. A region
+// that *partly* overlaps is still clamped to the overlap (CropImage), which is the
+// documented behaviour for a box that hangs off one edge.
 func ParseRegion(regionStr string, hW, hH int) (int, int, int, int, error) {
+	orig := regionStr
 	regionStr = strings.TrimSpace(strings.ToUpper(regionStr))
+	// The left/top halves are hW/2 (hH/2) wide, the right/bottom ones take the remainder,
+	// so an odd-sized capture has no unreachable edge pixel: with hW/2 for both halves,
+	// x = hW-1 (and the last row) was only searchable through FULL.
+	lw, rw := hW/2, hW-hW/2
+	th, bh := hH/2, hH-hH/2
 	switch regionStr {
 	case "FULL", "SCREEN":
 		// Documented since the start as "full"; it used to fall through to the
 		// x,y,w,h parser and fail with a strconv error.
 		return 0, 0, hW, hH, nil
 	case "TL":
-		return 0, 0, hW / 2, hH / 2, nil
+		return 0, 0, lw, th, nil
 	case "TR":
-		return hW / 2, 0, hW / 2, hH / 2, nil
+		return lw, 0, rw, th, nil
 	case "BL":
-		return 0, hH / 2, hW / 2, hH / 2, nil
+		return 0, th, lw, bh, nil
 	case "BR":
-		return hW / 2, hH / 2, hW / 2, hH / 2, nil
+		return lw, th, rw, bh, nil
 	case "HL":
-		return 0, 0, hW / 2, hH, nil
+		return 0, 0, lw, hH, nil
 	case "HR":
-		return hW / 2, 0, hW / 2, hH, nil
+		return lw, 0, rw, hH, nil
 	case "HT":
-		return 0, 0, hW, hH / 2, nil
+		return 0, 0, hW, th, nil
 	case "HB":
-		return 0, hH / 2, hW, hH / 2, nil
+		return 0, th, hW, bh, nil
 	}
 
 	// Try parsing "x,y,w,h" format
@@ -714,10 +818,24 @@ func ParseRegion(regionStr string, hW, hH int) (int, int, int, int, error) {
 		if h, err = strconv.Atoi(strings.TrimSpace(parts[3])); err != nil {
 			return 0, 0, 0, 0, err
 		}
+		if w <= 0 || h <= 0 {
+			return 0, 0, 0, 0, fmt.Errorf("invalid region %q: extent %dx%d, want positive width and height (capture is %dx%d)", orig, w, h, hW, hH)
+		}
+		if x >= hW || y >= hH || x+w <= 0 || y+h <= 0 {
+			return 0, 0, 0, 0, fmt.Errorf("invalid region %q: does not intersect the %dx%d capture", orig, hW, hH)
+		}
 		return x, y, w, h, nil
 	}
 
 	return 0, 0, 0, 0, fmt.Errorf("invalid region format: %q", regionStr)
+}
+
+// regionIsWhole reports whether a parsed region covers the entire image, i.e. whether
+// cropping it would be the documented no-op that copies a full frame (8.3 MB at
+// 1920x1080) to produce a pixel-identical image. `region: FULL` is an alias for leaving
+// `region` out, and callers use this to make the alias *be* one.
+func regionIsWhole(rx, ry, rw, rh int, b image.Rectangle) bool {
+	return rx == 0 && ry == 0 && rw == b.Dx() && rh == b.Dy()
 }
 
 // CropImage crops the image to specified boundaries, clamping coordinates to guarantee safe execution.

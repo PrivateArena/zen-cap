@@ -3,16 +3,30 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"zen-cap/pkg/automation"
 	"zen-cap/pkg/config"
+	"zen-cap/pkg/target"
 )
+
+// runOut is where the CLI's own lines go. It is os.Stdout in every real run; a test
+// points it at a buffer so "what does the operator actually see" can be pinned
+// (the 2026-12-02 review found the same failure printed three times and an abort
+// printed as a failure that promised a restart — both only visible in the output).
+var runOut io.Writer = os.Stdout
+
+// automationRunTargetOverride is the CLI's test seam, the counterpart of
+// RunOptions.TargetOverride: nil in every real run, a mock in tests, so the CLI path
+// (StopOnError above all) can be exercised headless instead of asserted in prose.
+var automationRunTargetOverride target.Target
 
 // handleAutomationRun runs one YAML script from the terminal, with no picker GUI
 // and no hotkey: this is the entry point a shell wrapper (or a systemd unit) uses
@@ -24,8 +38,11 @@ import (
 //	zen-cap automation-run ./automations/Image_Clicker_Example.yaml
 //
 // Ctrl+C (or SIGTERM) aborts the running step and exits 0 — an aborted bot is the
-// expected way to end a --loop run, not an error. A second signal exits 130 at once. With --loop the script is restarted when it finishes or fails, so a
-// scrcpy window that disappears mid-shift brings the bot back rather than ending it.
+// expected way to end a --loop run, not an error. A second signal exits 130 at once.
+// With --loop the script is restarted when it finishes or fails, so a scrcpy window
+// that disappears mid-shift brings the bot back rather than ending it. A step that
+// fails aborts the round (StopOnError, as `RunScript` always did), and `action: stop`
+// ends the loop: the script's own "done for today".
 func handleAutomationRun(args []string) error {
 	fs := flag.NewFlagSet("automation-run", flag.ContinueOnError)
 	var (
@@ -62,6 +79,12 @@ func handleAutomationRun(args []string) error {
 	if which == "" || fs.NArg() > 1 {
 		fs.Usage()
 		return fmt.Errorf("expected exactly one script name or path")
+	}
+	// A negative pause is a wrong number in the command line, not a request to
+	// clamp: refusing it here keeps RunRepeated's floor for what it is (the 0 case)
+	// and tells the user about the typo before any script work happens.
+	if *between < 0 {
+		return fmt.Errorf("--between must not be negative (got %s)", *between)
 	}
 
 	cfg, _, err := config.LoadConfig()
@@ -105,20 +128,26 @@ func handleAutomationRun(args []string) error {
 	// endpoint makes (LoadScript + ValidateScript). Useful on a headless box, where
 	// "would this run" is otherwise only answerable over HTTP.
 	if *dryRun {
-		fmt.Printf("%s: %d steps, valid\n", script.Name, len(automation.FlattenSteps(script.Steps)))
-		fmt.Printf("  file:    %s\n", scriptSource)
-		fmt.Printf("  display: %s\n", orNone(targetDisplay(script)))
-		fmt.Printf("  window:  %s\n", windowSelector(script.Window))
+		fmt.Fprintf(runOut, "%s: %d steps, valid\n", script.Name, len(automation.FlattenSteps(script.Steps)))
+		fmt.Fprintf(runOut, "  file:    %s\n", scriptSource)
+		fmt.Fprintf(runOut, "  display: %s\n", orNone(targetDisplay(script)))
+		fmt.Fprintf(runOut, "  window:  %s\n", windowSelector(script.Window))
 		if *loop {
-			fmt.Printf("  restart: every %s after a round\n", *between)
+			fmt.Fprintf(runOut, "  restart: every %s after a round\n", *between)
 		}
 		if *runTo > 0 {
-			fmt.Printf("  ceiling: %s per round\n", *runTo)
+			fmt.Fprintf(runOut, "  ceiling: %s per round\n", *runTo)
 		}
 		return nil
 	}
 
 	abort := make(chan struct{})
+	// stopRun closes abort exactly once. Two parties close it: the signal handler
+	// below, and a round that ended with `action: stop` (see OnResult). A second
+	// close would panic the bot in front of the user, so the close is guarded.
+	var stopOnce sync.Once
+	stopRun := func() { stopOnce.Do(func() { close(abort) }) }
+
 	// One signal starts a clean abort (the current step finishes its input
 	// sequence, buttons are released); a second one is a hard exit.
 	sigCount := 0
@@ -128,15 +157,15 @@ func handleAutomationRun(args []string) error {
 		for range sigChan {
 			sigCount++
 			if sigCount > 1 {
-				fmt.Println("\n[automation-run] second signal: leaving now")
+				fmt.Fprintln(runOut, "\n[automation-run] second signal: leaving now")
 				os.Exit(130)
 			}
-			fmt.Println("\n[automation-run] aborting after the current step...")
-			close(abort)
+			fmt.Fprintln(runOut, "\n[automation-run] aborting after the current step...")
+			stopRun()
 		}
 	}()
 
-	logf := func(format string, a ...interface{}) { fmt.Printf(format+"\n", a...) }
+	logf := func(format string, a ...interface{}) { fmt.Fprintf(runOut, format+"\n", a...) }
 	if *quiet {
 		logf = func(string, ...interface{}) {}
 	}
@@ -144,33 +173,88 @@ func handleAutomationRun(args []string) error {
 	// One implementation for "run it" and "keep running it". The flag decides;
 	// RunRepeated owns the restart, the abort bridge and the per-round ceiling.
 	err = automation.RunRepeated(automation.RepeatOptions{
-		Script:       script,
-		Config:       cfg,
-		ScriptDir:    scriptDir,
-		Once:         !*loop,
-		Timeout:      *runTo, // 0 = none, the historical behaviour
-		Between:      *between,
-		Stop:         abort,
-		OnLog:        logf,
-		OnRoundStart: func(int) { roundStarted = time.Now() },
+		Script:    script,
+		Config:    cfg,
+		ScriptDir: scriptDir,
+		// A failing step has always aborted a YAML script (RunScript hard-codes it,
+		// engine.go), and RunRepeated deliberately does not default it. Omitting it
+		// here made `automation-run` walk past a failed `find_image` and inject the
+		// next step's real click on the user's desktop — measured in the 2026-12-02
+		// review ("clicks injected=[{42 43 }]"). The CLI is a YAML caller.
+		StopOnError: true,
+		Once:        !*loop,
+		Timeout:     *runTo, // 0 = none, the historical behaviour
+		Between:     *between,
+		Stop:        abort,
+		OnLog:       logf,
+		// nil in every real run; see automationRunTargetOverride.
+		TargetOverride: automationRunTargetOverride,
+		OnRoundStart:   func(int) { roundStarted = time.Now() },
 		OnResult: func(round int, res *automation.RunResult, runErr *automation.RunError) {
-			elapsed := time.Since(roundStarted)
-			switch {
-			case runErr != nil:
-				fmt.Printf("[automation-run] round %d: %q failed after %s: %v\n", round, script.Name, elapsed.Round(time.Second), runErr)
-			default:
-				fmt.Printf("[automation-run] round %d: %q finished in %s (%d steps)\n", round, script.Name, elapsed.Round(time.Second), len(res.Steps))
+			lines, endsLoop := reportRound(round, script.Name, time.Since(roundStarted), res, runErr, *loop, *between)
+			for _, line := range lines {
+				fmt.Fprintln(runOut, line)
 			}
-			if *loop {
-				fmt.Printf("[automation-run] restarting in %s (Ctrl+C to stop)\n", *between)
+			// `action: stop` ends the loop here, from the caller's side: RunRepeated
+			// reports a stopped round as a success and restarts it (repeat.go owns that
+			// line, and it is being fixed separately), so closing Stop is the only way
+			// to keep a script that says "done for today" from clicking forever.
+			if endsLoop {
+				stopRun()
 			}
-
 		},
 	})
-	if err != nil {
-		fmt.Printf("[automation-run] %q stopped: %v\n", script.Name, err)
-	}
+	// The round report above already said everything there is to say about a round.
+	// This error goes back to cli.go, which prints it once with the exit status; adding
+	// our own line here is how one failure became three identical reports.
 	return err
+}
+
+// reportRound is the whole of what the CLI prints for one finished round: the lines,
+// plus whether this round ends the run. Returning the lines instead of printing them
+// is what makes "the operator is told the truth" a testable claim.
+func reportRound(round int, name string, elapsed time.Duration, res *automation.RunResult, runErr *automation.RunError, loop bool, between time.Duration) (lines []string, endsLoop bool) {
+	took := elapsed.Round(time.Second)
+	label := ""
+	if loop {
+		// Only a restarting run has rounds worth numbering; a one-shot run is one script.
+		label = fmt.Sprintf("round %d: ", round)
+	}
+	switch {
+	case runErr != nil && runErr.Code == automation.CodeAborted:
+		// Ctrl+C or POST /automation/abort. RunRepeated returns nil straight after this
+		// callback, so the process is about to exit: saying "restarting in 5s" here told
+		// the operator the bot was still alive while it was leaving (HEAD's one honest
+		// line, restored).
+		return []string{fmt.Sprintf("[automation-run] %s%q aborted after %s", label, name, took)}, true
+	case runErr != nil && !loop:
+		// A one-shot failure *is* the returned error, and cli.go prints it with the exit
+		// status. Saying it here too is the duplicate report this removed.
+		return nil, false
+	case runErr != nil:
+		// The loop swallows this error (a round that fails on a missing window is the
+		// reason --loop exists), so this line is its only report.
+		return []string{
+			fmt.Sprintf("[automation-run] %s%q failed after %s: %v", label, name, took, runErr),
+			fmt.Sprintf("[automation-run] restarting in %s (Ctrl+C to stop)", between),
+		}, false
+	case res != nil && res.Stopped:
+		// The script ended itself with `action: stop` — "done for today". It is a
+		// success, and it is the end: no restart line, and the caller stops the loop.
+		return []string{fmt.Sprintf("[automation-run] %s%q stopped after %s (action: stop)", label, name, took)}, true
+	default:
+		steps := 0
+		if res != nil {
+			steps = len(res.Steps)
+		}
+		lines = []string{fmt.Sprintf("[automation-run] %s%q finished in %s (%d steps)", label, name, took, steps)}
+		if loop {
+			// True here: a finished round of a --loop run really is followed by Between
+			// and another round.
+			lines = append(lines, fmt.Sprintf("[automation-run] restarting in %s (Ctrl+C to stop)", between))
+		}
+		return lines, false
+	}
 }
 
 // targetDisplay reads the display a script asks for, if any.

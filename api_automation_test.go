@@ -362,6 +362,10 @@ func TestRoutesAreRegisteredOnce(t *testing.T) {
 	for _, path := range []string{
 		"/automation/actions", "/automation/exec", "/automation/screenshot",
 		"/automation/windows", "/automation/window", "/automation/state", "/automation/abort",
+		// The background-run surface: registered and dispatching, not just present
+		// in the source. Each answers 4xx/2xx here — a 404 means the mux has no
+		// handler at all.
+		"/automation/run", "/automation/runs", "/automation/scripts", "/automation/files",
 	} {
 		rec := httptest.NewRecorder()
 		// An unknown path reaches the mux's own 404 handler; a registered one answers

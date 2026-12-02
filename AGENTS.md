@@ -69,8 +69,10 @@ effect that fires once manually is a side effect that fires thousands of times i
 desktop, so `-run Live` tests warp the user's pointer (a failure reading "click landed at root
 (778,75)" was that, on a screen only 560 px wide at the time). Run the suite headless
 (`env -u DISPLAY`) or on a scratch server (`DISPLAY=:99`) — never on `:55` while the Shopee bot
-is looping. Headless is not total: `pkg/automation/repeat_test.go` needs a display because the
-engine builds its x11 target before step 1, and now skips with that reason stated.
+is looping. Headless is close to total now: the loop tests in `pkg/automation/repeat_test.go`
+drive a fake target (`TargetOverride`) instead of the engine's default x11 target, so they
+*run* headless rather than skipping; what still needs a screen is the `-run Live` tests, which
+self-skip without one.
 
 ## Dev loop (edit → probe)
 
@@ -97,10 +99,13 @@ engine builds its x11 target before step 1, and now skips with that reason state
   `./stitch.sh` runs**: `~/.bashrc` is a symlink to the generated `zen-bashrc/bashrc`, not to
   `src/`. When a launcher change appears to do nothing, compare what the shell actually
   loaded — `bash -lic 'declare -f au_run'` — against the file you edited.
-- The bot in a live session **re-reads its YAML every round**, so a script edit takes effect
-  without a restart; a *binary* edit does not, because the running process is the old image.
-  Restart the whole `au_save` session for that, not just the `automation-run` child: the
-  wrapper's cleanup trap kills Xvfb and scrcpy when its child exits.
+- The bot in a live session does **not** re-read its YAML. `automation-run` loads the script
+  once — `automation.LoadScript` runs before the loop (`automation_run.go`) and
+  `RunRepeated` re-runs that loaded struct every round (`repeat.go`) — so a script edit
+  only takes effect after the `automation-run` child is restarted. A *binary* edit needs
+  the same, because the running process is the old image. Restart the whole `au_save`
+  session, not just the child: the wrapper's cleanup trap kills Xvfb and scrcpy when
+  its child exits.
 
 ## Image-match / click testing under Xvfb
 
@@ -115,19 +120,27 @@ step reported success" and "the click actually landed" are separate facts. Use
 ## Templates and scale (read before re-cutting an image)
 
 - A template carries a scale. `scale_ref` on an image step says which frame the crop was
-  taken from and the matcher resamples it to the frame it is looking at. Measured on the
-  live mirror: 1:1 correlates 0.53 in a 464 px window, the correct ×0.680 correlates 0.94
-  and the click lands on the matched pixel.
-- Shrinking uses a box average (`areaScale`), not CatmullRom. On the same pixels at 112→76 px
-  an unfiltered interpolator scored 0.62 where the average scored 0.916 — the location was
-  right either way, which is what makes it easy to mistake for a threshold problem.
+  taken from and the matcher resamples it to the frame it is looking at. The numbers the
+  docs quote are re-measured by `TestDocScaleMarginsAreReproducible` on the committed
+  372 px capture (`pkg/automation/testdata/shopee_plate_claimable.png`): `save_december_crop.png`
+  scores 0.39 at 1:1 (correlation 0.18) and 0.91 at the correct ×0.545 = 372/682
+  (correlation 0.93) — matching at 1:1 there depends on geometry, not content. (The
+  older 464 px-mirror figures, 0.53 at 1:1 against 0.94 at ×0.680, were measured before
+  the area-weighted resample; the mechanism is the same, the digits are not re-derivable
+  from files in this repo.)
+- Shrinking uses a box average (`areaScale`), not CatmullRom. An unfiltered interpolator
+  aliases when shrinking and the *location* stays right while the score collapses —
+  which is what makes it easy to mistake for a threshold problem. The current average is
+  area-weighted and pinned by `TestAreaScaleIsAreaWeighted` (0.9920 against the old
+  whole-pixel bins' 0.9862 on the f=0.7 scene).
 - `scale_ref` is measured against the **whole capture**, so `region:` narrows the search
   without changing the scale (that bug is pinned by
   `TestTemplateScaleUsesTheFrameNotTheRegion`). A letterboxed window does skew it: force
   `--window-width`/`--window-height` and the client area stops being the video, so `au_run`
   sets only `--max-size`.
 - Keep the mirror big enough to read. Scale correction cannot invent detail: at a 326 px
-  window the corrected score was 0.65, which is below any usable threshold. On a 1024x768
+  window the plate text itself is gone, and no factor recovers what the encoder threw
+  away — the corrected score stayed below any usable threshold. On a 1024x768
   virtual screen scrcpy shrinks to fit the *height*, which is why a YAML script starts a
   560x1120 screen instead.
 

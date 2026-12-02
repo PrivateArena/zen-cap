@@ -1,7 +1,9 @@
 package automation
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +30,32 @@ type ScriptSummary struct {
 	ModTime time.Time     `json:"mtime"`
 }
 
+// maxScriptFileBytes bounds one YAML the listing or the loader will read. Real
+// scripts in this tree are single-digit KiB; the listing (`automation-list`,
+// GET /automation/scripts) reads *every* YAML in the directory into memory, so
+// one stray multi-gigabyte file (a capture dd'd into automations/, a misnamed
+// export) would OOM the daemon on a read-only GET. Oversized files are refused
+// with a named error, never parsed.
+const maxScriptFileBytes = 4 << 20
+
+// readScriptFile reads one script YAML with the maxScriptFileBytes bound applied
+// *before* the buffer grows (LimitReader + one byte of slack to detect it).
+func readScriptFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxScriptFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxScriptFileBytes {
+		return nil, fmt.Errorf("script file %s is over the %d-byte script limit; it is not read", filepath.Base(path), maxScriptFileBytes)
+	}
+	return data, nil
+}
+
 // ListStoredScripts reads every YAML automation in dir and says whether it would run.
 // A file that does not parse is still listed — an agent needs to learn about the one
 // script it just broke, not have it silently disappear from the listing.
@@ -37,7 +65,7 @@ func ListStoredScripts(dir string) ([]ScriptSummary, error) {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil // an absent directory holds no scripts
 		}
 		return nil, err
@@ -53,13 +81,16 @@ func ListStoredScripts(dir string) ([]ScriptSummary, error) {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		sum := ScriptSummary{Name: strings.TrimSuffix(e.Name(), ext), File: path}
+		// The stem is trimmed with the *file's own* extension, not the lowercased one:
+		// TrimSuffix is case-sensitive, so trimming ".yaml" off "Foo.YAML" left the name
+		// as "Foo.YAML" — a name the loader could never resolve (2026-12-02 review).
+		sum := ScriptSummary{Name: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())), File: path}
 		if info, err := e.Info(); err == nil {
 			sum.Bytes = info.Size()
 			sum.ModTime = info.ModTime()
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := readScriptFile(path)
 		if err != nil {
 			sum.Error = err.Error()
 			out = append(out, sum)
@@ -78,15 +109,36 @@ func ListStoredScripts(dir string) ([]ScriptSummary, error) {
 		sum.Steps = len(FlattenSteps(script.Steps))
 		// Validated as the runner would: with its own window selector, so a step
 		// that inherits it is not reported as missing one.
-		if err := ValidateScript(script); err != nil {
-			sum.Error = err.Error()
-		} else {
-			sum.Valid = true
+		switch {
+		case len(script.Steps) == 0:
+			// The one truth: a script with no steps is not runnable, because that is
+			// what the loader says (`LoadScript` refuses it with "has no steps"). It
+			// used to be listed `valid: true, steps: 0`, so the listing called runnable
+			// a file the CLI then refused to run.
+			sum.Error = "script has no steps"
+		default:
+			if err := ValidateScript(script); err != nil {
+				sum.Error = err.Error()
+			} else {
+				sum.Valid = true
+			}
 		}
 		out = append(out, sum)
 	}
 
-	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	// A total order: name (case-insensitively, the way LoadScript compares), then
+	// path. With duplicate `name:` values an unstable sort made the listing order
+	// random *between runs*, while LoadScript resolves a name by taking the LAST
+	// EqualFold match in that order — so "which file does the name run" disagreed
+	// with what the listing showed. Ties now sort by path, and the file that runs
+	// is deterministically the one whose path sorts last.
+	sort.Slice(out, func(i, j int) bool {
+		a, b := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if a != b {
+			return a < b
+		}
+		return out[i].File < out[j].File
+	})
 	return out, nil
 }
 
@@ -110,38 +162,26 @@ func FlattenSteps(steps []Step) []Step {
 // through here, so "the script I just ran" means the same thing on either side.
 func LoadScript(which, autoDir string) (Script, string, error) {
 	if ext := strings.ToLower(filepath.Ext(which)); ext == ".yaml" || ext == ".yml" {
-		path, err := filepath.Abs(which)
-		if err != nil {
-			return Script{}, "", err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return Script{}, "", fmt.Errorf("read script: %w", err)
-		}
-		var s Script
-		if err := yaml.Unmarshal(data, &s); err != nil {
-			return Script{}, "", fmt.Errorf("parse %s: %w", path, err)
-		}
-		if len(s.Steps) == 0 {
-			return s, "", fmt.Errorf("%s has no steps", path)
-		}
-		if s.Name == "" {
-			s.Name = filepath.Base(path)
-		}
-		return s, filepath.Dir(path), nil
+		return loadScriptPath(which)
 	}
 
-	mgr, err := NewManager(autoDir)
+	// A name is resolved with a read-only scan. This used to go through NewManager,
+	// which *seeds* an example YAML into a directory it finds empty — so resolving a
+	// name for `GET /automation/exec` or `/automation/validate` wrote files into the
+	// user's automations directory from an endpoint documented as pure, and a read-only
+	// question changed the state it was asking about (2026-12-02 review). Seeding stays
+	// where a human asks for an example: the picker.
+	sums, err := ListStoredScripts(autoDir)
 	if err != nil {
 		return Script{}, "", fmt.Errorf("open %s: %w", autoDir, err)
 	}
-	var match *Script
+	var match *ScriptSummary
 	var names []string
-	for _, s := range mgr.GetAll() {
+	for _, s := range sums {
 		names = append(names, s.Name)
 		if strings.EqualFold(s.Name, which) {
 			m := s
-			match = &m
+			match = &m // the last match wins, as it did against the manager's list
 		}
 	}
 	if match == nil {
@@ -151,11 +191,41 @@ func LoadScript(which, autoDir string) (Script, string, error) {
 		for _, cand := range []string{which + ".yaml", which + ".yml"} {
 			path := filepath.Join(autoDir, cand)
 			if _, err := os.Stat(path); err == nil {
-				return LoadScript(path, autoDir)
+				return loadScriptPath(path)
 			}
 		}
 		return Script{}, "", fmt.Errorf("no automation named %q in %s (available: %s)",
 			which, autoDir, strings.Join(names, ", "))
 	}
-	return *match, autoDir, nil
+	// Loading the matched file (rather than trusting the scan) keeps one set of rules
+	// for what a runnable script is: a file that stopped parsing between the scan and
+	// here says so here, and a script with no steps is refused exactly as the listing
+	// reports it.
+	return loadScriptPath(match.File)
+}
+
+// loadScriptPath reads one script file and reports the directory its relative template
+// paths resolve against — its own directory. Every name or path the CLI and the HTTP
+// API accept arrives here eventually, so "what counts as a script" has one answer:
+// parseable, and with at least one step.
+func loadScriptPath(which string) (Script, string, error) {
+	path, err := filepath.Abs(which)
+	if err != nil {
+		return Script{}, "", err
+	}
+	data, err := readScriptFile(path)
+	if err != nil {
+		return Script{}, "", fmt.Errorf("read script: %w", err)
+	}
+	var s Script
+	if err := yaml.Unmarshal(data, &s); err != nil {
+		return Script{}, "", fmt.Errorf("parse %s: %w", path, err)
+	}
+	if len(s.Steps) == 0 {
+		return s, "", fmt.Errorf("%s has no steps", path)
+	}
+	if s.Name == "" {
+		s.Name = filepath.Base(path)
+	}
+	return s, filepath.Dir(path), nil
 }

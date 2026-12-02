@@ -133,8 +133,10 @@ func ShowPicker(mgr *Manager, cfg *config.Config) error {
 		return fmt.Errorf("failed to map window: %w", err)
 	}
 
-	// Actively request input focus
-	_ = xproto.SetInputFocus(xu.Conn(), xproto.InputFocusParent, winID, xproto.TimeCurrentTime).Check()
+	// Actively request input focus. Best-effort, but through the Checked form: the
+	// unchecked void cookie's Check() always errors (see setInputFocus), and leaving
+	// the wrong call pattern here invites copying it back into RaiseAndFocus.
+	_ = xproto.SetInputFocusChecked(xu.Conn(), xproto.InputFocusParent, winID, xproto.TimeCurrentTime).Check()
 
 	// Grab Keyboard for exclusive focus
 	grabSuccess := false

@@ -60,3 +60,7 @@ ffmpeg-src/
 x264-src/
 .scratch/
 .bash_history
+# Generated captures (config output_dir residue). Must come AFTER the `!*.*`/`!*/`
+# un-ignore rules at the top: git honours the last matching pattern, and `!*.*`
+# un-ignores every file with an extension, screenshots included.
+output/

@@ -2,6 +2,7 @@ package automation
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/jezek/xgbutil/ewmh"
 	"github.com/jezek/xgbutil/icccm"
 	"github.com/jezek/xgbutil/xwindow"
+
+	"zen-cap/pkg/display"
 )
 
 // Live coverage for the read side of the HTTP API (plan step A8). Self-skipping
@@ -249,5 +252,49 @@ func TestLiveDescribeDisplay(t *testing.T) {
 	}
 	if state.Pointer.X == 0 && state.Pointer.Y == 0 {
 		t.Log("pointer at the origin; fine on a fresh Xvfb")
+	}
+}
+
+// TestLiveFullyVisibleFollowsClientRect proves the flag's source rectangle: a window
+// placed wholly on screen is fully_visible, one hanging off an edge is not — and the
+// judgement is made on the client rectangle CurrentGeometry(..., false) returns, the
+// same rectangle pkg/target's visibleClip intersects with the screen (x11.go). Under
+// Xvfb there are no decorations, so client and frame coincide; the placement itself is
+// what the flag must follow.
+func TestLiveFullyVisibleFollowsClientRect(t *testing.T) {
+	xu := liveConn(t)
+	sw, sh := screenPixels(xu)
+	if sw <= 0 || sh <= 0 {
+		t.Skip("no usable screen geometry")
+	}
+	inside := newLiveWindow(t, xu, 100, 100, 200, 150, true)
+	offTop := newLiveWindow(t, xu, -30, 300, 200, 150, true)
+	offRight := newLiveWindow(t, xu, sw-100, 100, 200, 150, true)
+
+	for _, c := range []struct {
+		id   uint32
+		want bool
+		why  string
+	}{
+		{inside, true, "wholly on screen"},
+		{offTop, false, "30 px off the left edge"},
+		{offRight, false, "100 px past the right edge"},
+	} {
+		// The Geometry of the detail is overwritten by CurrentGeometry inside
+		// windowInfoFrom, so only the ID has to be filled in.
+		info := windowInfoFrom(xu, display.WindowDetail{Window: display.Window{ID: c.id}})
+		if info.FullyVisible != c.want {
+			t.Errorf("window 0x%x (%s): fully_visible = %v, want %v", c.id, c.why, info.FullyVisible, c.want)
+		}
+		// And the flag was computed from the client rect, not from anything else:
+		// re-derive it here and demand agreement, exactly like the headless test's
+		// contract with pkg/target's clip rule.
+		g := info.Geometry
+		clip := image.Rect(g.X, g.Y, g.X+g.W, g.Y+g.H).
+			Intersect(image.Rect(0, 0, sw, sh))
+		if visible := clip.Eq(image.Rect(g.X, g.Y, g.X+g.W, g.Y+g.H)); visible != info.FullyVisible {
+			t.Errorf("window 0x%x: fully_visible %v disagrees with the visible-clip predicate on the client rect %v",
+				c.id, info.FullyVisible, g)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -80,13 +81,15 @@ func TestBackgroundRunIDsAreUniqueAndAbortingTwiceIsHonest(t *testing.T) {
 	if got := len(b.list()); got != 3 {
 		t.Fatalf("list = %d runs, want 3", got)
 	}
-	if !b.abortOne(ids[1]) {
+	// The production abort path: look the id up in the table, then stop that run
+	// (this is what POST /automation/abort {"run_id":…} does).
+	if r := b.get(ids[1]); r == nil || !r.abort() {
 		t.Errorf("first abort of %s must report it stopped something", ids[1])
 	}
-	if b.abortOne(ids[1]) {
+	if r := b.get(ids[1]); r == nil || r.abort() {
 		t.Error("aborting a run that was already stopped claims nothing")
 	}
-	if b.abortOne("b99") {
+	if r := b.get("b99"); r != nil && r.abort() {
 		t.Error("an unknown id stopped nothing")
 	}
 }
@@ -318,7 +321,7 @@ func TestScriptsEndpointAndCLIReadTheSameTable(t *testing.T) {
 	}
 	// The CLI reads the very same function, so a mismatch means the two were edited
 	// apart — which is the parity the API exists to provide.
-	viaCLI, err := listAutomationScripts(dir)
+	viaCLI, err := automation.ListStoredScripts(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +482,7 @@ func TestBackgroundGateWaitsAndGivesUpOnAbort(t *testing.T) {
 	hold()
 }
 
-func TestLoopRunReachesARoundAndReturnsThePointer(t *testing.T) {
+func TestLoopRunReachesASecondRoundAndReturnsThePointer(t *testing.T) {
 	a := newAutomationAPI(testConfig())
 	body := `{"steps":[{"action":"log","message":"round"}],"class":"anything","loop":true,"between":"1ms","timeout":"none"}`
 	rec, doc := doJSON(t, a.handleRun, http.MethodPost, body)
@@ -492,25 +495,36 @@ func TestLoopRunReachesARoundAndReturnsThePointer(t *testing.T) {
 		t.Fatalf("run %q was never registered", id)
 	}
 
-	// Rounds must actually start: that is what the typed-nil bug prevented. Headless or
-	// not, OnRoundStart runs before the target is opened.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if br.snapshot(0, false).Round >= 1 {
-			break
-		}
+	// A *second* round must start. The first version of this test waited for
+	// Round >= 1, which the handler itself sets before the goroutine is even
+	// launched, so it could never fail and pinned nothing: the typed-nil gate bug
+	// leaked the gate token on round 1, and what that actually prevented was round 2.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && br.snapshot(0, false).Round < 2 {
 		time.Sleep(10 * time.Millisecond)
 	}
 	view := br.snapshot(0, false)
-	if view.Round < 1 {
-		t.Fatalf("a looping bot never started a round: %+v", view)
+	if view.Round < 2 {
+		t.Fatalf("a looping bot never started a second round: %+v", view)
 	}
 
-	br.abort()
+	// Headless, every round fails the instant it starts (no display), so what ends
+	// this run is the runaway guard, not the abort: the loop must stop itself rather
+	// than flood the log forever.
 	select {
 	case <-br.done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the loop did not stop after abort")
+	case <-time.After(15 * time.Second):
+		t.Fatal("the loop did not end")
+	}
+	view = br.snapshot(0, false)
+	if view.Status != "failed" {
+		t.Errorf("status = %s, want failed (the guard stops a loop that never reaches the screen): %s", view.Status, view.Error)
+	}
+	// The log is the second proof that the loop *worked*: RunRepeated reports each
+	// failed round as it restarts, so "round 2" in the tail is a round that ran,
+	// not a number the handler wrote for itself.
+	if !strings.Contains(strings.Join(view.Lines, "\n"), "round 2 failed") {
+		t.Errorf("the log must prove a second round ran:\n%s", strings.Join(view.Lines, "\n"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -525,24 +539,50 @@ func TestLoopRunReachesARoundAndReturnsThePointer(t *testing.T) {
 
 func TestPrepareLoopSelector(t *testing.T) {
 	base := func() *runSpec { return &runSpec{script: automation.Script{Name: "s"}} }
+	titled := func() *runSpec {
+		return &runSpec{script: automation.Script{Name: "s", Window: &automation.WindowTarget{Title: "FromScript"}}}
+	}
+	classed := func() *runSpec {
+		return &runSpec{script: automation.Script{Name: "s", Window: &automation.WindowTarget{Class: "scrcpy"}}}
+	}
 	cases := []struct {
 		name    string
 		req     ExecRequest
-		wantErr string
-		title   string // expected adopted title fragment, if any
+		spec    func() *runSpec
+		wantErr string // substring of the refusal reason; "" means the request must be accepted
+		title   string // the fragment expected in the script's selector, if any
 	}{
-		{"class is fine", ExecRequest{TargetSelector: TargetSelector{Class: "scrcpy"}}, "", ""},
-		{"title is fine", ExecRequest{TargetSelector: TargetSelector{Title: "Pixel"}}, "", ""},
-		{"window_id is not", ExecRequest{TargetSelector: TargetSelector{WindowID: "0x400032", Class: "c"}}, "window_id", ""},
-		{"active is not", ExecRequest{TargetSelector: TargetSelector{Window: "active", Class: "c"}}, "window: active", ""},
-		{"an id in window is not", ExecRequest{TargetSelector: TargetSelector{Window: "4194354", Class: "c"}}, "window: active", ""},
-		{"pid is not", ExecRequest{TargetSelector: TargetSelector{PID: 42, Class: "c"}}, "pid", ""},
-		{"launch is not", ExecRequest{TargetSelector: TargetSelector{Launch: "scrcpy", Class: "c"}}, "launch", ""},
-		{"nothing is not", ExecRequest{}, "no window selector", ""},
-		{"a fragment is", ExecRequest{TargetSelector: TargetSelector{Window: "Pixel 3a"}}, "", "Pixel 3a"},
+		{"class is fine", ExecRequest{TargetSelector: TargetSelector{Class: "scrcpy"}}, base, "", ""},
+		{"title is fine", ExecRequest{TargetSelector: TargetSelector{Title: "Pixel"}}, base, "", ""},
+		{"window_id is not", ExecRequest{TargetSelector: TargetSelector{WindowID: "0x400032", Class: "c"}}, base, "window_id", ""},
+		{"active is not", ExecRequest{TargetSelector: TargetSelector{Window: "active", Class: "c"}}, base, `window:"active"`, ""},
+		{"interactive is not", ExecRequest{TargetSelector: TargetSelector{Window: "interactive"}}, base, `window:"interactive"`, ""},
+		// The bug these pin: the guard used a digits-only id test, so every value
+		// parseWindowID accepts (and lookup treats as an id) except pure digits became
+		// a *title fragment* that a StrictWindow bot then chased through the desktop.
+		{"a decimal id is an id", ExecRequest{TargetSelector: TargetSelector{Window: "12345"}}, base, `window:"12345" (a concrete window id`, ""},
+		{"a hex id is an id, not a fragment", ExecRequest{TargetSelector: TargetSelector{Window: "0x0a3f"}}, base, `window:"0x0a3f" (a concrete window id`, ""},
+		{"a fat hex id too", ExecRequest{TargetSelector: TargetSelector{Window: "0xdeadbeef"}}, base, `window:"0xdeadbeef" (a concrete window id`, ""},
+		// And the other half: lookup answers "whole screen" for these, so a loop must
+		// refuse rather than search for a window *titled* "screen".
+		{"screen is not a title", ExecRequest{TargetSelector: TargetSelector{Window: "screen"}}, base, "whole-screen alias", ""},
+		{"root is not a title", ExecRequest{TargetSelector: TargetSelector{Window: "root"}}, base, "whole-screen alias", ""},
+		{"none is not a title", ExecRequest{TargetSelector: TargetSelector{Window: "none"}}, base, "whole-screen alias", ""},
+		{"Screen is not a title either", ExecRequest{TargetSelector: TargetSelector{Window: "Screen", Class: "c"}}, base, "whole-screen alias", ""},
+		// A class name or a title fragment is exactly what a round can re-resolve.
+		{"a class name is a fragment", ExecRequest{TargetSelector: TargetSelector{Window: "firefox"}}, base, "", "firefox"},
+		{"a title fragment is", ExecRequest{TargetSelector: TargetSelector{Window: "Pixel 3a"}}, base, "", "Pixel 3a"},
+		{"a fragment joins a script class", ExecRequest{TargetSelector: TargetSelector{Window: "Pixel 3a"}}, classed, "", "Pixel 3a"},
+		// The request fragment must override a `title:` the script carries: the first
+		// version set spec.sel.Title, which RunRepeated never reads, so the fragment
+		// was silently dropped and the loop ran the script's old title forever.
+		{"a fragment overrides the script's title", ExecRequest{TargetSelector: TargetSelector{Window: "FromRequest"}}, titled, "", "FromRequest"},
+		{"pid is not", ExecRequest{TargetSelector: TargetSelector{PID: 42, Class: "c"}}, base, "pid", ""},
+		{"launch is not", ExecRequest{TargetSelector: TargetSelector{Launch: "scrcpy", Class: "c"}}, base, "launch", ""},
+		{"nothing is not", ExecRequest{}, base, "no window selector", ""},
 	}
 	for _, c := range cases {
-		spec := base()
+		spec := c.spec()
 		got := prepareLoopSelector(&c.req, spec)
 		switch {
 		case c.wantErr == "" && got != "":
@@ -551,9 +591,52 @@ func TestPrepareLoopSelector(t *testing.T) {
 			t.Errorf("%s: got %q, want it to mention %q", c.name, got, c.wantErr)
 		}
 		if c.title != "" && (spec.script.Window == nil || spec.script.Window.Title != c.title) {
-			t.Errorf("%s: fragment not adopted: %+v", c.name, spec.script.Window)
+			t.Errorf("%s: fragment not in the script selector RunRepeated re-resolves: %+v", c.name, spec.script.Window)
 		}
 	}
+}
+
+// TestRunEndpointRefusesLoopSelectorsThatCannotReResolve is the wire half of the
+// guard: the refusal must be a 400 that starts nothing, not a run that re-targets
+// whatever window contains the text "screen".
+func TestRunEndpointRefusesLoopSelectorsThatCannotReResolve(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	for _, body := range []string{
+		`{"steps":[{"action":"log","message":"x"}],"window":"screen","loop":true}`,
+		`{"steps":[{"action":"log","message":"x"}],"window":"root","loop":true}`,
+		`{"steps":[{"action":"log","message":"x"}],"window":"0x0a3f","loop":true}`,
+		`{"steps":[{"action":"log","message":"x"}],"window":"0xdeadbeef","loop":true}`,
+	} {
+		rec, doc := doJSON(t, a.handleRun, http.MethodPost, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s -> %d %v", body, rec.Code, doc)
+		}
+		if code, _ := doc["code"].(string); code != codeBadRequest {
+			t.Errorf("%s -> code %v, want %s", body, doc["code"], codeBadRequest)
+		}
+		if n := len(a.async.list()); n != 0 {
+			t.Fatalf("%s refused but %d run(s) were started", body, n)
+		}
+	}
+	// A real fragment is accepted — and lands in the script's selector, which is
+	// what each round re-resolves (checked via the same-run status report below).
+	rec, doc := doJSON(t, a.handleRun, http.MethodPost,
+		`{"steps":[{"action":"log","message":"x"}],"window":"Pixel 3a","loop":true,"between":"1ms"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("a title fragment must be accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	br := a.async.get(mustID(t, doc))
+	if br == nil {
+		t.Fatal("the run was never registered")
+	}
+	defer func() {
+		br.abort()
+		select {
+		case <-br.done:
+		case <-time.After(15 * time.Second):
+			t.Error("the looping run did not stop")
+		}
+	}()
 }
 
 func TestRunStatusWaitReturnsTheStateEitherWay(t *testing.T) {
@@ -571,5 +654,662 @@ func TestRunStatusWaitReturnsTheStateEitherWay(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"status":"running"`) {
 		t.Errorf("body = %s", rec.Body.String())
+	}
+}
+
+// TestRunEndpointRefusesNegativeBetween pins the `between` validation fix: the old
+// branch formatted the parse error for a value that parsed but was negative, so the
+// 400 said `invalid between "-5s": <nil>`, and 0/-x reached RunRepeated where a
+// fast-failing round hot-spun (~277 rounds/s measured).
+func TestRunEndpointRefusesNegativeBetween(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	rec, doc := doJSON(t, a.handleRun, http.MethodPost,
+		`{"steps":[{"action":"log","message":"x"}],"between":"-5s"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative between = %d, want 400 (%v)", rec.Code, doc)
+	}
+	msg, _ := doc["error"].(string)
+	if strings.Contains(msg, "<nil>") {
+		t.Errorf("the 400 blames a nil error: %q", msg)
+	}
+	if !strings.Contains(msg, "negative") {
+		t.Errorf("the 400 must say what is wrong: %q", msg)
+	}
+	if n := len(a.async.list()); n != 0 {
+		t.Errorf("a refused request started %d run(s)", n)
+	}
+}
+
+// --- six defects, each pinned by what it did before the fix -------------------------
+
+func mustID(t *testing.T, doc map[string]interface{}) string {
+	t.Helper()
+	id, _ := doc["run_id"].(string)
+	if id == "" {
+		t.Fatalf("no run_id in the response: %v", doc)
+	}
+	return id
+}
+
+// runTestServer mounts the background-run handlers on an httptest server whose
+// WriteTimeout has the *production shape* (api.go). The point is the interaction
+// between the handlers and the deadline the real server imposes: a recorder cannot
+// express it, which is how both the stream and the long `wait` shipped broken.
+func runTestServer(t *testing.T, a *automationAPI, writeTimeout time.Duration) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/automation/run", a.handleRun)
+	mux.HandleFunc("/automation/runs", a.handleRuns)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newFakeRun registers a run the test drives by hand: these tests are about the
+// observation endpoints, not the engine.
+func newFakeRun(t *testing.T, a *automationAPI, loop bool) *backgroundRun {
+	t.Helper()
+	br := &backgroundRun{
+		Loop: loop, Started: time.Now(), Status: "running",
+		done: make(chan struct{}), stop: make(chan struct{}),
+	}
+	if err := a.async.add(br); err != nil {
+		t.Fatal(err)
+	}
+	return br
+}
+
+// --- the loop's per-round ceiling ----------------------------------------------------
+
+func TestLoopTimeoutRuleIsReported(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string // timeout_applied
+	}{
+		// The bug this pins: a loop with no `timeout` silently got the 30s blocking
+		// default, so a round that legitimately takes longer is cancelled and
+		// restarted forever and the bot never completes. The CLI's --loop has no
+		// ceiling unless --timeout names one; a loop without a timeout now matches.
+		{"a loop with no timeout gets no per-round ceiling",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true,"between":"1ms"}`, "none"},
+		{"an explicit loop timeout is the ceiling of ONE round",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true,"between":"1ms","timeout":"10s"}`, "10s"},
+		{"an explicit timeout is still capped by the configured ceiling",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true,"between":"1ms","timeout":"5h"}`, "1m0s"},
+		{"`none` means none for a loop",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true,"between":"1ms","timeout":"none"}`, "none"},
+		// A single background pass is the exec body over another transport, and the
+		// exec rules stay untouched: default 30s, capped by api_max_run_duration_seconds.
+		{"a single run keeps the blocking default",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything"}`, "30s"},
+		{"a single run may still ask for none",
+			`{"steps":[{"action":"log","message":"x"}],"class":"anything","timeout":"none"}`, "none"},
+	}
+	for _, c := range cases {
+		a := newAutomationAPI(testConfig())
+		rec, doc := doJSON(t, a.handleRun, http.MethodPost, c.body)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s: start = %d %s", c.name, rec.Code, rec.Body.String())
+		}
+		if got, _ := doc["timeout_applied"].(string); got != c.want {
+			t.Errorf("%s: the start answer says %q, want %q", c.name, got, c.want)
+		}
+		br := a.async.get(mustID(t, doc))
+		if br == nil {
+			t.Fatalf("%s: the run was never registered", c.name)
+		}
+		if v := br.snapshot(0, false); v.Timeout != c.want {
+			t.Errorf("%s: the status view says %q, want %q", c.name, v.Timeout, c.want)
+		}
+		// Every one of these ends headless: a single pass fails at Connect, a loop
+		// hits the runaway guard. Waiting is also the point of
+		// TestLoopRunStopsItselfWhenRoundsFailInstantly below.
+		select {
+		case <-br.done:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: the run never ended", c.name)
+		}
+	}
+}
+
+// --- the write deadline the observation endpoints must outlive -----------------------
+
+func TestStreamSurvivesTheServerWriteDeadline(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	// The production shape scaled down: without the per-tick deadline extension the
+	// stream is cut here, and with cancel_on_disconnect=1 the cut then aborts the bot
+	// its reader was watching.
+	const serverWriteTimeout = 300 * time.Millisecond
+	srv := runTestServer(t, a, serverWriteTimeout)
+
+	br := newFakeRun(t, a, true)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		br.logf("tick one")
+		time.Sleep(300 * time.Millisecond)
+		br.logf("tick two")
+		time.Sleep(400 * time.Millisecond)
+		br.logf("tick three")
+		br.finish("done", nil, nil)
+	}()
+
+	resp, err := http.Get(srv.URL + "/automation/run?id=" + br.ID + "&stream=1&cancel_on_disconnect=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	start := time.Now()
+	body, err := io.ReadAll(resp.Body)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("the stream was cut before the run ended: %v", err)
+	}
+	if elapsed <= serverWriteTimeout {
+		t.Fatalf("the test proved nothing: the stream ended in %s, inside the server deadline", elapsed)
+	}
+	for _, want := range []string{"tick one", "tick two", "tick three", "event: done"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("the stream body is missing %q: %q", want, body)
+		}
+	}
+	if br.aborted() {
+		t.Error("the server's own write deadline cut the stream and cancel_on_disconnect aborted the bot it was watching")
+	}
+}
+
+func TestWaitOverTheServerBudgetIsRefusedByName(t *testing.T) {
+	t.Run("capped by the server write deadline", func(t *testing.T) {
+		cfg := testConfig() // the shipped default: api_max_run_duration_seconds=60
+		a := newAutomationAPI(cfg)
+		// The server's WriteTimeout and the handler's cap come from the same
+		// function, which is the whole fix: the old handler measured `wait` against
+		// a hardcoded 5m while api.go cut the connection at max_run+60s.
+		srv := runTestServer(t, a, apiWriteTimeout(cfg))
+		br := newFakeRun(t, a, false)
+
+		limit := a.maxStatusWait()
+		if want := apiWriteTimeout(cfg) - statusWriteMargin; want < maxStatusWaitCap && limit != want {
+			t.Fatalf("maxStatusWait = %s, want the write budget %s", limit, want)
+		}
+		// 3m is the width of the old bug: legal under the hardcoded 5m the handler
+		// used to check, illegal under the 120s WriteTimeout api.go actually sets —
+		// the request used to die as an EOF, and here as a hang if the cap is wrong.
+		resp, err := http.Get(srv.URL + "/automation/run?id=" + br.ID + "&wait=3m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("a wait past the server budget = %d, want 400", resp.StatusCode)
+		}
+		body := new(strings.Builder)
+		if _, err := io.Copy(body, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(body.String(), limit.String()) {
+			t.Errorf("the 400 must name the limit (%s) the client exceeded: %s", limit, body)
+		}
+		// And 6m is refused too, past both the budget and the documented ceiling.
+		respLong, err := http.Get(srv.URL + "/automation/run?id=" + br.ID + "&wait=6m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer respLong.Body.Close()
+		if respLong.StatusCode != http.StatusBadRequest {
+			t.Errorf("wait=6m = %d, want 400", respLong.StatusCode)
+		}
+		// A legal wait still answers with the state, not an error.
+		resp2, err := http.Get(srv.URL + "/automation/run?id=" + br.ID + "&wait=100ms")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Errorf("a legal wait = %d, want 200", resp2.StatusCode)
+		}
+	})
+	t.Run("capped by the documented ceiling", func(t *testing.T) {
+		// A generous api_max_run_duration_seconds must not turn a poll into a
+		// ten-minute blocking GET: past maxStatusWaitCap, stream=1 is the form.
+		cfg := testConfig()
+		cfg.APIMaxRunDurationSeconds = 600
+		a := newAutomationAPI(cfg)
+		srv := runTestServer(t, a, apiWriteTimeout(cfg))
+		br := newFakeRun(t, a, false)
+		if got := a.maxStatusWait(); got != maxStatusWaitCap {
+			t.Fatalf("maxStatusWait = %s, want the documented ceiling %s", got, maxStatusWaitCap)
+		}
+		resp, err := http.Get(srv.URL + "/automation/run?id=" + br.ID + "&wait=6m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("wait=6m with a 10m write budget = %d, want 400", resp.StatusCode)
+		}
+		body := new(strings.Builder)
+		_, _ = io.Copy(body, resp.Body)
+		if !strings.Contains(body.String(), maxStatusWaitCap.String()) {
+			t.Errorf("the 400 must name %s: %s", maxStatusWaitCap, body)
+		}
+	})
+}
+
+func TestStreamDisconnectAbortsOnlyTheRunItWatched(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	srv := runTestServer(t, a, 300*time.Millisecond)
+	watched := newFakeRun(t, a, true)
+	unrelated := newFakeRun(t, a, true)
+	watched.logf("tick")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		srv.URL+"/automation/run?id="+watched.ID+"&stream=1&cancel_on_disconnect=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	if _, err := resp.Body.Read(buf); err != nil {
+		resp.Body.Close()
+		t.Fatalf("no first event: %v", err)
+	}
+	resp.Body.Close()
+	cancel() // hang up like a closed tab: the server must see the reader go away
+
+	select {
+	case <-watched.stop:
+	case <-time.After(5 * time.Second):
+		t.Error("cancel_on_disconnect did not stop the run its reader was watching")
+	}
+	// The point of the test: one connection closing is an event for ONE run. Before
+	// the deadline fix, the *server* closed streams on its own schedule; whatever
+	// the trigger, an unrelated background run must never be aborted by it.
+	time.Sleep(3 * runLogFlushInterval)
+	select {
+	case <-unrelated.stop:
+		t.Error("a disconnecting stream observer aborted an unrelated background run")
+	default:
+	}
+}
+
+// --- finished runs are reclaimed on the read paths ------------------------------------
+
+func TestFinishedRunsAreReclaimedOnReadPaths(t *testing.T) {
+	b := newBackgroundRuns()
+	addFinished := func() *backgroundRun {
+		r := &backgroundRun{done: make(chan struct{}), stop: make(chan struct{}), Started: time.Now(), Status: "running"}
+		if err := b.add(r); err != nil {
+			t.Fatal(err)
+		}
+		r.finish("done", nil, nil)
+		return r
+	}
+	age := func(r *backgroundRun) {
+		r.mu.Lock()
+		r.EndedAt = time.Now().Add(-2 * retainedFinishedRun) // two retention windows, unambiguously expired
+		r.mu.Unlock()
+	}
+
+	fresh := addFinished()
+	if b.get(fresh.ID) == nil || len(b.list()) != 1 {
+		t.Fatal("a run that just finished must stay readable for the retention window")
+	}
+
+	// The bug: pruneLocked was called only from add, so GET /automation/runs (and a
+	// daemon that only ever watches) never freed anything.
+	if len(b.list()) != 1 {
+		t.Fatal("list() reclaimed something it should not have yet")
+	}
+	expired := addFinished()
+	age(expired)
+	if got := len(b.list()); got != 1 {
+		t.Errorf("after GET /automation/runs the table holds %d runs; the one two retention windows old must be reclaimed", got)
+	}
+	// get() reclaims too, and an expired run is gone rather than answered.
+	stale := addFinished()
+	age(stale)
+	if b.get(fresh.ID) == nil {
+		t.Error("get() reclaimed a run still inside its retention window")
+	}
+	if b.get(stale.ID) != nil {
+		t.Error("an expired run survived get()")
+	}
+	if got := len(b.list()); got != 1 {
+		t.Errorf("after get() the table holds %d runs, want 1", got)
+	}
+}
+
+func TestBackgroundTableCannotGrowWithoutBound(t *testing.T) {
+	b := newBackgroundRuns()
+	const starts = maxFinishedRetained + 25
+	for i := 0; i < starts; i++ {
+		r := &backgroundRun{done: make(chan struct{}), stop: make(chan struct{}), Started: time.Now(), Status: "running"}
+		if err := b.add(r); err != nil {
+			t.Fatalf("run %d: %v (finished runs must not eat the live cap)", i, err)
+		}
+		r.finish("done", nil, nil)
+	}
+	if got := len(b.list()); got > maxFinishedRetained {
+		t.Errorf("the table holds %d finished runs after %d starts, want at most maxFinishedRetained (%d)",
+			got, starts, maxFinishedRetained)
+	}
+}
+
+// --- the runaway loop: instant failures restarted forever -----------------------------
+
+func TestLoopRunStopsItselfWhenRoundsFailInstantly(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	// Headless, every round dies the instant it starts (no display to connect to):
+	// exactly the shape of the runaway — a loop restarting a failure that never
+	// reached the screen. Before the guard this ran forever; the demonstrated example was
+	// a `file` step re-writing a path with the ordinary abort unable to reach it.
+	rec, doc := doJSON(t, a.handleRun, http.MethodPost,
+		`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true,"between":"1ms"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", rec.Code, rec.Body.String())
+	}
+	br := a.async.get(mustID(t, doc))
+	select {
+	case <-br.done:
+	case <-time.After(30 * time.Second):
+		br.abort()
+		t.Fatal("a looping run whose rounds fail instantly never stopped on its own")
+	}
+	view := br.snapshot(0, false)
+	if view.Status != "failed" {
+		t.Errorf("status = %s, want failed (the supervisor stopped it; nobody aborted it): %s", view.Status, view.Error)
+	}
+	if view.Round < maxInstantRounds {
+		t.Errorf("the run stopped at round %d, want the cap (%d) reached", view.Round, maxInstantRounds)
+	}
+	if !strings.Contains(view.Error, "failed within") {
+		t.Errorf("the run must say why it stopped: %q", view.Error)
+	}
+	if !strings.Contains(strings.Join(view.Lines, "\n"), "Stopping run") {
+		t.Errorf("the reason must be in the log too:\n%s", strings.Join(view.Lines, "\n"))
+	}
+	// And the loop is out of the table's live set, so its slot is not lost.
+	if br.finishedNow() {
+		if err := a.async.add(&backgroundRun{done: make(chan struct{}), stop: make(chan struct{}), Started: time.Now()}); err != nil {
+			t.Errorf("a stopped runaway still holds a slot: %s", err.Message)
+		}
+	}
+}
+
+func TestAbortWithoutBodyStopsLoopingBackgroundRuns(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	loop := newFakeRun(t, a, true)
+	once := newFakeRun(t, a, false)
+
+	// Headless: the button release after the abort needs a display and fails, so the
+	// response is a 503 — what is asserted is which stop channels the abort closed,
+	// and that happens before the release is attempted.
+	rec := httptest.NewRecorder()
+	a.handleAbort(rec, httptest.NewRequest(http.MethodPost, "/automation/abort", nil))
+
+	select {
+	case <-loop.stop:
+	default:
+		t.Error("an abort with no body left a self-restarting background loop running")
+	}
+	select {
+	case <-once.stop:
+		t.Error("an abort with no body stopped a single-pass background run, which ends on its own")
+	default:
+	}
+}
+
+func TestAbortReachesAQueuedLoopingRun(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	// Hold the pointer so the looping run cannot get past its first round: the
+	// "detached and unreachable" case is a bot that never even started a
+	// step. Abort by id must reach it there.
+	hold, apiErr := a.gate(context.Background())
+	if apiErr != nil {
+		t.Fatal(apiErr.Message)
+	}
+	defer hold()
+
+	rec, doc := doJSON(t, a.handleRun, http.MethodPost,
+		`{"steps":[{"action":"log","message":"x"}],"class":"anything","loop":true}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", rec.Code, rec.Body.String())
+	}
+	br := a.async.get(mustID(t, doc))
+
+	abortRec := httptest.NewRecorder()
+	a.handleAbort(abortRec, httptest.NewRequest(http.MethodPost, "/automation/abort",
+		strings.NewReader(`{"run_id":"`+br.ID+`"}`)))
+	select {
+	case <-br.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("aborting by id did not reach a loop queued for the pointer")
+	}
+	if v := br.snapshot(0, false); v.Status != "aborted" {
+		t.Errorf("status = %s, want aborted: %s", v.Status, v.Error)
+	}
+}
+
+// TestInstantRoundGuardWaitsForTheWindowItExistsFor pins the exemption inside the
+// runaway guard: the flagship loop ("wait for the phone mirror all day") fails every
+// round in milliseconds with window_not_found while the phone is away. If that
+// counted, the guard would execute the loop's purpose after maxInstantRounds misses.
+func TestInstantRoundGuardWaitsForTheWindowItExistsFor(t *testing.T) {
+	windowGone := func(code string) *automation.RunError {
+		return &automation.RunError{Code: code, Message: "no window matching class=\"scrcpy\""}
+	}
+	// A wall of misses: never stops, never counts up.
+	count := 0
+	for i := 0; i < 10*maxInstantRounds; i++ {
+		var stop bool
+		count, stop = nextInstantFails(count, windowGone(automation.CodeWindowMissing), time.Millisecond)
+		if stop {
+			t.Fatalf("the guard stopped a loop that was waiting for its window (round %d)", i+1)
+		}
+	}
+	if count != 0 {
+		t.Errorf("window_not_found rounds counted: %d", count)
+	}
+	// A different instant failure: counts, and trips at the cap.
+	for i := 1; i < maxInstantRounds; i++ {
+		var stop bool
+		count, stop = nextInstantFails(count, windowGone(automation.CodeXError), time.Millisecond)
+		if stop {
+			t.Fatalf("the guard tripped at %d rounds, want %d", i, maxInstantRounds)
+		}
+	}
+	if _, stop := nextInstantFails(count, windowGone(automation.CodeStepFailed), time.Millisecond); !stop {
+		t.Errorf("the guard did not trip at %d consecutive instant failures", maxInstantRounds)
+	}
+	// A slow failure and a success both reset: a round that ran tried something.
+	if c, _ := nextInstantFails(3, windowGone(automation.CodeStepFailed), 10*time.Second); c != 0 {
+		t.Errorf("a slow failure kept the count: %d", c)
+	}
+	if c, _ := nextInstantFails(3, nil, time.Millisecond); c != 0 {
+		t.Errorf("a success kept the count: %d", c)
+	}
+}
+
+// --- cursors, response shape, honest listings: further defect pins ---------------------
+
+// `since` was parsed and validated and then thrown away on the stream path,
+// so a reconnecting client that said "I have everything up to 18412" got the
+// whole retained log again.
+func TestStreamHonoursSinceCursor(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	br := newFakeRun(t, a, false)
+	for _, line := range []string{"one", "two", "three", "four", "five"} {
+		br.logf("%s", line)
+	}
+	br.finish("done", nil, nil)
+	rec := httptest.NewRecorder()
+	a.handleRun(rec, httptest.NewRequest(http.MethodGet, "/automation/run?id="+br.ID+"&stream=1&since=3", nil))
+	body := rec.Body.String()
+	for _, replayed := range []string{"data: one", "data: two", "data: three"} {
+		if strings.Contains(body, replayed) {
+			t.Errorf("the stream replayed a line the cursor had already passed (%q): %q", replayed, body)
+		}
+	}
+	for _, want := range []string{"data: four", "data: five", "event: done"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the stream is missing %q: %q", want, body)
+		}
+	}
+}
+
+// fmt.Sscanf("%d") stops at the first character it cannot use, so "1e5",
+// "1.5" and "12abc" all silently meant 1 — a client sending a bad cursor got a
+// different answer than the one it asked for, instead of a 400.
+func TestGarbageCursorsAreRefusedNotTruncated(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	br := newFakeRun(t, a, false)
+	for _, bad := range []string{"1e5", "1.5", "12abc", "-1", ""} {
+		rec := httptest.NewRecorder()
+		url := "/automation/run?id=" + br.ID + "&since=" + bad
+		if bad == "" {
+			url = "/automation/run?id=" + br.ID // empty control: the absent form must work
+		}
+		a.handleRun(rec, httptest.NewRequest(http.MethodGet, url, nil))
+		if bad == "" {
+			if rec.Code != http.StatusOK {
+				t.Errorf("GET without since = %d, want 200", rec.Code)
+			}
+			continue
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("since=%q answered %d, want 400: %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+	// A clean cursor still answers.
+	rec := httptest.NewRecorder()
+	a.handleRun(rec, httptest.NewRequest(http.MethodGet, "/automation/run?id="+br.ID+"&since=7", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("since=7 = %d, want 200", rec.Code)
+	}
+	// The same rule on /automation/files' limit.
+	cfg := testConfig()
+	cfg.OutputDir = t.TempDir()
+	a2 := newAutomationAPI(cfg)
+	for _, bad := range []string{"1e3", "2.5", "0", "501", "abc"} {
+		rec := httptest.NewRecorder()
+		a2.handleFiles(rec, httptest.NewRequest(http.MethodGet, "/automation/files?limit="+bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("limit=%q answered %d, want 400", bad, rec.Code)
+		}
+	}
+	rec = httptest.NewRecorder()
+	a2.handleFiles(rec, httptest.NewRequest(http.MethodGet, "/automation/files?limit=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("limit=10 = %d, want 200", rec.Code)
+	}
+}
+
+// `omitempty` on a time.Time field does nothing, so an unfinished run carried
+// "ended_at":"0001-01-01T00:00:00Z" — a timestamp a polling client can only read
+// as data. Unset fields are now absent; set ones still render.
+func TestUnsetTimesAreAbsentNotYearOne(t *testing.T) {
+	a := newAutomationAPI(testConfig())
+	br := newFakeRun(t, a, false)
+	rec := httptest.NewRecorder()
+	a.handleRun(rec, httptest.NewRequest(http.MethodGet, "/automation/run?id="+br.ID, nil))
+	body := rec.Body.String()
+	if strings.Contains(body, "ended_at") || strings.Contains(body, "0001-01-01") {
+		t.Errorf("a running bot advertises an end time: %s", body)
+	}
+	if strings.Contains(body, "round_started_at") {
+		t.Errorf("round_started_at present before a round timestamped itself: %s", body)
+	}
+	br.setRound(1, time.Now())
+	br.finish("done", nil, nil)
+	rec = httptest.NewRecorder()
+	a.handleRun(rec, httptest.NewRequest(http.MethodGet, "/automation/run?id="+br.ID, nil))
+	body = rec.Body.String()
+	if !strings.Contains(body, "ended_at") || !strings.Contains(body, "round_started_at") {
+		t.Errorf("a finished bot lost its timestamps: %s", body)
+	}
+	if strings.Contains(body, "0001-01-01") {
+		t.Errorf("year one leaked back into a finished run: %s", body)
+	}
+}
+
+// The CancelFunc queueContext returned closed `watch` unguarded, so the
+// second call — the normal result of a `defer cancel()` next to the explicit one
+// — panicked with "close of closed channel" inside the request handler.
+func TestQueueContextCancelIsIdempotent(t *testing.T) {
+	stop := make(chan struct{})
+	a := newAutomationAPI(testConfig())
+	ctx, cancel := a.queueContext(stop)
+	cancel()
+	cancel() // used to panic here
+	if ctx.Err() == nil {
+		t.Error("cancel did not cancel the context")
+	}
+	// The watcher must not survive it: closing stop afterwards is a no-op.
+	close(stop)
+	time.Sleep(runLogFlushInterval)
+	// A never-cancelled queueContext still ends when stop closes.
+	stop2 := make(chan struct{})
+	ctx2, _ := a.queueContext(stop2)
+	close(stop2)
+	select {
+	case <-ctx2.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the watcher did not cancel the context when stop closed")
+	}
+}
+
+// describeTarget answered "screen (no window selector)" for a run addressed
+// by the request's `window` fragment — the opposite of what the run does. It now
+// renders the selector the run will really use.
+func TestDescribeTargetReportsTheRequestSelector(t *testing.T) {
+	cases := []struct {
+		spec runSpec
+		want string
+	}{
+		{runSpec{sel: TargetSelector{Window: "Pixel 3a"}}, `window="Pixel 3a"`},
+		{runSpec{sel: TargetSelector{Class: "scrcpy"}}, `class="scrcpy"`},
+		{runSpec{sel: TargetSelector{WindowID: "0x200032"}}, "window_id=0x200032"},
+		{runSpec{sel: TargetSelector{PID: 42}}, "pid=42"},
+		{runSpec{}, "screen (no window selector)"},
+	}
+	for _, c := range cases {
+		if got := describeTarget(&c.spec); got != c.want {
+			t.Errorf("describeTarget = %q, want %q", got, c.want)
+		}
+	}
+	// The script's own selector still wins when it has one.
+	spec := &runSpec{script: automation.Script{Window: &automation.WindowTarget{Class: "scrcpy"}}}
+	if got := describeTarget(spec); got != `class="scrcpy"` {
+		t.Errorf("describeTarget = %q, want the script selector", got)
+	}
+}
+
+// With no automation_dir configured, GET /automation/scripts answered 500
+// x_error — a server-crash reading for "nobody configured me", which clients
+// retry. It is a 400 with a code naming the missing knob.
+func TestScriptsEndpointRefusesUnsetDir(t *testing.T) {
+	cfg := testConfig()
+	cfg.AutomationDir = ""
+	a := newAutomationAPI(cfg)
+	rec, doc := doJSON(t, a.handleScripts, http.MethodGet, "")
+	if rec.Code == http.StatusInternalServerError {
+		t.Fatalf("still answering a missing config knob as a server crash: %s", rec.Body.String())
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (%v)", rec.Code, doc["error"])
+	}
+	if doc["code"] != "no_automation_dir" {
+		t.Errorf("code = %v, want no_automation_dir", doc["code"])
+	}
+	if msg, _ := doc["error"].(string); !strings.Contains(msg, "automation_dir") {
+		t.Errorf("error %q does not name the knob to set", msg)
 	}
 }

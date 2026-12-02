@@ -582,10 +582,23 @@ func StackWindow(xu *xgbutil.XUtil, id uint32, mode byte) error {
 		xproto.ConfigWindowStackMode, []uint32{uint32(mode)}).Check()
 }
 
+// setInputFocus asks the X server for the input focus directly — the fallback for a
+// window manager that does not implement (or refused) the polite _NET_ACTIVE_WINDOW
+// request. It lives on its own so the xgb cookie rule is stated once: SetInputFocus is
+// a *void* request, and calling Check() on the unchecked cookie always fails with
+// “Cannot call 'Check' on a cookie that is not expecting a possible error” (xgb
+// cookie.go). That made this fallback structurally unable to ever report success, so a
+// focus that worked was logged as a failed click step. The Checked form's Check()
+// returns the real X error, or nil.
+func setInputFocus(xu *xgbutil.XUtil, winID uint32) error {
+	return xproto.SetInputFocusChecked(xu.Conn(), xproto.InputFocusParent, xproto.Window(winID), xproto.TimeCurrentTime).Check()
+}
+
 // RaiseAndFocus brings a window above its siblings and asks the window manager to make
-// it active. This is the only raise-and-focus sequence in the program: the pre-click
+// it active. This is the only sequence in the program that does both: the pre-click
 // activation of a run and the API's "activate this window for me" request both call it,
 // so a window cannot end up raised one way by one path and another way by the other.
+// (Standalone `window: activate` / `window: raise` steps send only their own half.)
 //
 // The _NET_ACTIVE_WINDOW request is the polite route and fails on a WM that does not
 // implement it; SetInputFocus is the fallback, attempted only after that failure and
@@ -603,7 +616,7 @@ func RaiseAndFocus(xu *xgbutil.XUtil, winID uint32) error {
 		return fmt.Errorf("raise 0x%x: %w", winID, err)
 	}
 	if err := ewmh.ActiveWindowReq(xu, xproto.Window(winID)); err != nil {
-		if ferr := xproto.SetInputFocus(xu.Conn(), xproto.InputFocusParent, xproto.Window(winID), xproto.TimeCurrentTime).Check(); ferr != nil {
+		if ferr := setInputFocus(xu, winID); ferr != nil {
 			return fmt.Errorf("activate 0x%x: %w (SetInputFocus also refused: %v)", winID, err, ferr)
 		}
 	}

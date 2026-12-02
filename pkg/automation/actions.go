@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -532,6 +533,15 @@ func runNotify(step Step, ctx *ExecContext) error {
 		message = "Action complete."
 	}
 	ctx.logf("[Automation] Notify: %s - %s", title, message)
+	// The guard belongs here, not in the caller: notify-send reaches the desktop
+	// over DBUS_SESSION_BUS_ADDRESS, which `env -u DISPLAY` does not remove, so a
+	// headless test run of a `notify` step in a `loop` would spawn notify-send
+	// thousands of times until the session bus ran out of file descriptors — the
+	// 2026-12-02 incident, same shape as config.SendNotification guards against.
+	if config.NotificationsDisabled || config.NotificationsUnavailable() {
+		ctx.logf("[Automation] Notify skipped: notifications disabled or no session bus to reach")
+		return nil
+	}
 	cmd := exec.Command("notify-send", "-a", "Zen-Cap", title, message)
 	return cmd.Run()
 }
@@ -823,12 +833,23 @@ func runFindImage(step Step, ctx *ExecContext) error {
 	var bestDetail MatchDetail
 	for {
 		res, err := poller.step(step.Region, func(haystack image.Image, offX, offY int) (bool, error) {
-			d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(step.ScaleRef))
+			scale, serr := ctx.templateScale(step.ScaleRef)
+			if serr != nil {
+				// A wrong scale_ref is a permanent script error: say so now instead of
+				// polling the timeout dry and reporting "not found".
+				return false, serr
+			}
+			d, err := FindImageScaled(haystack, needle, confidence, scale)
 			if d.Score > bestConf {
 				bestConf = d.Score
 				bestDetail = d
 			}
 			if err != nil {
+				if isPermanentMatch(err) {
+					// A bad scale or a template that cannot fit the frame repeats on every
+					// frame; the operator needs the reason, not a timeout.
+					return false, err
+				}
 				return false, nil
 			}
 
@@ -1125,7 +1146,7 @@ func runScreenshot(step Step, ctx *ExecContext) error {
 	ctx.logf("[Automation] Screenshot: %s (%dx%d, %d bytes%s)", res.Path, res.Width, res.Height, res.Bytes,
 		map[bool]string{true: ", inlined", false: ""}[res.Encoding != ""])
 	if res.Truncated {
-		ctx.logf("[Automation] Screenshot: %d bytes is over the inline cap, only the file path is reported", res.Bytes)
+		ctx.logf("[Automation] Screenshot: over the inline cap (file is %d bytes, base64 would be 4/3 that); only the file path is reported", res.Bytes)
 	}
 	ctx.setData(res)
 	return nil
@@ -1135,15 +1156,18 @@ func runScreenshot(step Step, ctx *ExecContext) error {
 // HTTP API applies. A file that cannot be read is not an error here: the step already
 // produced the file, which is the primary result.
 func inlineShot(res *ShotResult, cfg *config.Config) {
-	limit := 1 << 20
-	if cfg != nil && cfg.APIMaxInlineBytes > 0 {
-		limit = cfg.APIMaxInlineBytes
-	}
+	// One default for every caller: InlineLimitBytes is the shared rule (the same
+	// api_max_inline_bytes the HTTP paths apply, with the config default as the
+	// fallback for a nil config).
+	limit := InlineLimitBytes(cfg, 0)
 	data, err := os.ReadFile(res.Path)
 	if err != nil {
 		return
 	}
-	if len(data) > limit {
+	// The knob is documented as the "cap of a base64 image returned inline"
+	// (ZEN_CAP_SERVER_API.md), so the cap applies to the base64 text the response
+	// actually carries — 4/3 the PNG size, not the file bytes.
+	if Base64OverCap(len(data), limit) {
 		res.Truncated = true
 		return
 	}
@@ -1151,19 +1175,32 @@ func inlineShot(res *ShotResult, cfg *config.Config) {
 	res.Encoding = "base64"
 }
 
+// The plausible band for the factor captured-width / scale_ref. A resized mirror or a
+// re-cut template stays inside it; outside it the number in the script is a typo, and
+// a typo'd `scale_ref: 68` on a live bot (x15.9 on a 1080 px capture) must fail loudly,
+// not degrade to a quiet 1:1 miss. checkScale's wider 0.25..4.0 guard stays the
+// matcher's last line of defence for factors handed to it directly.
+const (
+	plausibleScaleMin = 0.4
+	plausibleScaleMax = 2.5
+)
+
 // templateScale turns a step's scale_ref (the width of the frame the template was cut
 // from) into the factor to resample the template by, for the frame currently captured.
-// 1 means "match at 1:1": no reference, no capture yet, or an implausible ratio.
-func (ctx *ExecContext) templateScale(scaleRef int) float64 {
+// 1 with a nil error means "match at 1:1": no reference, or no capture yet.
+// A factor outside plausibleScaleMin..plausibleScaleMax is a script error, and it is
+// permanent — every frame will compute the same wrong factor — so it is reported as an
+// errPermanentMatch for the poll loops to fail fast on.
+func (ctx *ExecContext) templateScale(scaleRef int) (float64, error) {
 	if scaleRef <= 0 || ctx == nil || ctx.captureW <= 0 {
-		return 1
+		return 1, nil
 	}
 	f := float64(ctx.captureW) / float64(scaleRef)
-	if f < 0.4 || f > 2.5 {
-		// More than 2.5x off is a wrong number in the script, not a resized mirror.
-		return 1
+	if f < plausibleScaleMin || f > plausibleScaleMax {
+		return 1, permanentMatchErrf("scale_ref %d against a %d px capture means resampling x%.3f, outside %.2f..%.2f: check scale_ref",
+			scaleRef, ctx.captureW, f, plausibleScaleMin, plausibleScaleMax)
 	}
-	return f
+	return f, nil
 }
 
 // scaleNote renders the resample the matcher applied, so a log says what a reader would
@@ -1297,8 +1334,15 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		confidence := step.matchThreshold(defaultImageConfidence)
 		describe = fmt.Sprintf("image %q at confidence %.2f", path, confidence)
 		match = func(haystack image.Image, offX, offY int) (bool, error) {
-			d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(step.ScaleRef))
+			scale, serr := ctx.templateScale(step.ScaleRef)
+			if serr != nil {
+				return false, serr
+			}
+			d, err := FindImageScaled(haystack, needle, confidence, scale)
 			if err != nil {
+				if isPermanentMatch(err) {
+					return false, err
+				}
 				return false, nil
 			}
 			ctx.setFound(d.X+offX, d.Y+offY)
@@ -1429,6 +1473,16 @@ func ocrSettings(step Step, ctx *ExecContext) (addr, lang, model string) {
 	return addr, lang, step.Model
 }
 
+// maxTemplatePixels caps what decodeTemplate will hand to image.Decode. Go's PNG
+// reader sizes its allocation straight from the IHDR (image.NewNRGBA(0,0,width,
+// height) in $(go env GOROOT)/src/image/png/reader.go), so a few-KB file whose
+// header claims 65503x65503 asks for 65503*65503*4 ≈ 17 GB — proven with a 243 KB
+// file claiming 8000x8000 (256 MB) in the 2026-12-02 review. checkScale runs long
+// after the decode and cannot help here, so the header is checked first. The cap:
+// 16<<20 pixels = 4096x4096 = 64 MB as NRGBA, far past any UI crop and past the
+// largest frame a template must fit to match at all (a 4K capture is 8.3 Mpx).
+const maxTemplatePixels = 16 << 20
+
 // decodeTemplate loads a match template, resolving relative paths against the
 // script directory (for HTTP runs that is cfg.AutomationDir).
 func decodeTemplate(path, scriptDir string) (image.Image, error) {
@@ -1441,6 +1495,19 @@ func decodeTemplate(path, scriptDir string) (image.Image, error) {
 		return nil, fmt.Errorf("failed to open template image: %w", err)
 	}
 	defer f.Close()
+	// Header first: DecodeConfig does not allocate the pixels, so an implausible
+	// template is refused before the allocation that would take the machine down.
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read template image header: %w", err)
+	}
+	if px := cfg.Width * cfg.Height; px > maxTemplatePixels {
+		return nil, fmt.Errorf("template %s is %dx%d (%d pixels), over the %d-pixel template cap; a template is a UI crop, not a full desktop",
+			path, cfg.Width, cfg.Height, px, maxTemplatePixels)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to rewind template image: %w", err)
+	}
 	needle, _, err := image.Decode(f)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode template image: %w", err)

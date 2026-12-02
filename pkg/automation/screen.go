@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,7 +68,12 @@ func CaptureTo(t target.Target, spec ShotSpec) (*ShotResult, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid region %q: %w", spec.Region, err)
 		}
-		img, _, _ = CropImage(img, rx, ry, rw, rh)
+		// `region: FULL` is the documented no-op alias for leaving region out; cropping
+		// it anyway would allocate and copy a full-frame RGBA (8.3 MB at 1920x1080) to
+		// produce a pixel-identical image.
+		if !regionIsWhole(rx, ry, rw, rh, b) {
+			img, _, _ = CropImage(img, rx, ry, rw, rh)
+		}
 	}
 
 	base := ""
@@ -100,6 +106,34 @@ func CaptureTo(t target.Target, spec ShotSpec) (*ShotResult, error) {
 // defaultShotPattern names an automatic screenshot; it is dated because agents
 // capture repeatedly and want each frame kept.
 const defaultShotPattern = "shot_20060102_150405.png"
+
+// InlineLimitBytes is the single answer to "how big may an inlined base64 image
+// be". Every path that inlines a capture asks this — the `screenshot` step with
+// `inline: true` (actions.go), POST /screenshot (api.go) and
+// POST /automation/screenshot (api_automation.go) — so one configuration knob
+// (api_max_inline_bytes) cannot mean three sizes, and no call site carries a
+// second default constant. `explicit` is a per-request budget
+// (max_inline_bytes): it may lower the configured cap, never raise it; 0 means
+// "not named".
+func InlineLimitBytes(cfg *config.Config, explicit int) int {
+	limit := config.DefaultConfig().APIMaxInlineBytes
+	if cfg != nil && cfg.APIMaxInlineBytes > 0 {
+		limit = cfg.APIMaxInlineBytes
+	}
+	if explicit > 0 && explicit < limit {
+		limit = explicit
+	}
+	return limit
+}
+
+// Base64OverCap reports whether a PNG of n bytes would inline past limit. The cap
+// is documented as "cap of a base64 image returned inline"
+// (ZEN_CAP_SERVER_API.md), and base64 is 4/3 the file bytes: measuring the FILE
+// let a 6.3 MB PNG ship 8.4 MB of text under an "8 MiB" cap, which is how the
+// step path and the endpoints disagreed about the same capture.
+func Base64OverCap(n, limit int) bool {
+	return base64.StdEncoding.EncodedLen(n) > limit
+}
 
 // ResolveOutputPath turns a caller-supplied output path into one that is safe to
 // write.

@@ -286,7 +286,11 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		case "image":
 			confidence := imageThreshold
 			probe = func(haystack image.Image, offX, offY int) (bool, error) {
-				d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(interpolatedStep.ScaleRef))
+				scale, serr := ctx.templateScale(interpolatedStep.ScaleRef)
+				if serr != nil {
+					return false, serr
+				}
+				d, err := FindImageScaled(haystack, needle, confidence, scale)
 				if d.Score > bestMissScore {
 					bestMissScore = d.Score
 					bestMiss = d
@@ -294,6 +298,9 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 					bestMiss.Y += offY
 				}
 				if err != nil {
+					if isPermanentMatch(err) {
+						return false, err
+					}
 					return false, nil
 				}
 				// Same trace as find_image: without the position and the score there

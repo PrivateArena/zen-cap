@@ -17,23 +17,28 @@
 # THE TEMPLATE IS THE WHOLE GAME, AND IT IS *save_december_crop.png*.
 #
 # A template has to match the state that is worth clicking, not merely something
-# stable-looking on screen. Three crops of the same plate, all learned the hard way:
+# stable-looking on screen. Two exhibit crops of the same plate (documentation
+# only, under docs/examples/ — no script references them) show what that means:
 #
 #   save_december_crop.png    matches the reward that is ready to be saved. This is
 #                             the one this script uses. It MISSES most of the time —
 #                             correctly: the plate is only claimable once per cycle
 #                             (~10 minutes), so a miss is the normal answer and the
 #                             loop is what waits for it.
-#   save_unfinished_reward.png  the "Nhận để nhận" label plus its blue border (96x20).
-#                             Matches whenever *any* reward plate is up, including one
-#                             that is not finished. Clicking it leaves the live stream
-#                             and lands on the reward collection page — the bot then
-#                             sits somewhere else entirely, which is worse than not
-#                             clicking. Do not point a script at this file.
-#   save_counter_line.png     the "232.072 Xu Hiện Có" line (96x20). It counts *up
-#                             while you watch*, so it scores 0.99 one minute and 0.45
-#                             the next: digits in a template mean a bot that goes blind
-#                             on its own, with no code change.
+#   docs/examples/save_ready_label.png      the "Nhấn để nhận" label itself (96x20):
+#                             the *claimable* state's text. It scores 0.98 on the
+#                             claimable frame and 0.70 on the already-claimed one
+#                             (pkg/automation/testdata/shopee_plate_claimable.png
+#                             and shopee_plate_claimed.png; numbers re-measured by
+#                             the test TestDocScaleMarginsAreReproducible). It separates the
+#                             states only by the width of the threshold margin —
+#                             one threshold edit from tapping a finished plate,
+#                             which leaves the live stream and lands on the reward
+#                             collection page: worse than not clicking. Do not
+#                             point a script at it.
+#   docs/examples/save_unfinished_reward.png the "Xem 10 mins để nhận" label (96x20):
+#                             the *not-ready* state — 1.00 on its own frame, 0.70
+#                             on the claimable one. Same lesson, mirrored.
 #
 # A template also belongs to a SCALE. This crop is the December one: its label is 106 px
 # wide, while today's 464 px mirror draws the same label at ~72 px. Rather than re-cutting
@@ -41,12 +46,15 @@
 #
 #   scale_ref: 682     # 464 x 106/72 — the frame width this crop was taken at
 #
-# The matcher then resamples the template to the capture it is looking at. Calibrated on the
-# live mirror by sweeping factors against a 464 px capture: 0.53 at 1:1, 0.94 at the correct
-# 0.68, and the curve is steep — 0.05 off the right factor costs ~0.15 of score.
+# The matcher then resamples the template to the capture it is looking at. Calibrated on
+# the committed 372 px capture (pkg/automation/testdata/shopee_plate_claimable.png,
+# re-measured by TestDocScaleMarginsAreReproducible): 0.39 at 1:1, 0.91 at the
+# correct 0.545 = 372/682 —
+# and the curve is steep: 0.05 off the right factor costs more than 0.2 of score.
 #
-# The mirror still has to be big enough to read, though: at a 326 px window the corrected
-# score was only 0.65 because the text itself was gone. So `au_run` asks for `--max-size
+# The mirror still has to be big enough to read, though: scale correction cannot invent
+# detail, and at a 326 px window the label text itself is gone — the corrected score
+# stayed below any usable threshold. So `au_run` asks for `--max-size
 # 1050` on a 560x1120x24 virtual screen, which keeps the plate legible and the window fully
 # on screen. Check with:
 #   zen-cap windows -class scrcpy     -> CLIENT 464x955 or larger, VISIBLE true
@@ -64,9 +72,16 @@ window:
   class: scrcpy
 steps:
   # An unresolved window selector degrades to absolute screen space, which on a
-  # desktop means the bot would happily click your editor. Refuse to start until
-  # the mirror is actually there; with --loop the wrapper retries every few
-  # seconds instead of ending.
+  # desktop means the bot would happily click your editor. This step is a WAIT, not
+  # a hard gate: the run's target is resolved once, before step 1, and the CLI path
+  # only *warns* when that resolution fails (it runs without StrictWindow), so if
+  # scrcpy appears during this 60 s wait the round continues SCREEN-scoped — region
+  # TR and clicks measured against the whole virtual screen, not the mirror window.
+  # What keeps the run honest is the scale arithmetic (a 0.05-wrong factor scores
+  # 0.64 against this 0.85 threshold — a screen-scoped frame of the wrong width
+  # misses rather than mis-clicks) and --loop, which re-resolves the window every
+  # round; if the mirror never appears, this step times out, the round fails, and
+  # the wrapper retries.
   - action: wait_until
     wait_for: window          # no window: here → the script's own selector
     timeout: 60s
@@ -81,22 +96,23 @@ steps:
         type: image
         target: templates/save_december_crop.png
         # Top-right quadrant only: the coin plate lives there, it is what the old
-        # script could see through its -350,300 window crop, and it drops the pixels
-        # searched from 372x767 to 186x383 (4x less work, and none of the live video
-        # or chat text can raise a false score).
+        # script could see through its -350,300 window crop, and a TR search reads
+        # half the width and half the height of the frame — on the 372x767 capture
+        # this bot runs against, 186x383 pixels searched instead of 372x767 (4x
+        # less work, and none of the live video or chat text can raise a false score).
         region: TR
-        # The frame width this crop was taken at, so the matcher can resample it to the
-        # mirror it is actually looking at (see the header). Without it the score depends on
-        # the window size: 0.37 at 326 px, 0.95 at 511 px, same image.
-        # The frame width this crop was taken at, so the matcher resamples it to the mirror
-        # it is actually looking at (see the header). Without it the score depends on the
-        # window size: on today's 464 px capture, 0.53 at 1:1 versus 0.94 with this line.
+        # The frame width this crop was taken at, so the matcher resamples it to the
+        # mirror it is actually looking at (see the header). Without it the score depends
+        # on the window size: on the committed 372 px capture, 0.39 at 1:1 versus 0.91
+        # with this line (TestDocScaleMarginsAreReproducible).
         scale_ref: 682
         # Correlation-based; 0.85 matches the old confidenceMinimum=85 and sits
-        # between the two states of the plate: 0.99 for "Nhấn để nhận" (claimable)
-        # and 0.70 for "Xem 10 mins để nhận" (already claimed, do not tap).
+        # between the two states of the plate: 0.91 for "Nhấn để nhận" (claimable)
+        # and 0.70 for "Xem 10 mins để nhận" (already claimed, do not tap) on those
+        # same committed frames — 0.99 vs 0.70 on the 464 px mirror it was tuned on.
         similarity: 0.85
-        # One pass over the phone screen, then try again after the idle wait.
+        # Poll for up to 2 s (wait_timeout is a deadline, not one pass), then branch;
+        # the 15 s wait below sets the retry pace.
         wait_timeout: 2s
         steps:
           - action: click

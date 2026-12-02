@@ -51,13 +51,21 @@ const (
 	codeNoDisplay      = "no_display"
 	codeDanglingGoto   = "dangling_goto"
 	codeStepFailed     = "step_failed"
+	// codeRunNotFound and codeNoOutputDir belong to the background-run endpoints
+	// (GET /automation/run, GET /automation/files); they join the list above because
+	// these codes are part of the wire format, documented in ZEN_CAP_SERVER_API.md.
+	codeRunNotFound = "run_not_found"
+	codeNoOutputDir = "no_output_dir"
+	// codeNoAutomationDir answers "what scripts exist" when no automation_dir is
+	// configured: a missing knob is a bad request against this daemon's setup, not
+	// a server fault (4xx, so a client does not retry it as a crash).
+	codeNoAutomationDir = "no_automation_dir"
 	// maxRequestBodyBytes bounds a request body: the run itself is bounded by the
 	// watchdog, but a 20 MB steps array should be refused at the door rather than
 	// decoded and validated while it holds the input gate.
 	maxRequestBodyBytes = 1 << 20
 
-	defaultExecTimeout  = 30 * time.Second
-	defaultInlineMaxLen = 8 << 20
+	defaultExecTimeout = 30 * time.Second
 )
 
 // APIError is an HTTP-layer failure with a machine-readable code.
@@ -753,23 +761,20 @@ func (a *automationAPI) handleScreenshot(w http.ResponseWriter, r *http.Request)
 			writeAPIError(w, newAPIError(http.StatusInternalServerError, codeXError, "cannot read back %s: %v", shot.Path, err))
 			return
 		}
-		limit := a.cfg.APIMaxInlineBytes
-		if limit <= 0 {
-			limit = defaultInlineMaxLen
-		}
+		// One shared rule for the cap (automation.InlineLimitBytes): the same
+		// api_max_inline_bytes the step path and POST /screenshot apply, measured on
+		// the base64 text, with the config default as the only default.
+		limit := automation.InlineLimitBytes(a.cfg, req.MaxInlineBytes)
 		explicit := req.MaxInlineBytes
-		if explicit > 0 && explicit < limit {
-			limit = explicit
-		}
 		resp.MIME = "image/png"
 		resp.Encoding = "base64"
-		if len(data) > limit {
+		if automation.Base64OverCap(len(data), limit) {
 			if explicit > 0 {
 				// The caller named a budget for the bytes it asked for; saying
 				// "here is a file path instead" with a 200 would bury that.
 				writeAPIError(w, newAPIError(http.StatusRequestEntityTooLarge, codeTooLarge,
-					"%s is %d bytes, over the requested max_inline_bytes=%d; the file is still written at this path",
-					shot.Path, len(data), limit))
+					"%s is %d bytes; its base64 (%d) is over max_inline_bytes=%d; the file is still written at this path",
+					shot.Path, len(data), base64.StdEncoding.EncodedLen(len(data)), limit))
 				return
 			}
 			// The configuration ceiling: keep the 200 and the path.
@@ -947,8 +952,10 @@ func (a *automationAPI) handleAbort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Optional body: {"run_id":"r7"} cancels that run only. Without it, or with an
-	// empty body, this keeps its old meaning of "stop everything", which is what a
-	// human wants from a shell and not necessarily what an agent wants.
+	// empty body, this means "stop everything that is going, and everything that
+	// would otherwise restart forever": in-flight runs plus looping background runs
+	// (see the else-branch below). A single-pass background run is the one thing a
+	// body-less abort leaves alone — it ends on its own — so name those by id.
 	var body struct {
 		RunID string `json:"run_id"`
 	}
@@ -978,8 +985,14 @@ func (a *automationAPI) handleAbort(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		ids = a.runs.AbortAll()
-		// Deliberately not the background bots: "stop everything" from a shell must not
-		// silently kill the automation someone left running on purpose. Name one by id.
+		// "Stop everything" now reaches *looping* background runs too. It used to
+		// exempt every background run — "must not silently kill the automation
+		// someone left running on purpose" — but a loop restarts itself forever, so
+		// an abort that skipped it left the one kind of job no ordinary command could
+		// end outside the reach of the ordinary abort (a `loop:true` body can re-write
+		// a file or re-run a program indefinitely). A single-pass background run still
+		// ends on its own and is still stopped by name: see ZEN_CAP_SERVER_API.md.
+		ids = append(ids, a.async.abortLoops()...)
 	}
 
 	// Cancelling the token stops the run at its next check; the buttons come free

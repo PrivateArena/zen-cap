@@ -2,8 +2,7 @@ package automation
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -11,23 +10,6 @@ import (
 
 	"zen-cap/pkg/config"
 )
-
-func TestParseRegionFullKeyword(t *testing.T) {
-	// Documented as "full" for years; it used to fall through to the coordinate
-	// parser and die with a strconv error.
-	for _, word := range []string{"full", "FULL", " screen "} {
-		x, y, w, h, err := ParseRegion(word, 800, 600)
-		if err != nil {
-			t.Fatalf("%q: %v", word, err)
-		}
-		if x != 0 || y != 0 || w != 800 || h != 600 {
-			t.Errorf("%q = %d,%d,%d,%d, want the whole 800x600", word, x, y, w, h)
-		}
-	}
-	if _, _, _, _, err := ParseRegion("nope", 800, 600); err == nil {
-		t.Error("an unknown region word must still be an error, not the whole screen")
-	}
-}
 
 func TestAbortReasonDistinguishesTimeoutFromUserAbort(t *testing.T) {
 	// A run the watchdog cut short is not one a human stopped, and reporting it as
@@ -49,85 +31,6 @@ func TestAbortReasonDistinguishesTimeoutFromUserAbort(t *testing.T) {
 	msg := abortCause(watchdog, 45*time.Second).Error()
 	if !strings.Contains(msg, "45s") || strings.Contains(msg, "user") {
 		t.Errorf("message = %q, want it to name the ceiling and not blame a user", msg)
-	}
-}
-
-func writeScript(t *testing.T, dir, file, body string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestListStoredScriptsReportsTheBrokenOne(t *testing.T) {
-	dir := t.TempDir()
-	writeScript(t, dir, "Good.yaml", `
-name: Good Script
-window:
-  class: scrcpy
-steps:
-  - action: wait_until
-    wait_for: window
-  - action: loop
-    count: 2
-    steps:
-      - action: wait
-        duration: 1ms
-`)
-	writeScript(t, dir, "Inherits.yaml", `
-name: Bare Wait
-steps:
-  - action: wait_until
-    wait_for: window
-`)
-	writeScript(t, dir, "Broken.yaml", "steps: [ this is not a step\n")
-
-	sums, err := ListStoredScripts(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sums) != 3 {
-		t.Fatalf("got %d scripts, want 3: %+v", len(sums), sums)
-	}
-	byName := map[string]ScriptSummary{}
-	for _, s := range sums {
-		byName[s.Name] = s
-	}
-
-	good, ok := byName["Good Script"]
-	if !ok {
-		t.Fatal("the named script is missing")
-	}
-	// A loop with one child is two steps of work: the count is what the runner saw.
-	if !good.Valid || good.Steps != 3 {
-		t.Errorf("good script: valid=%v steps=%d (%v)", good.Valid, good.Steps, good.Error)
-	}
-	if good.Window == nil || good.Window.Class != "scrcpy" {
-		t.Errorf("window selector not carried into the listing: %+v", good.Window)
-	}
-	// Same rule as a run: with no window block, a bare wait_until is a mistake.
-	if inherits := byName["Bare Wait"]; inherits.Valid {
-		t.Error("a bare wait_until with no selector should be listed as invalid")
-	}
-	if broken := byName["Broken"]; broken.Valid || broken.Error == "" {
-		t.Error("an unparseable file must be listed with its error, not dropped")
-	}
-
-	// LoadScript (the CLI's and the API's loader) agrees with the listing.
-	script, scriptDir, err := LoadScript("Good Script", dir)
-	if err != nil {
-		t.Fatalf("load by name: %v", err)
-	}
-	if scriptDir != dir || len(script.Steps) != 2 {
-		t.Errorf("loaded dir %q steps %d", scriptDir, len(script.Steps))
-	}
-	if _, _, err := LoadScript(filepath.Join(dir, "Good.yaml"), dir); err != nil {
-		t.Errorf("load by path: %v", err)
-	}
-	if _, _, err := LoadScript("nope", dir); err == nil {
-		t.Error("an unknown name must list what does exist")
-	} else if !strings.Contains(err.Error(), "Good Script") {
-		t.Errorf("error should name the alternatives: %v", err)
 	}
 }
 
@@ -166,6 +69,101 @@ func TestRunRepeatedRestartsUntilStopped(t *testing.T) {
 	}
 }
 
+// TestRunRepeatedRetiresTheStopBridge pins the goroutine-leak fix in runOnce: the
+// Stop->token bridge used to close its own `finished` channel, which nothing else
+// ever closed, so every round that ended without an abort parked its bridge
+// goroutine — retaining the whole RepeatOptions — for the life of the process
+// (299 leaked after 300 rounds in the 2026-12-02 review).
+func TestRunRepeatedRetiresTheStopBridge(t *testing.T) {
+	const rounds = 25 // x minBetween: the loop needs 25 restarts to prove per-round retirement
+	before := runtime.NumGoroutine()
+	stop := make(chan struct{})
+	reached := make(chan struct{})
+	done := make(chan error, 1)
+	n := 0
+	go func() {
+		done <- RunRepeated(RepeatOptions{
+			Script:         Script{Name: "bridge", Steps: []Step{{Action: "log", Message: "x"}}},
+			Config:         config.DefaultConfig(),
+			Between:        time.Millisecond, // floored to minBetween; irrelevant to the leak
+			Stop:           stop,
+			TargetOverride: newLoopTarget(),
+			OnResult: func(int, *RunResult, *RunError) {
+				n++
+				if n == rounds {
+					close(reached)
+				}
+			},
+		})
+	}()
+	select {
+	case <-reached:
+	case err := <-done:
+		t.Fatalf("the loop stopped after %d rounds: %v", n, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("rounds did not run")
+	}
+	// The measurement happens while Stop is still OPEN: closing it would wake every
+	// parked bridge and hide the leak — the forever bot never closes Stop between
+	// rounds, which is exactly when the leak bites. With the fix, each round's bridge
+	// retired when its runOnce returned (a couple of transient goroutines at most);
+	// with the leak, `rounds` goroutines park here holding the options.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		after := runtime.NumGoroutine()
+		if after <= before+5 { // +5: the testing package's own background noise
+			break
+		}
+		if time.Now().After(deadline) {
+			close(stop)
+			<-done
+			t.Fatalf("goroutines before=%d after=%d across %d rounds: the Stop bridge leaks", before, after, rounds)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Errorf("stopped loop returned %v", err)
+	}
+}
+
+// TestRunRepeatedFloorsBetween pins the minBetween clamp: with Between 0 and a fast
+// round the CLI hot-spun 986,117 rounds in 3 s (~277/s), hammering X and the log.
+func TestRunRepeatedFloorsBetween(t *testing.T) {
+	var at []time.Time
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- RunRepeated(RepeatOptions{
+			Script:         Script{Name: "floor", Steps: []Step{{Action: "log", Message: "x"}}},
+			Config:         config.DefaultConfig(),
+			Between:        0,
+			Stop:           stop,
+			TargetOverride: newLoopTarget(),
+			OnRoundStart: func(int) {
+				at = append(at, time.Now())
+				if len(at) == 4 {
+					close(stop)
+				}
+			},
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stopped loop returned %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("loop did not stop")
+	}
+	// Three gaps between four rounds, each at least the floor. Elapsed can only
+	// overshoot (a slow machine), never undershoot, so the assertion is stable; the
+	// unclamped code ran all four rounds in microseconds and fails it.
+	if elapsed := at[len(at)-1].Sub(at[0]); elapsed < 3*minBetween {
+		t.Errorf("4 rounds took %v; Between:0 must be floored to %v per gap", elapsed, minBetween)
+	}
+}
+
 func TestRunRepeatedKeepsGoingAfterAFailure(t *testing.T) {
 	// The reason --loop exists: "the window is not there yet" fails a round and must
 	// not end the bot.
@@ -181,11 +179,19 @@ func TestRunRepeatedKeepsGoingAfterAFailure(t *testing.T) {
 		err := RunRepeated(RepeatOptions{
 			Script: script, Config: cfg, ScriptDir: t.TempDir(),
 			Between: time.Millisecond, Stop: stop,
+			// A fake target keeps the round's failure the *script's* failure
+			// (the wait_until cannot find its window) rather than the harness's
+			// (no display), so the expected error code below is deterministic.
+			TargetOverride: newLoopTarget(),
 			OnResult: func(round int, res *RunResult, runErr *RunError) {
 				seen++
-				if runErr == nil && round > 0 {
-					// A round that somehow succeeded: still fine for this test.
-					_ = res
+				// Every round must fail, and fail as a failed step: the loop turns
+				// "not yet" into "try again", it does not turn it into success or
+				// into some other code.
+				if runErr == nil {
+					t.Errorf("round %d reported success; class %q does not exist", round, "no-such-window-xyz")
+				} else if runErr.Code != CodeStepFailed {
+					t.Errorf("round %d: code %q, want %q", round, runErr.Code, CodeStepFailed)
 				}
 				if seen == 4 {
 					close(stop)
@@ -254,30 +260,21 @@ func TestRunRepeatedTimeoutIsPerRoundNotCumulative(t *testing.T) {
 // a display and fails for the wrong reason proves nothing.
 func newLoopTarget() target.Target { return newMockTarget(nil) }
 
-// needDisplay skips a test that cannot run without an X server. A script whose steps need
-// no screen at all (one `log` step) still connects: the engine builds the script's default
-// x11 target before the first step runs, so headless it fails rather than skipping. That is
-// engine behaviour, not something the test should paper over — but the suite is also meant
-// to run on a machine with no display, so the dependency is stated out loud here.
-func needDisplay(t *testing.T) {
-	t.Helper()
-	if os.Getenv("DISPLAY") == "" {
-		t.Skip("needs an X display: the engine creates its default x11 target before step 1")
-	}
-}
-
 func TestRunRepeatedOnceRunsOneRoundAndReturns(t *testing.T) {
-	needDisplay(t)
+	// TargetOverride, like its sibling TestRunRepeatedOncePropagatesFailure: a
+	// one-step `log` script needs no screen, so this ran only on a machine with a
+	// display — the one test guarding the "Once" regression never ran in CI.
 	done := make(chan error, 1)
 	rounds := 0
 	go func() {
 		seen := 0
 		err := RunRepeated(RepeatOptions{
-			Script:       Script{Name: "once", Steps: []Step{{Action: "log", Message: "hi"}}},
-			Config:       config.DefaultConfig(),
-			Once:         true,
-			OnResult:     func(int, *RunResult, *RunError) { seen++ },
-			OnRoundStart: func(int) { rounds++ },
+			Script:         Script{Name: "once", Steps: []Step{{Action: "log", Message: "hi"}}},
+			Config:         config.DefaultConfig(),
+			TargetOverride: newLoopTarget(),
+			Once:           true,
+			OnResult:       func(int, *RunResult, *RunError) { seen++ },
+			OnRoundStart:   func(int) { rounds++ },
 		})
 		if seen != 1 {
 			done <- fmt.Errorf("Once ran %d rounds, want 1", seen)
@@ -397,5 +394,56 @@ func TestRunRepeatedTimeoutIsPerRound(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "200ms") {
 		t.Fatalf("error = %v, want it to name the 200ms ceiling", err)
+	}
+}
+
+// A NON-loop single run used to be tokened `loop:<name>#1` — an id that
+// contradicted what the caller asked for (and that GET /automation/abort lists).
+// The token names the round kind: `run:<name>` for a one-shot, `loop:<name>#N`
+// per round of a loop.
+func TestRunTokenNamesRoundKind(t *testing.T) {
+	var onceID string
+	err := RunRepeated(RepeatOptions{
+		Script:         Script{Name: "named", Steps: []Step{{Action: "log", Message: "x"}}},
+		Config:         config.DefaultConfig(),
+		TargetOverride: newLoopTarget(),
+		Once:           true,
+		OnResult:       func(_ int, res *RunResult, _ *RunError) { onceID = res.RunID },
+	})
+	if err != nil {
+		t.Fatalf("once run: %v", err)
+	}
+	if onceID != "run:named" {
+		t.Errorf("one-shot token = %q, want %q", onceID, "run:named")
+	}
+
+	var ids []string
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- RunRepeated(RepeatOptions{
+			Script:         Script{Name: "named", Steps: []Step{{Action: "log", Message: "x"}}},
+			Config:         config.DefaultConfig(),
+			TargetOverride: newLoopTarget(),
+			Between:        time.Millisecond,
+			Stop:           stop,
+			OnRoundStart: func(round int) {
+				if round == 2 {
+					close(stop)
+				}
+			},
+			OnResult: func(_ int, res *RunResult, _ *RunError) { ids = append(ids, res.RunID) },
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("loop: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("loop did not stop")
+	}
+	if len(ids) < 1 || ids[0] != "loop:named#1" {
+		t.Errorf("loop tokens = %v, want the first to be %q", ids, "loop:named#1")
 	}
 }

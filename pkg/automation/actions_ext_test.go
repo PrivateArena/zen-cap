@@ -1,8 +1,11 @@
 package automation
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -417,4 +420,87 @@ func gradientImage(w, h int) image.Image {
 		}
 	}
 	return img
+}
+
+// TestDecodeTemplateRefusesAnOversizedHeader pins the pre-allocation cap in
+// decodeTemplate. Go's PNG reader sizes its allocation straight from the IHDR, so a
+// few-KB file claiming huge dimensions asks for tens of GB (proven in review: a
+// 243 KB PNG claiming 8000x8000 decoded to a 256 MB NRGBA; checkScale runs long after
+// that and cannot help). The header must be refused before decoding. 10000x10000 is
+// deliberate: it is over maxTemplatePixels, and if the cap were ever reverted the
+// test would only waste 400 MB — a pinned test must not itself take the machine down.
+func TestDecodeTemplateRefusesAnOversizedHeader(t *testing.T) {
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, gradientImage(2, 2)); err != nil {
+		t.Fatal(err)
+	}
+	valid := buf.Bytes()
+	patched := append([]byte(nil), valid...)
+	// PNG layout: 8-byte signature, then the IHDR chunk — 4-byte length at 8,
+	// "IHDR" at 12, 13 data bytes at 16 (width at 16, height at 20), CRC at 29
+	// covering type+data. Patch the dimensions and fix the CRC, so the only thing
+	// wrong with the file is that its header claims 10000x10000.
+	binary.BigEndian.PutUint32(patched[16:], 10000)
+	binary.BigEndian.PutUint32(patched[20:], 10000)
+	binary.BigEndian.PutUint32(patched[29:], crc32.ChecksumIEEE(patched[12:29]))
+
+	huge := filepath.Join(dir, "huge.png")
+	if err := os.WriteFile(huge, patched, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeTemplate(huge, ""); err == nil {
+		t.Fatal("a template whose header claims 10000x10000 was accepted")
+	} else if !strings.Contains(err.Error(), "template cap") {
+		t.Errorf("the refusal must name the cap, got: %v", err)
+	}
+
+	// Negative control: the patched header really is readable — if DecodeConfig
+	// choked on the file itself, the assertion above would pass without the cap ever
+	// firing. And an ordinary template must still decode.
+	small := filepath.Join(dir, "small.png")
+	if err := os.WriteFile(small, valid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	img, err := decodeTemplate(small, "")
+	if err != nil {
+		t.Fatalf("an ordinary template must still load: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 2 || b.Dy() != 2 {
+		t.Errorf("small template decoded as %v, want 2x2", b)
+	}
+}
+
+// TestNotifyStepGuardedWithoutADesktop pins the guard in runNotify: notify-send
+// reaches the daemon over DBUS_SESSION_BUS_ADDRESS, which `env -u DISPLAY` does not
+// remove, so a `notify` step in a loop on a dev machine used to spawn notify-send
+// until the session bus ran out of file descriptors (the 2026-12-02 incident). The
+// guard is proven, not assumed: PATH is emptied, so if the guard were removed the
+// exec would fail the step.
+func TestNotifyStepGuardedWithoutADesktop(t *testing.T) {
+	emptyPATH := t.TempDir()
+	t.Setenv("PATH", emptyPATH)
+	ctx := newActionCtx(t, newMockTarget(nil), t.TempDir())
+
+	saved := config.NotificationsDisabled
+	defer func() { config.NotificationsDisabled = saved }()
+
+	config.NotificationsDisabled = true
+	if err := ExecuteStep(Step{Action: "notify", Title: "T", Message: "M"}, ctx); err != nil {
+		t.Fatalf("a disabled notify must not fail the run (guard reverted?): %v", err)
+	}
+	config.NotificationsDisabled = false
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "") // NotificationsUnavailable: no bus to reach
+	if err := ExecuteStep(Step{Action: "notify", Title: "T", Message: "M"}, ctx); err != nil {
+		t.Fatalf("with no session bus the step must also stay silent, got: %v", err)
+	}
+
+	// Control: with a bus address present and notifications enabled, the step must
+	// attempt the binary — with an empty PATH that is an error, which proves the two
+	// passes above were the guard and not a no-op action.
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(emptyPATH, "no-daemon"))
+	if err := ExecuteStep(Step{Action: "notify", Title: "T", Message: "M"}, ctx); err == nil {
+		t.Error("the enabled path never reached exec.Command: the test proves nothing")
+	}
 }

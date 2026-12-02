@@ -1,7 +1,11 @@
 package automation
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"image"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -256,6 +260,80 @@ func TestRunStepsTruncatesLongTraces(t *testing.T) {
 	}
 }
 
+// noiseImage is an incompressible frame: its PNG stays near w*h*4 bytes, which is how
+// the trace-budget test reaches maxTrackedBytes with an honest inline payload (a
+// gradient would compress to nothing and never cross the budget).
+func noiseImage(w, h int) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	rnd := rand.New(rand.NewSource(1))
+	for i := range img.Pix {
+		img.Pix[i] = byte(rnd.Intn(256))
+	}
+	return img
+}
+
+// TestRunStepsBoundsTheTraceByBytes pins the fix for the 45 GB shape: `screenshot
+// inline: true` puts the whole base64 PNG into StepResult.Data, and the count cap
+// (4096 entries) is no bound when one entry is 11.2 MB — a `loop` of inline shots in
+// YAML retained them all (measured 11.2 MB/step x 4096 = 45.8 GB). The trace must
+// stay inside maxTrackedBytes while the payload stays on the returned step data.
+func TestRunStepsBoundsTheTraceByBytes(t *testing.T) {
+	mt := newMockTarget(noiseImage(400, 400))
+	var steps []Step
+	for i := 0; i < 30; i++ {
+		steps = append(steps, Step{Action: "screenshot", Output: fmt.Sprintf("n%02d.png", i), Inline: true})
+	}
+	res, runErr := runWith(t, mt, RunOptions{StopOnError: true, Script: Script{Steps: steps}})
+	if runErr != nil {
+		t.Fatalf("run failed: %v", runErr)
+	}
+	const hasImage = `"base64":"` // the key, not the `"encoding":"base64"` value
+	total := 0
+	for _, s := range res.Steps {
+		total += len(s.Data)
+	}
+	// Every byte the trace keeps is counted in stepTracker.dataBytes, so the bound is
+	// the budget plus the references that crept past it.
+	if total > maxTrackedBytes+len(res.Steps)*1024 {
+		t.Errorf("trace retained %d bytes over %d steps; want <= %d (+refs)", total, len(res.Steps), maxTrackedBytes)
+	}
+	if !bytes.Contains(res.Steps[0].Data, []byte(hasImage)) {
+		t.Error("the first inline step must carry the image: the byte budget must not eat the documented one-shot use")
+	}
+	last := res.Steps[len(res.Steps)-1].Data
+	if bytes.Contains(last, []byte(hasImage)) {
+		t.Error("an over-budget step kept the full image in the trace")
+	}
+	if !bytes.Contains(last, []byte("data_dropped_bytes")) || !bytes.Contains(last, []byte(`"path"`)) {
+		t.Errorf("over-budget trace entry is not a bounded reference (path + size): %s", last)
+	}
+
+	// The payload stays on the *returned* step data even once the trace can no
+	// longer keep it (the file on disk is the durable copy).
+	ctx := newActionCtx(t, mt, t.TempDir())
+	ctx.tracker = &stepTracker{dataBytes: maxTrackedBytes} // pretend the budget is spent
+	ctx.beginResult()
+	if err := ExecuteStep(Step{Action: "screenshot", Output: "x.png", Inline: true}, ctx); err != nil {
+		t.Fatalf("screenshot: %v", err)
+	}
+	ctx.recordResult("screenshot", time.Now(), nil)
+	if !bytes.Contains(ctx.LastResult, []byte(hasImage)) {
+		t.Error("the returned step data lost the payload")
+	}
+	traced := ctx.tracker.results[len(ctx.tracker.results)-1].Data
+	if bytes.Contains(traced, []byte(hasImage)) {
+		t.Error("the trace entry kept the full image over budget")
+	}
+
+	// Small payloads are exempt from the budget even when it is already spent:
+	// the budget tames megabyte images, not match coordinates.
+	tr := &stepTracker{dataBytes: maxTrackedBytes}
+	tr.appendResult(StepResult{Data: json.RawMessage(`{"x":10,"y":20}`)})
+	if string(tr.results[0].Data) != `{"x":10,"y":20}` {
+		t.Errorf("a small payload was budgeted away: %s", tr.results[0].Data)
+	}
+}
+
 func TestRunStepsSeedsAndReturnsVariables(t *testing.T) {
 	mt := newMockTarget(nil)
 	res, runErr := runWith(t, mt, RunOptions{
@@ -395,3 +473,81 @@ var errSample = &staticErr{"boom"}
 type staticErr struct{ s string }
 
 func (e *staticErr) Error() string { return e.s }
+
+// A run that dies before the engine starts used to log nothing at all, so
+// `lines`/`last_log` were empty for exactly the failures people debug (no
+// display, no window). The reason must be in the log the run keeps.
+func TestRunStepsLogsWhyItNeverStarted(t *testing.T) {
+	var lines []string
+	res, runErr := RunSteps(RunOptions{
+		Script: Script{
+			Name:   "blind",
+			Window: &WindowTarget{Class: "no-such-window-xyz-9182"},
+			Steps:  []Step{{Action: "wait", Duration: "1ms"}},
+		},
+		Config:       config.DefaultConfig(),
+		StrictWindow: true, // the selector must stop the run before step 1
+		OnLog:        func(f string, args ...interface{}) { lines = append(lines, fmt.Sprintf(f, args...)) },
+	})
+	if runErr == nil {
+		t.Fatal("a strict window selector that matches nothing must fail the run")
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "failed before the first step") {
+		t.Errorf("OnLog saw %q; want the pre-step failure logged", joined)
+	}
+	if !strings.Contains(joined, runErr.Error()) {
+		t.Errorf("the log does not carry the failure reason: %q vs %v", joined, runErr)
+	}
+	// The same text belongs in the returned envelope, not only the callback: the
+	// HTTP layer answers `log` from res.Log.
+	if len(res.Log) == 0 || !strings.Contains(strings.Join(res.Log, "\n"), "failed before the first step") {
+		t.Errorf("res.Log = %v, want the failure reason in the envelope too", res.Log)
+	}
+}
+
+// SeedLastFound used to be accepted with no bounds check, so a stale point
+// from a bigger window clicked outside a smaller one. RunSteps now clamps it
+// into the target's own space and says so.
+func TestSeedLastFoundIsClampedToTarget(t *testing.T) {
+	// The mock target is 100x100 (newMockTarget's default image).
+	mt := newMockTarget(nil)
+	_, runErr := RunSteps(RunOptions{
+		Script:         Script{Name: "stale", Steps: []Step{{Action: "click", X: -1, Y: -1}}},
+		Config:         config.DefaultConfig(),
+		TargetOverride: mt,
+		SeedLastFound:  &FoundPoint{X: 999, Y: 50},
+	})
+	if runErr != nil {
+		t.Fatalf("run: %v", runErr)
+	}
+	if len(mt.clicks) != 1 {
+		t.Fatalf("clicks = %d, want 1", len(mt.clicks))
+	}
+	if mt.clicks[0].x != 99 || mt.clicks[0].y != 50 {
+		t.Errorf("click landed at (%d,%d); want the seeded point clamped to (%d,%d)",
+			mt.clicks[0].x, mt.clicks[0].y, 99, 50)
+	}
+
+	// A point already inside the space must not move (the clamp is not a nudge).
+	mt2 := newMockTarget(nil)
+	if _, err := RunSteps(RunOptions{
+		Script:         Script{Name: "fresh", Steps: []Step{{Action: "click", X: -1, Y: -1}}},
+		Config:         config.DefaultConfig(),
+		TargetOverride: mt2,
+		SeedLastFound:  &FoundPoint{X: 42, Y: 7},
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(mt2.clicks) != 1 || mt2.clicks[0].x != 42 || mt2.clicks[0].y != 7 {
+		t.Errorf("an in-bounds seed moved: %+v", mt2.clicks)
+	}
+
+	// The helper itself, at every edge.
+	if x, y := clampPoint(100, 100, 100, 100); x != 99 || y != 99 {
+		t.Errorf("clampPoint(100,100) = %d,%d; want 99,99", x, y)
+	}
+	if x, y := clampPoint(-3, 4, 10, 10); x != 0 || y != 4 {
+		t.Errorf("clampPoint(-3,4) = %d,%d; want 0,4", x, y)
+	}
+}

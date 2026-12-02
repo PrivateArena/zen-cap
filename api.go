@@ -139,7 +139,9 @@ func startAPIServer(cfg *config.Config) {
 			switch {
 			case err != nil:
 				resp["inline_error"] = err.Error()
-			case len(data) > cfg.APIMaxInlineBytes:
+			case automation.Base64OverCap(len(data), automation.InlineLimitBytes(cfg, 0)):
+				// Same cap and same measurement as the step path and
+				// /automation/screenshot: the limit is on the base64 text.
 				resp["truncated"] = true
 				resp["bytes"] = len(data)
 				resp["mime"] = "image/png"
@@ -185,16 +187,12 @@ func startAPIServer(cfg *config.Config) {
 	// Read/write/idle deadlines: without them a client that stops reading keeps a
 	// goroutine and an X connection alive forever. The write deadline has to clear
 	// the longest permitted automation run, not just a screenshot.
-	maxRun := time.Duration(cfg.APIMaxRunDurationSeconds) * time.Second
-	if maxRun <= 0 {
-		maxRun = 60 * time.Second
-	}
 	srv := &http.Server{
 		Addr:              cfg.APIAddress,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       maxRun + 30*time.Second,
-		WriteTimeout:      maxRun + 60*time.Second,
+		ReadTimeout:       apiMaxRun(cfg) + 30*time.Second,
+		WriteTimeout:      apiWriteTimeout(cfg),
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -205,6 +203,34 @@ func startAPIServer(cfg *config.Config) {
 		// API is bad enough; a dead desktop tool is not an acceptable cure.
 		log.Printf("[API] API server stopped: %v (hotkeys keep running)\n", err)
 	}
+}
+
+// defaultAPIMaxRun is the ceiling a hand-made configuration without
+// api_max_run_duration_seconds gets: the same value config.DefaultConfig installs,
+// repeated here because a zero must not mean "a run may take 0 seconds".
+const defaultAPIMaxRun = 60 * time.Second
+
+// apiWriteGrace is the room the write deadline leaves past the longest permitted
+// blocking run: an exec that uses its whole budget must still be able to write its
+// answer before the connection dies.
+const apiWriteGrace = 60 * time.Second
+
+// apiMaxRun is the longest a single blocking run may take, as configured.
+func apiMaxRun(cfg *config.Config) time.Duration {
+	maxRun := time.Duration(cfg.APIMaxRunDurationSeconds) * time.Second
+	if maxRun <= 0 {
+		return defaultAPIMaxRun
+	}
+	return maxRun
+}
+
+// apiWriteTimeout is the server's WriteTimeout — and therefore the deadline any
+// response that outlives it (a long `wait`, an SSE stream) is measured against. It
+// lives in one function on purpose: GET /automation/run used to advertise a 5-minute
+// `wait` against a 120-second write deadline, and the cut that caused did not merely
+// lose the response — with cancel_on_disconnect it aborted the bot.
+func apiWriteTimeout(cfg *config.Config) time.Duration {
+	return apiMaxRun(cfg) + apiWriteGrace
 }
 
 // requestDelay turns the JSON "delay" (seconds) into a countdown. It is capped by

@@ -31,7 +31,7 @@ steps:
 If a `window` block is provided, Zen-Cap queries window properties via EWMH/ICCCM APIs to resolve the active `WindowID`:
 - **`title`**: String to match against window title.
 - **`class`**: String to match against window class name.
-- Zen-Cap runs all input actions (`click`, `type`, `key`, etc.) directly against the resolved `WindowID`'s coordinate space, without stealing mouse focus or switching desktops. **One exception:** a run started over HTTP raises and activates its window before the *first click* (so a click cannot land on a window the WM had stacked under another). A YAML script run by `automation-run` or the picker never touches focus, and `no_activate: true` opts out everywhere — per request on the API, per step in YAML.
+- Zen-Cap runs all input actions (`click`, `type`, `key`, etc.) directly against the resolved `WindowID`'s coordinate space, without stealing mouse focus or switching desktops. **One exception, twice over:** a run started over HTTP raises and activates its window **at target resolution — before the pointer gate is taken** — and again before the *first click* (so a click cannot land on a window the WM had stacked under another). The resolve-time raise is the focus-steal the gate exists to prevent: an HTTP run addressed by `class`/`title`/`pid`/`launch` can move the WM's focus while another run is mid-click. A YAML script run by `automation-run` or the picker never touches focus, and `no_activate: true` opts out of both raises — per request on the API, per step in YAML.
 - If omitted, coordinates and actions target the active fullscreen coordinate system.
 
 ---
@@ -312,16 +312,16 @@ Consequences worth knowing:
 - **A `find_image` → `click` round trip always lands.** The template is matched inside the captured image and the resulting coordinates are injected with the same origin, so a match found at `(x, y)` is clicked at `(x, y)`. Under a reparenting window manager this was not true for window-scoped runs: capture used the client origin while input used the decorated frame origin, so clicks landed one title-bar and border too far down and right.
 - **Window-scoped scripts are position-independent.** A script written against a window's client area keeps working after the window is moved, and never clicks through to whatever is behind it.
 - **Title bars and window borders are not addressable** in a window-scoped run. They are not part of the captured image, so no coordinate can reach them. Use a full-screen run to drive window chrome.
-- **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left. The words are `TL TR BL BR` (quadrants), `HL HR HT HB` (halves), and `FULL` (or `SCREEN`) for all of it — the last one is what to write when a template might be anywhere, and it is a no-op alias for leaving `region` out.
+- **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left. The words are `TL TR BL BR` (quadrants), `HL HR HT HB` (halves), and `FULL` (or `SCREEN`) for all of it — the last one is what to write when a template might be anywhere, and it is a no-op alias for leaving `region` out: no crop, no copy of the frame. A numeric box that does not intersect the capture, or has a non-positive width or height, is a step error naming the region and the capture size (a typo fails loudly instead of costing the whole timeout as a "not found"); a box that hangs partly off an edge is clamped to the overlap. On an odd-sized capture the right/bottom halves own the last row/column, so every pixel is reachable through some shorthand.
 - `window` mode `geometry` reports and accepts **client-area** `x`/`y` too, so a geometry you read back can be reused as a click origin without conversion.
-- **A template can outgrow the size it was cut at; `scale_ref` fixes that.** A mirrored phone is drawn at whatever `--max-size`/`-r` happens to produce, so the same crop is a different number of pixels in the capture. Matching at 1:1 then depends on geometry, not content: measured on the live mirror, the December plate correlates 0.53 in a 464 px window and the composite tops out at 0.39 in a 326 px one, and no threshold bridges that gap. Say which frame the crop came from and the matcher resamples it to the frame it is looking at — the same image then matched at 0.889 (correlation 0.916) and the bot clicked it:
+- **A template can outgrow the size it was cut at; `scale_ref` fixes that.** A mirrored phone is drawn at whatever `--max-size`/`-r` happens to produce, so the same crop is a different number of pixels in the capture. Matching at 1:1 then depends on geometry, not content: on the committed 372 px capture `pkg/automation/testdata/shopee_plate_claimable.png` — every number in this bullet re-measured by `TestDocScaleMarginsAreReproducible` — the December plate scores **0.39** at 1:1 (correlation 0.18) and **0.91** (correlation 0.93) at the correct ×0.545 = 372/682, and no threshold bridges that gap. Say which frame the crop came from and the matcher resamples it to the frame it is looking at:
 
   ```yaml
   image: templates/save_december_crop.png
   scale_ref: 682        # width of the capture this template was cropped from
   ```
 
-  The factor is `captured width / scale_ref` — computed against the **whole** capture, so `region: TR` narrows the search without changing the scale. Shrink uses a box average (an interpolator without a pre-filter aliases at these sizes and loses ~0.3 of the score). Reported coordinates stay in the capture's space, so `x: -1` still clicks the middle of what was found, and `Match found …` logs `template resampled x0.680`. Omitted or 0 means 1:1, exactly as before; a factor outside 0.25–4.0, or one that would make the template bigger than the frame, is refused with an error rather than searched.
+  The factor is `captured width / scale_ref` — computed against the **whole** capture, so `region: TR` narrows the search without changing the scale. Shrink uses a box average; an interpolator without a pre-filter aliases at these sizes and loses most of the score while still finding the right pixel (`TestAreaScaleIsAreaWeighted`). Reported coordinates stay in the capture's space, so `x: -1` still clicks the middle of what was found, and `Match found …` logs `template resampled x0.545`. Omitted or 0 means 1:1, exactly as before. A factor outside the plausible band **0.4–2.5** — a typo'd `scale_ref: 68` on a 1080 px capture is x15.9, not a resized mirror — is refused with an error and the step fails immediately (a permanent match error: polling stops rather than burning the timeout), instead of degrading to a quiet 1:1 miss; the matcher's own last line of defence (`checkScale`) additionally refuses any factor outside **0.25–4.0** and any resample that would make the template bigger than the image it is searched in, per axis (the region crop when `region:` narrows the search, the whole capture otherwise). Both the 1:1 and the resampled pass are run and the **better score** acts, so a resample that merely clears the threshold cannot discard a sharper 1:1 match (an exact tie keeps 1:1); the `scale` in the log, the step data and the HTTP response is always the factor of the pass that produced the returned match.
 
 - **Only windows with pixels are candidates, and the largest match wins.** SDL2, GTK and friends map a 1x1 `InputOnly` helper window carrying the same `WM_CLASS` as the real window, and on a display without a window manager (any `Xvfb`) that helper is enumerated *before* the visible one. `window: {class: scrcpy}` therefore resolves by area, not by first match, and `InputOnly` windows are excluded from every listing.
 - **A window-scoped run reads the part of the window that is on screen.** X can only return pixels it is displaying: `GetImage` of a rectangle that leaves the visible region is an error, not a partial read (FFmpeg renders it as `failed to read frame: Permission denied`, which is not a permission problem). When the client rectangle does not fit the screen, zen-cap reads the visible part and pastes it into a client-sized canvas, so coordinates keep their meaning; the pixels that are not displayed come back black and nothing drawn there can be found. A window taller than its screen — a portrait phone mirrored into a 1024x768 `Xvfb` — hits this on every frame, and says so once:
@@ -610,6 +610,14 @@ what lets a script look at a frame without a file round trip — the same thing
 `POST /automation/screenshot` does with `"inline": true`. Past `api_max_inline_bytes` the
 step still succeeds and says `"truncated": true`, and the file at `path` is complete.
 
+The run trace is also bounded in **bytes** (16 MiB per run, next to the 4096-entry cap):
+inline images are kept in the trace until that budget is spent, and afterwards the trace
+entry keeps the step's `path`, `width`, `height`, `bytes` plus `data_dropped_bytes` (the
+size of the base64 that was dropped) instead of the image. A one-shot `exec` with a few
+inline shots therefore still returns the images; a `loop forever` with `inline: true`
+cannot accumulate them (measured: 11.2 MB of base64 per step × 4096 entries = 45.8 GB
+retained). The file at `path` is always complete.
+
 ### `wait_until`
 Blocks on a condition, so a script waits for a state instead of guessing a duration.
 ```yaml
@@ -628,13 +636,23 @@ timeout: 10s           # default 10s
 | `pixel` | `x:`, `y:`, `color:` (`#rrggbb`), optional `tolerance:` | the pixel matches |
 
 > **A template must match the state worth acting on — not just something stable-looking.**
-> Two failure modes, both from the same claim plate: a crop of the "232.072 Xu Hiện Có"
-> counter line scores 0.99 one minute and 0.45 the next, because that number counts up while
-> you watch (digits, timers, clocks and avatars never belong in a template); and a crop of
-> the "Nhận để nhận" button label matches *every* reward plate, including one that is not
-> finished, so the click leaves the stream and lands on a collection page — acting when it
-> should have waited is worse than doing nothing. The crop that works is the one that appears
-> only in the state to act in, and it is expected to miss most of the time.
+> Two exhibit crops of the same claim plate live under `docs/examples/` (they document,
+> they are not referenced by any script), and both frames are committed under
+> `pkg/automation/testdata/` — every margin below is re-measured by
+> `TestDocScaleMarginsAreReproducible` against those exact bytes.
+> `save_ready_label.png` (the "Nhấn để nhận" label, 96x20) scores **0.98** on the claimable
+> frame and **0.70** once the plate reads "Xem 10 mins để nhận"; `save_unfinished_reward.png`
+> (that second label) scores **1.00** on its own frame and **0.70** on the claimable one.
+> Neither crosses the 0.85 threshold in the wrong state — but that is the *entire* safety
+> margin: ~0.15 of score, one threshold edit away from a bot that taps a finished plate,
+> and a tap on the wrong plate leaves the live stream and lands on the reward collection
+> page — acting when it should have waited is worse than doing nothing. What the live bot
+> uses instead (`save_december_crop.png`) separates the states by **0.91 vs 0.70** on the
+> same two frames, because its crop contains the state's *whole* label, not a fragment
+> shared by both. The crop that works is the one that appears only in the state to act in,
+> and it is expected to miss most of the time. (Digits, timers, clocks and avatars are the
+> other classic way a template goes blind on its own; none of the committed crops contains
+> any — a counter crop is easy to describe and hard to defend.)
 >
 > Size matters the same way: a template belongs to the window geometry it was cut for, and
 > thin text at 1 pixel high is mostly video-compression artefacts, so include some stable
@@ -665,6 +683,10 @@ Terminates the script execution prematurely with a success status.
 action: stop
 message: "Execution successfully finished early"
 ```
+In a restarting run (`automation-run --loop`, `POST /automation/run {"loop":true}`) it ends
+the *loop*, not just the round: it is how a script says "done for today" and the bot
+exits 0 instead of starting another round. `stop` inside a `loop`/`if_found` body ends the
+round like anywhere else — only a top-level `stop` is the script's last word.
 
 ### `ocr`
 Performs OCR to find a target text substring on the active window or screen, saves the cropped bounding box (textbox) to the specified output file, and optionally triggers click/move actions on it.
@@ -822,6 +844,12 @@ else:
 - The trace always names both terms, on a hit and on a miss:
   `Match found at (236, 630) score 1.0000 (colour 1.0000, correlation 1.0000)` /
   `closest was (147, 542) score 0.4718: colour 0.9435, correlation 0.0000, threshold 0.85`.
+- The match lands in the step's `data` (and therefore in the HTTP response): `find_image`
+  and the `if_found` image branch record `{x, y, confidence, correlation, scale}`,
+  `wait_until: image` records `{x, y, confidence, scale}`. `scale` is the factor of the
+  pass that produced the match — `1` for the 1:1 pass, `captured width / scale_ref` for
+  the resampled one — so "at what size did it match" is machine-readable, not only in
+  the log line.
 - Automatically handles downsampling (step 3 above 500 px) and early-exit
   thresholds to ensure high-performance evaluations; the best 16 distinct coarse
   positions are re-scored locally, so a coarse grid still lands on the exact pixel.
@@ -948,8 +976,13 @@ steps:
 
 ## 7. Running a script from the shell
 
-`zen-cap windows` lists what a script could address — the same rows and the same function
-as `GET /automation/windows`, including `has_pixels`, `depth` and `fully_visible`:
+`zen-cap windows` lists what a script could address — the same listing function as
+`GET /automation/windows` (`automation.ListWindows`) and the same facts: `has_pixels`
+(the PIXELS column), `depth`, `fully_visible` (VISIBLE), `map_state` (MAP_STATE — a
+state string, not a flag; `-all` switches to `ListWindowsIncludingUnmapped`, which also
+answers with the minimized windows the API never lists). `-class`/`-title` combine as an
+AND (two flags, two constraints — unlike the selector's class-OR-title rule), and a
+filter that matches nothing exits non-zero:
 
 ```
 zen-cap windows -display :55
@@ -966,24 +999,40 @@ zen-cap automation-run ./automations/Auto_Save_Shopee.yaml
 zen-cap automation-run Auto_Save_Shopee --display :55    # a virtual X screen
 zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
 zen-cap automation-run Auto_Save_Shopee --display :55 --timeout 90s   # ceiling per round
+zen-cap automation-run Auto_Save_Shopee --between 20s --loop          # pause between rounds
 zen-cap automation-run Auto_Save_Shopee --dry-run                     # resolve and validate, run nothing
 zen-cap automation-run Image_Clicker_Example --quiet     # outcome only, no step trace
 
 zen-cap automation-list                                  # what exists, and would it run
-zen-cap automation-list -all                             # include the ones that do not parse
-zen-cap automation-list -json                            # same data as GET /automation/scripts
+zen-cap automation-list -valid                            # only the ones that would run
+zen-cap automation-list -json                             # same data as GET /automation/scripts
 ```
 
 | flag | meaning |
 |---|---|
 | `--display` | X display to drive (default `$DISPLAY`), overrides `target.display` |
 | `--title` / `--class` | override the script's window selector |
-| `--loop` | restart the script when it ends *or fails*, `--between` apart (default 5 s) — a disappeared scrcpy window retries instead of ending the bot |
+| `--loop` | restart the script when it ends *or fails*, `--between` apart (default 5 s, floor 100 ms, negative refused) — a disappeared scrcpy window retries instead of ending the bot |
+| `--between` | with `--loop`: the pause before a restart (default `5s`, floored at 100 ms, negative refused) |
+| `--timeout` | ceiling for **one round** (`0` = none, the historical behaviour); a round that hits it is reported as `timeout`, not as an abort |
+| `--dry-run` | resolve and validate the script, print what would run, and stop: no display, no input |
 | `--quiet` | suppress the step trace; errors and the run outcome are still printed |
+
+A step that fails **aborts the round**, exactly as it always did through the picker:
+`automation-run` passes `StopOnError: true`, so a `find_image` that cannot find its
+template is not followed by the next step's click. The round is then reported once — for
+a one-shot run by the command's exit status, for a `--loop` run by the round line, which
+also says when the next round starts. A round that ends with `action: stop` ends the loop.
 
 `Ctrl+C`/`SIGTERM` aborts the current step, releases the pointer buttons and exits
 0; a second signal exits at once. Relative template paths resolve against the
 script's own directory, so a YAML outside `automations/` must name `../…`.
+
+`zen-cap automation-list` shows every stored script **including the ones that would not
+run**, each with the reason in its `VALID` column — a listing that hid broken files would
+hide the one file the caller is looking for. `-valid` narrows it to the runnable ones,
+`-json` prints the same selection as the table, and `-all` (which used to be the flag that
+included invalid scripts) is now the default and is kept so existing wrappers keep working.
 
 The shell wrapper in `zen-bashrc` (`au_save`) uses this: it starts Xvfb + scrcpy
 like `au_run` does, then hands over to the YAML.
