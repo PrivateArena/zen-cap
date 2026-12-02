@@ -229,7 +229,7 @@
     2,
     3
   ],
-  "current_delayed_profile": 2,
+  "current_delayed_profile": 0,
   "browser_bridge": {
     "address": "127.0.0.1",
     "port": 9999,

@@ -6,7 +6,7 @@ steps:
     duration: 1s
   - action: if_found
     type: image
-    target: templates/play_button.png
+    target: templates/save.png
     region: BL
     similarity: 0.9
     wait_timeout: 1s
