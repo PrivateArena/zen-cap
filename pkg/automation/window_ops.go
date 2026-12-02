@@ -581,3 +581,31 @@ func StackWindow(xu *xgbutil.XUtil, id uint32, mode byte) error {
 	return xproto.ConfigureWindowChecked(xu.Conn(), xproto.Window(id),
 		xproto.ConfigWindowStackMode, []uint32{uint32(mode)}).Check()
 }
+
+// RaiseAndFocus brings a window above its siblings and asks the window manager to make
+// it active. This is the only raise-and-focus sequence in the program: the pre-click
+// activation of a run and the API's "activate this window for me" request both call it,
+// so a window cannot end up raised one way by one path and another way by the other.
+//
+// The _NET_ACTIVE_WINDOW request is the polite route and fails on a WM that does not
+// implement it; SetInputFocus is the fallback, attempted only after that failure and
+// ignored if it too fails, because a focus change is the thing a WM is most entitled to
+// refuse.
+//
+// Waiting for the window manager to catch up is *not* part of this function: how long a
+// caller waits depends on what it does next (see clickSettleDelay for a click,
+// activateSettleDelay for a capture), so each caller says so out loud.
+func RaiseAndFocus(xu *xgbutil.XUtil, winID uint32) error {
+	if xu == nil || winID == 0 {
+		return fmt.Errorf("raise and focus: no window")
+	}
+	if err := StackWindow(xu, winID, xproto.StackModeAbove); err != nil {
+		return fmt.Errorf("raise 0x%x: %w", winID, err)
+	}
+	if err := ewmh.ActiveWindowReq(xu, xproto.Window(winID)); err != nil {
+		if ferr := xproto.SetInputFocus(xu.Conn(), xproto.InputFocusParent, xproto.Window(winID), xproto.TimeCurrentTime).Check(); ferr != nil {
+			return fmt.Errorf("activate 0x%x: %w (SetInputFocus also refused: %v)", winID, err, ferr)
+		}
+	}
+	return nil
+}

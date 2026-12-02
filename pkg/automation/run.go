@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,16 @@ const (
 	CodeStepFailed    = "step_failed"
 	CodeBadRequest    = "bad_request"
 )
+
+// RunCodes lists every RunError.Code the engine can report. The HTTP layer's test
+// iterates it, so adding a code without giving it a status in `runErrorToAPI` fails a
+// test instead of surfacing as a wrong HTTP code for a caller that is guessing.
+func RunCodes() []string {
+	return []string{
+		CodeWindowGone, CodeWindowMissing, CodeAborted, CodeTimeout,
+		CodeXError, CodeDanglingGoto, CodeStepFailed, CodeBadRequest,
+	}
+}
 
 // Bounds on the bookkeeping of a single run. A `loop count: 1000000` is legal
 // YAML and, post-watchdog, also bounded in time — but it must not be able to
@@ -118,9 +129,10 @@ func (t *RunToken) Reason() string {
 // RunRegistry is the set of in-flight runs, so POST /automation/abort can name
 // what it cancelled and GET /automation/state can report it.
 type RunRegistry struct {
-	mu   sync.Mutex
-	runs map[string]*RunToken
-	seq  int
+	mu     sync.Mutex
+	runs   map[string]*RunToken
+	seq    int
+	prefix string
 }
 
 func NewRunRegistry() *RunRegistry {
@@ -128,6 +140,22 @@ func NewRunRegistry() *RunRegistry {
 }
 
 // Register adds a token, filling in a process-unique id when it has none.
+// idPrefix keeps ids unique across *processes*: two daemons on one machine (a developer's
+// own service plus a test service on another port — a normal setup) each started counting
+// at r1, so a client that held on to an old id could abort an unrelated run. A per-registry
+// nonce costs nothing but a few characters.
+func (r *RunRegistry) idPrefix() string {
+	if r.prefix == "" {
+		var b [2]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			r.prefix = fmt.Sprintf("r%02x%02x-", b[0], b[1])
+		} else {
+			r.prefix = "r"
+		}
+	}
+	return r.prefix
+}
+
 func (r *RunRegistry) Register(t *RunToken) {
 	if t == nil {
 		return
@@ -139,7 +167,7 @@ func (r *RunRegistry) Register(t *RunToken) {
 	}
 	if t.ID == "" {
 		r.seq++
-		t.ID = "r" + strconv.Itoa(r.seq)
+		t.ID = r.idPrefix() + strconv.Itoa(r.seq)
 	}
 	r.runs[t.ID] = t
 }
@@ -216,6 +244,13 @@ type RunOptions struct {
 	// cancels the token. 0 means no ceiling (what a YAML script gets today).
 	Timeout time.Duration
 
+	// SeedLastFound pre-loads the position of the last image/text match, which is
+	// what a bare `click: {-1,-1}` uses. HTTP requests are stateless, so an agent
+	// that found something in request 1 and wants to click it in request 2 sends
+	// the coordinates back through this field instead of repeating the search.
+	// Nil means "nothing has matched yet", which is different from (0,0).
+	SeedLastFound *FoundPoint
+
 	// StopOnError aborts the run at the first failing step. RunScript always
 	// sets it (that is historical YAML behaviour); HTTP callers may ask to keep
 	// going and read the per-step errors.
@@ -230,9 +265,21 @@ type RunOptions struct {
 
 	Token *RunToken
 
+	// StrictWindow makes a window selector that matches nothing an error instead of a
+	// fall back to absolute screen coordinates. The HTTP API sets it: a stale or typo'd
+	// selector must fail the run rather than click whatever is under the pointer.
+	StrictWindow bool
+
 	// TargetOverride short-circuits OpenTarget. Tests use it to run a real
 	// step sequence against a fake target; nothing else should need it.
 	TargetOverride target.Target
+}
+
+// FoundPoint is a position in the coordinate space of the run's target, used only
+// to carry a previous match into a new run (RunOptions.SeedLastFound).
+type FoundPoint struct {
+	X int `json:"x"`
+	Y int `json:"y"`
 }
 
 // StepResult is the outcome of one executed step, in order, including nested
@@ -312,7 +359,7 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 	res := &RunResult{RunID: token.ID, Variables: map[string]interface{}{}}
 	select {
 	case <-token.Done():
-		return res, &RunError{Code: CodeAborted, StepIndex: -1, Cause: ErrAborted}
+		return res, &RunError{Code: abortCode(token), StepIndex: -1, Cause: abortCause(token, opts.Timeout)}
 	default:
 	}
 
@@ -350,6 +397,10 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 	}
 
 	ctx := &ExecContext{
+		runTimeout:     opts.Timeout,
+		LastFoundX:     seedX(opts.SeedLastFound),
+		LastFoundY:     seedY(opts.SeedLastFound),
+		hasFound:       opts.SeedLastFound != nil,
 		Target:         tgt,
 		AbortChan:      token.Abort,
 		Logger:         logf,
@@ -416,6 +467,9 @@ func openRunTarget(opts RunOptions, token *RunToken, logf func(string, ...interf
 	}
 	spec := TargetSpecFromScript(opts.Script, opts.Config)
 	spec.Logf = logf
+	if opts.StrictWindow {
+		spec.AllowUnresolved = false
+	}
 	// The HTTP layer names the window explicitly; a YAML script names it by
 	// title/class and lets OpenTarget resolve it.
 	if opts.WindowID != 0 {
@@ -457,11 +511,7 @@ func executeRun(ctx *ExecContext, steps []Step, res *RunResult, token *RunToken)
 	}
 
 	if isAbortErr(err) {
-		code := CodeAborted
-		if r := token.Reason(); r != "" {
-			code = r
-		}
-		return &RunError{Code: code, StepIndex: ctx.lastIndex, Cause: err}
+		return &RunError{Code: abortCode(token), StepIndex: ctx.lastIndex, Cause: abortCause(token, ctx.runTimeout)}
 	}
 	return &RunError{Code: CodeStepFailed, StepIndex: ctx.lastIndex, Cause: err}
 }
@@ -507,6 +557,43 @@ func (e stepErr) Error() string {
 		return "step failed"
 	}
 	return e.res.Error
+}
+
+// abortCode reports why a cancelled run stopped: the watchdog's timeout is not a
+// user abort, and reporting "aborted by user" for a ceiling the caller itself set
+// sends an agent looking for a phantom.
+func seedX(p *FoundPoint) int {
+	if p == nil {
+		return 0
+	}
+	return p.X
+}
+
+func seedY(p *FoundPoint) int {
+	if p == nil {
+		return 0
+	}
+	return p.Y
+}
+
+func abortCode(token *RunToken) string {
+	if token != nil {
+		if r := token.Reason(); r != "" {
+			return r
+		}
+	}
+	return CodeAborted
+}
+
+// abortCause renders the same distinction in the message text.
+func abortCause(token *RunToken, timeout time.Duration) error {
+	if token != nil && token.Reason() == CodeTimeout {
+		if timeout > 0 {
+			return fmt.Errorf("run exceeded its %s ceiling", timeout)
+		}
+		return fmt.Errorf("run timed out")
+	}
+	return ErrAborted
 }
 
 func isAbortErr(err error) bool {

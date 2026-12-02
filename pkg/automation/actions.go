@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -32,6 +33,15 @@ type ExecContext struct {
 	Config     *config.Config
 	LastFoundX int
 	LastFoundY int
+
+	// captureW is the width of the last full-frame capture, set by the screen poller.
+	// A template's scale_ref is compared against it, not against the region the matcher
+	// receives, so `region: TR` and a resized mirror cannot cancel each other out.
+	captureW int
+
+	// runTimeout is the watchdog ceiling of the current run, remembered on the
+	// context so the abort report can name it (executeRun has no RunOptions).
+	runTimeout time.Duration
 
 	// hasFound distinguishes "LastFound is (0,0) because a match landed there"
 	// from "nothing has matched yet" — the difference between using the last
@@ -294,10 +304,7 @@ func activateForClick(ctx *ExecContext) error {
 	}
 	ctx.clickActivated = true
 	winID := x11.WinID()
-	if err := StackWindow(x11.XUtil(), winID, xproto.StackModeAbove); err != nil {
-		return err
-	}
-	if err := ewmh.ActiveWindowReq(x11.XUtil(), xproto.Window(winID)); err != nil {
+	if err := RaiseAndFocus(x11.XUtil(), winID); err != nil {
 		return err
 	}
 	// Let the WM repaint/focus before the pointer lands.
@@ -816,7 +823,7 @@ func runFindImage(step Step, ctx *ExecContext) error {
 	var bestDetail MatchDetail
 	for {
 		res, err := poller.step(step.Region, func(haystack image.Image, offX, offY int) (bool, error) {
-			d, err := FindImageDetail(haystack, needle, confidence)
+			d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(step.ScaleRef))
 			if d.Score > bestConf {
 				bestConf = d.Score
 				bestDetail = d
@@ -830,9 +837,9 @@ func runFindImage(step Step, ctx *ExecContext) error {
 			if !d.CorrelationUsed {
 				ctx.logf("[Automation] WARNING: template %q is featureless (stddev %.2f); matching is colour-only and cannot reject a same-colour background", step.Image, d.TemplateStdDev)
 			}
-			ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f)", x, y, d.Score, d.ColourScore, d.Correlation)
+			ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f%s)", x, y, d.Score, d.ColourScore, d.Correlation, scaleNote(d.Scale))
 			ctx.setFound(x, y)
-			ctx.setData(map[string]interface{}{"x": x, "y": y, "confidence": d.Score, "correlation": d.Correlation})
+			ctx.setData(map[string]interface{}{"x": x, "y": y, "confidence": d.Score, "correlation": d.Correlation, "scale": d.Scale})
 
 			switch strings.ToLower(step.Then) {
 			case "click":
@@ -1110,9 +1117,62 @@ func runScreenshot(step Step, ctx *ExecContext) error {
 	if err != nil {
 		return err
 	}
-	ctx.logf("[Automation] Screenshot: %s (%dx%d, %d bytes)", res.Path, res.Width, res.Height, res.Bytes)
+	// The HTTP endpoint can already hand back the image itself; a script should not
+	// need to write a file and read it again to do the same thing.
+	if step.Inline {
+		inlineShot(res, ctx.Config)
+	}
+	ctx.logf("[Automation] Screenshot: %s (%dx%d, %d bytes%s)", res.Path, res.Width, res.Height, res.Bytes,
+		map[bool]string{true: ", inlined", false: ""}[res.Encoding != ""])
+	if res.Truncated {
+		ctx.logf("[Automation] Screenshot: %d bytes is over the inline cap, only the file path is reported", res.Bytes)
+	}
 	ctx.setData(res)
 	return nil
+}
+
+// inlineShot fills the base64 fields of a capture result, honouring the same cap the
+// HTTP API applies. A file that cannot be read is not an error here: the step already
+// produced the file, which is the primary result.
+func inlineShot(res *ShotResult, cfg *config.Config) {
+	limit := 1 << 20
+	if cfg != nil && cfg.APIMaxInlineBytes > 0 {
+		limit = cfg.APIMaxInlineBytes
+	}
+	data, err := os.ReadFile(res.Path)
+	if err != nil {
+		return
+	}
+	if len(data) > limit {
+		res.Truncated = true
+		return
+	}
+	res.Base64 = base64.StdEncoding.EncodeToString(data)
+	res.Encoding = "base64"
+}
+
+// templateScale turns a step's scale_ref (the width of the frame the template was cut
+// from) into the factor to resample the template by, for the frame currently captured.
+// 1 means "match at 1:1": no reference, no capture yet, or an implausible ratio.
+func (ctx *ExecContext) templateScale(scaleRef int) float64 {
+	if scaleRef <= 0 || ctx == nil || ctx.captureW <= 0 {
+		return 1
+	}
+	f := float64(ctx.captureW) / float64(scaleRef)
+	if f < 0.4 || f > 2.5 {
+		// More than 2.5x off is a wrong number in the script, not a resized mirror.
+		return 1
+	}
+	return f
+}
+
+// scaleNote renders the resample the matcher applied, so a log says what a reader would
+// otherwise assume was 1:1.
+func scaleNote(f float64) string {
+	if f == 0 || f == 1 {
+		return ""
+	}
+	return fmt.Sprintf(", template resampled x%.3f", f)
 }
 
 // runWaitUntil blocks on a condition instead of making the agent poll over HTTP.
@@ -1237,12 +1297,12 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		confidence := step.matchThreshold(defaultImageConfidence)
 		describe = fmt.Sprintf("image %q at confidence %.2f", path, confidence)
 		match = func(haystack image.Image, offX, offY int) (bool, error) {
-			x, y, conf, err := FindImage(haystack, needle, confidence)
+			d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(step.ScaleRef))
 			if err != nil {
 				return false, nil
 			}
-			ctx.setFound(x+offX, y+offY)
-			ctx.setData(map[string]interface{}{"x": x + offX, "y": y + offY, "confidence": conf})
+			ctx.setFound(d.X+offX, d.Y+offY)
+			ctx.setData(map[string]interface{}{"x": d.X + offX, "y": d.Y + offY, "confidence": d.Score, "scale": d.Scale})
 			return true, nil
 		}
 	case "text":

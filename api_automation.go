@@ -83,6 +83,8 @@ func newAPIError(status int, code, format string, args ...interface{}) *APIError
 type automationAPI struct {
 	cfg  *config.Config
 	runs *automation.RunRegistry
+	// async holds the background runs started through POST /automation/run.
+	async *backgroundRuns
 
 	// inputGate is a capacity-1 channel used as a mutex with a queue: exactly one
 	// run may inject input at a time, and queued senders are served first-come
@@ -91,7 +93,8 @@ type automationAPI struct {
 }
 
 func newAutomationAPI(cfg *config.Config) *automationAPI {
-	return &automationAPI{cfg: cfg, runs: automation.NewRunRegistry(), inputGate: make(chan struct{}, 1)}
+	return &automationAPI{cfg: cfg, runs: automation.NewRunRegistry(),
+		async: newBackgroundRuns(), inputGate: make(chan struct{}, 1)}
 }
 
 // validateRequest is a script or a step list, offered for checking before it runs.
@@ -108,7 +111,8 @@ type validateRequest struct {
 type validateResponse struct {
 	Status string `json:"status"`
 	OK     bool   `json:"ok"`
-	Script string `json:"script,omitempty"`
+	Script string `json:"script,omitempty"` // the resolved script's name
+	Dir    string `json:"dir,omitempty"`    // directory its templates resolve from
 	Steps  int    `json:"steps"`
 	Error  string `json:"error,omitempty"`
 	Code   string `json:"code,omitempty"`
@@ -133,15 +137,15 @@ func (a *automationAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch {
 	case req.Script != "":
-		script, path, lerr := loadScript(req.Script, a.cfg.AutomationDir)
+		script, dir, lerr := automation.LoadScript(req.Script, a.cfg.AutomationDir)
 		if lerr != nil {
 			writeJSON(w, http.StatusBadRequest, validateResponse{Status: "error", Code: codeBadRequest, Error: lerr.Error()})
 			return
 		}
-		resp.Script, resp.Steps = path, len(flattenStepsForCount(script.Steps))
+		resp.Script, resp.Dir, resp.Steps = script.Name, dir, len(automation.FlattenSteps(script.Steps))
 		err = automation.ValidateScript(script)
 	case len(req.Steps) > 0:
-		resp.Steps = len(flattenStepsForCount(req.Steps))
+		resp.Steps = len(automation.FlattenSteps(req.Steps))
 		if req.Class != "" || req.Title != "" {
 			err = automation.ValidateScript(automation.Script{
 				Steps:  req.Steps,
@@ -165,18 +169,6 @@ func (a *automationAPI) handleValidate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// flattenStepsForCount counts nested steps too, so the response says how much work
-// the server actually looked at.
-func flattenStepsForCount(steps []automation.Step) []automation.Step {
-	var out []automation.Step
-	for _, s := range steps {
-		out = append(out, s)
-		out = append(out, flattenStepsForCount(s.Steps)...)
-		out = append(out, flattenStepsForCount(s.Else)...)
-	}
-	return out
-}
-
 // register wires the routes. Called from startAPIServer, and the only place the
 // automation routes are attached (A13).
 func (a *automationAPI) register(mux *http.ServeMux) {
@@ -188,6 +180,10 @@ func (a *automationAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("/automation/state", a.handleState)
 	mux.HandleFunc("/automation/abort", a.handleAbort)
 	mux.HandleFunc("/automation/validate", a.handleValidate)
+	mux.HandleFunc("/automation/run", a.handleRun)
+	mux.HandleFunc("/automation/runs", a.handleRuns)
+	mux.HandleFunc("/automation/scripts", a.handleScripts)
+	mux.HandleFunc("/automation/files", a.handleFiles)
 
 	fmt.Printf("[API] Automation routes registered (deny_api_input=%t, max_run=%ds)\n",
 		a.cfg.DenyAPIInput, a.cfg.APIMaxRunDurationSeconds)
@@ -329,6 +325,14 @@ func (t TargetSelector) raise(xu *xgbutil.XUtil, id uint32) {
 type ExecRequest struct {
 	TargetSelector
 	Steps []automation.Step `json:"steps"`
+	// Script names a stored automation — resolved by exactly the same loader as
+	// `zen-cap automation-run`, and listed by GET /automation/scripts. Either this or
+	// `steps`, never both.
+	Script string `json:"script,omitempty"`
+	// SeedFound threads a previous match into this run: send back the `x`/`y` that an
+	// earlier response reported and a bare `click: {-1,-1}` lands on it. HTTP is
+	// stateless, so this is the alternative to re-running the search.
+	SeedFound *automation.FoundPoint `json:"last_found,omitempty"`
 	// Timeout bounds this run; it is always clamped by api_max_run_duration_seconds.
 	Timeout string `json:"timeout,omitempty"`
 	// StopOnError defaults to true, matching what a YAML script does.
@@ -379,108 +383,22 @@ func (a *automationAPI) handleExec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req ExecRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest, "bad request body: %v", err))
+	if err := a.decode(w, r, &req); err != nil {
+		writeAPIError(w, err)
 		return
 	}
-	if len(req.Steps) == 0 {
-		writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest, "steps is empty; nothing to do"))
-		return
-	}
-
-	// Ordered so that a malformed request is refused before it can touch X at all:
-	// every check up to and including runTimeout is pure, so a typo costs no
-	// connection and no pointer movement.
-	// Same rule as the run: a request that names a window lets a step inherit it,
-	// so validating a script the runner would then accept is the point (this used to
-	// answer 400 for a body that runs fine from the CLI).
-	var err error
-	if req.Class != "" || req.Title != "" {
-		err = automation.ValidateScript(automation.Script{
-			Steps:  req.Steps,
-			Window: &automation.WindowTarget{Class: req.Class, Title: req.Title},
-		})
-	} else {
-		err = automation.ValidateSteps(req.Steps)
-	}
-	if err != nil {
-		writeAPIError(w, badRequestToAPI(err))
-		return
-	}
-	if apiErr := a.guardInput(req.Steps); apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
-	}
-
-	timeout, apiErr := a.runTimeout(req.Timeout)
+	spec, apiErr := a.resolve(&req, false)
 	if apiErr != nil {
 		writeAPIError(w, apiErr)
 		return
 	}
 
-	xu, err := automation.Connect(req.Display)
-	if err != nil {
-		writeAPIError(w, newAPIError(http.StatusServiceUnavailable, codeNoDisplay, "%v", err))
-		return
-	}
-	defer xu.Conn().Close()
-
-	// Read-only resolution first: a request for a window that does not exist must
-	// fail without having touched focus, and without waiting behind an unrelated run.
-	winID, apiErr := req.TargetSelector.lookup(xu)
+	res, runErr, apiErr := a.perform(r.Context(), spec, nil)
 	if apiErr != nil {
 		writeAPIError(w, apiErr)
 		return
 	}
-
-	release, apiErr := a.gate(r.Context())
-	if apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
-	}
-	defer release()
-
-	// Only now is it safe to move the window manager's attention: this run owns the
-	// pointer from here on.
-	req.TargetSelector.raise(xu, winID)
-
-	token := automation.NewRunToken("")
-	a.runs.Register(token)
-	defer a.runs.Unregister(token.ID)
-
-	stopOnError := true
-	if req.StopOnError != nil {
-		stopOnError = *req.StopOnError
-	}
-
-	// Hand the resolved target to the script as its window selector, so a step may
-	// say `wait_until: window` without repeating the class the request already gave
-	// (the YAML path has always inherited it; HTTP could not, and answered 400 for a
-	// script that runs fine from the CLI).
-	var runWindow *automation.WindowTarget
-	if req.Class != "" || req.Title != "" {
-		runWindow = &automation.WindowTarget{Class: req.Class, Title: req.Title}
-	}
-
-	res, runErr := automation.RunSteps(automation.RunOptions{
-		Script: automation.Script{
-			Name:   "http-exec",
-			Steps:  req.Steps,
-			Window: runWindow,
-			Target: &automation.TargetConfig{Type: "x11", Display: req.Display},
-		},
-		WindowID:       winID,
-		Config:         a.cfg,
-		ScriptDir:      a.cfg.AutomationDir,
-		SeedVars:       req.Vars,
-		Timeout:        timeout,
-		StopOnError:    stopOnError,
-		ActivateClicks: true,
-		Token:          token,
-	})
-
 	if runErr != nil {
 		apiErr = runErrorToAPI(runErr)
 		if res != nil && !req.WithLog {
@@ -495,11 +413,229 @@ func (a *automationAPI) handleExec(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-
 	if !req.WithLog && res != nil {
 		res.Log = nil
 	}
 	writeJSON(w, http.StatusOK, execResponse{Status: "success", RunResult: res})
+}
+
+// decode reads a JSON request body, rejecting a truncated or malformed one the way
+// the other endpoints do.
+func (a *automationAPI) decode(w http.ResponseWriter, r *http.Request, into interface{}) *APIError {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(into); err != nil {
+		return newAPIError(http.StatusBadRequest, codeBadRequest, "bad request body: %v", err)
+	}
+	return nil
+}
+
+// runSpec is a request after resolution and before execution: the single shape that
+// both transports run, so `POST /automation/exec` and `POST /automation/run` cannot
+// drift into supporting different things.
+type runSpec struct {
+	script      automation.Script
+	scriptDir   string
+	display     string
+	sel         TargetSelector
+	timeout     time.Duration
+	stopOnError bool
+	vars        map[string]interface{}
+	seedFound   *automation.FoundPoint
+	// stop, when set, ends the run like Ctrl+C ends the CLI: the current step
+	// finishes, buttons are released, no step is left half-injected.
+	stop <-chan struct{}
+}
+
+// resolve turns a request into a runnable script: load it if it named a stored
+// automation, check it, apply the input gate policy and the timeout ceiling.
+//
+// Everything here is pure — a malformed request is refused before it opens an X
+// connection, moves the pointer, or reads a template.
+//
+// background says the run will not block a waiting client, which changes one thing:
+// "timeout":"none" is accepted (the ceiling exists to stop a hung HTTP call, and a
+// background bot has an id and an abort button instead).
+func (a *automationAPI) resolve(req *ExecRequest, background bool) (*runSpec, *APIError) {
+	spec := &runSpec{
+		display:     req.Display,
+		sel:         req.TargetSelector,
+		stopOnError: true,
+		vars:        req.Vars,
+		seedFound:   req.SeedFound,
+	}
+	if req.StopOnError != nil {
+		spec.stopOnError = *req.StopOnError
+	}
+
+	switch {
+	case req.Script != "" && len(req.Steps) > 0:
+		return nil, newAPIError(http.StatusBadRequest, codeBadRequest,
+			"give either script or steps, not both: a script that is also overridden is not the script on disk")
+	case req.Script != "":
+		script, dir, err := automation.LoadScript(req.Script, a.cfg.AutomationDir)
+		if err != nil {
+			return nil, newAPIError(http.StatusBadRequest, codeBadRequest, "%v", err)
+		}
+		// Command line beats YAML, as in the CLI: the same script must be runnable
+		// against another display or device without editing the file.
+		if spec.display == "" {
+			spec.display = scriptDisplay(script)
+		}
+		if req.Class != "" || req.Title != "" {
+			if script.Window == nil {
+				script.Window = &automation.WindowTarget{}
+			}
+			if req.Class != "" {
+				script.Window.Class = req.Class
+			}
+			if req.Title != "" {
+				script.Window.Title = req.Title
+			}
+		}
+		spec.script = script
+		spec.scriptDir = dir
+		if len(req.Steps) == 0 {
+			// The script's own selector is what a step inherits.
+			spec.sel.Class, spec.sel.Title = scriptClassTitle(script, req)
+		}
+	case len(req.Steps) > 0:
+		spec.script = automation.Script{Name: "http-exec", Steps: req.Steps}
+		spec.scriptDir = a.cfg.AutomationDir
+	default:
+		return nil, newAPIError(http.StatusBadRequest, codeBadRequest, "steps is empty; nothing to do")
+	}
+
+	// Validation sees the window selector the run will actually have, so a step that
+	// inherits it is not rejected here for missing one.
+	validate := automation.ValidateSteps
+	if spec.script.Window != nil || spec.sel.Class != "" || spec.sel.Title != "" {
+		validate = func(steps []automation.Step) error {
+			return automation.ValidateScript(automation.Script{Steps: steps, Window: spec.script.Window})
+		}
+	}
+	// A request that names a window hands that selector to the steps, exactly as a
+	// YAML `window:` block does — this is what lets a step say `wait_until: window`
+	// without repeating the class.
+	if spec.script.Window == nil && (spec.sel.Class != "" || spec.sel.Title != "") {
+		spec.script.Window = &automation.WindowTarget{Class: spec.sel.Class, Title: spec.sel.Title}
+	}
+
+	if err := validate(spec.script.Steps); err != nil {
+		return nil, badRequestToAPI(err)
+	}
+	if apiErr := a.guardInput(spec.script.Steps); apiErr != nil {
+		return nil, apiErr
+	}
+
+	if background && isUnbounded(req.Timeout) {
+		spec.timeout = 0
+	} else {
+		timeout, apiErr := a.runTimeout(req.Timeout)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		spec.timeout = timeout
+	}
+	if spec.script.Target == nil {
+		spec.script.Target = &automation.TargetConfig{Type: "x11"}
+	}
+	spec.script.Target.Display = spec.display
+	return spec, nil
+}
+
+// perform connects, finds the target window, takes the pointer gate, and runs.
+//
+// onLog receives every line as it is produced (nil for a caller that only wants the
+// final trace); ctx bounds the wait for the pointer gate, not the run itself.
+func (a *automationAPI) perform(ctx context.Context, spec *runSpec, onLog func(string, ...interface{})) (*automation.RunResult, *automation.RunError, *APIError) {
+	xu, err := automation.Connect(spec.display)
+	if err != nil {
+		return nil, nil, newAPIError(http.StatusServiceUnavailable, codeNoDisplay, "%v", err)
+	}
+	defer xu.Conn().Close()
+
+	// Read-only resolution first: a request for a window that does not exist must
+	// fail without having touched focus, and without waiting behind an unrelated run.
+	winID, apiErr := spec.sel.lookup(xu)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+
+	release, apiErr := a.gate(ctx)
+	if apiErr != nil {
+		return nil, nil, apiErr
+	}
+	defer release()
+
+	// Only now is it safe to move the window manager's attention: this run owns the
+	// pointer from here on.
+	spec.sel.raise(xu, winID)
+
+	token := automation.NewRunToken("")
+	a.runs.Register(token)
+	defer a.runs.Unregister(token.ID)
+
+	if spec.stop != nil {
+		// Bridge the caller's stop channel to the token, retiring the bridge when
+		// the run ends so a parked goroutine cannot accumulate per run.
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			select {
+			case <-spec.stop:
+				token.Cancel()
+			case <-token.Done():
+			case <-finished:
+			}
+		}()
+	}
+
+	res, runErr := automation.RunSteps(automation.RunOptions{
+		Script:        spec.script,
+		WindowID:      winID,
+		Config:        a.cfg,
+		ScriptDir:     spec.scriptDir,
+		SeedVars:      spec.vars,
+		SeedLastFound: spec.seedFound,
+		Timeout:       spec.timeout,
+		StopOnError:   spec.stopOnError,
+		// `no_activate` on the request means the same thing for the whole run as it
+		// does on one step: this run does not touch the window manager's focus, ever.
+		ActivateClicks: !spec.sel.NoActivate,
+		OnLog:          onLog,
+		Token:          token,
+	})
+	return res, runErr, nil
+}
+
+// scriptDisplay and scriptClassTitle read the selectors a script carries, so a
+// request that names no window still targets the one the YAML names.
+func scriptDisplay(script automation.Script) string {
+	if script.Target != nil {
+		return script.Target.Display
+	}
+	return ""
+}
+
+func scriptClassTitle(script automation.Script, req *ExecRequest) (string, string) {
+	class, title := req.Class, req.Title
+	if script.Window != nil {
+		if class == "" {
+			class = script.Window.Class
+		}
+		if title == "" {
+			title = script.Window.Title
+		}
+	}
+	return class, title
+}
+
+func isUnbounded(spec string) bool {
+	switch strings.ToLower(strings.TrimSpace(spec)) {
+	case "none", "unlimited", "forever", "0", "0s":
+		return true
+	}
+	return false
 }
 
 // runTimeout applies the documented precedence: the request asks, the
@@ -555,6 +691,16 @@ func (a *automationAPI) handleScreenshot(w http.ResponseWriter, r *http.Request)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest, "bad request body: %v", err))
 		return
+	}
+
+	// The same rule as a `screenshot` step: a relative output path may not escape
+	// output_dir, and the refusal belongs here as a 400 rather than arriving later as a
+	// capture failure with an x_error status.
+	if req.Output != "" {
+		if _, err := automation.ResolveOutputPath(req.Output, a.cfg.OutputDir); err != nil {
+			writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest, "%v", err))
+			return
+		}
 	}
 
 	xu, err := automation.Connect(req.Display)
@@ -814,14 +960,26 @@ func (a *automationAPI) handleAbort(w http.ResponseWriter, r *http.Request) {
 
 	var ids []string
 	if body.RunID != "" {
-		if !a.runs.Abort(body.RunID) {
+		// A background run (POST /automation/run) is not in the token registry under
+		// its own id, so try that table first: "abort the bot I started" must work by
+		// the id the start response gave back.
+		if br := a.async.get(body.RunID); br != nil {
+			if br.abort() {
+				ids = []string{body.RunID}
+			}
+			// Already finished: report success with nothing aborted rather than an
+			// error that looks like a typo.
+		} else if !a.runs.Abort(body.RunID) {
 			writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest,
 				"no run with id %q (in flight: %v)", body.RunID, a.runs.Active()))
 			return
+		} else {
+			ids = []string{body.RunID}
 		}
-		ids = []string{body.RunID}
 	} else {
 		ids = a.runs.AbortAll()
+		// Deliberately not the background bots: "stop everything" from a shell must not
+		// silently kill the automation someone left running on purpose. Name one by id.
 	}
 
 	// Cancelling the token stops the run at its next check; the buttons come free

@@ -50,6 +50,13 @@ type WindowInfo struct {
 	HasPixels        bool `json:"has_pixels"`
 	Depth            int  `json:"depth"` // bits; 0 means there is nothing to read
 	OverrideRedirect bool `json:"override_redirect"`
+
+	// Whether the client rectangle lies wholly inside the virtual screen. X reads
+	// pixels off the *screen*, so a window hanging off an edge cannot be grabbed in
+	// full: the capture falls back to the visible part pasted onto a black canvas
+	// (pkg/target), and a template that lives in the clipped-away part will simply
+	// never be found. Checking this before debugging a matcher saves a detour.
+	FullyVisible bool `json:"fully_visible"`
 }
 
 // WindowState is the derived, agent-friendly reading of _NET_WM_STATE plus the
@@ -375,5 +382,20 @@ func windowInfoFrom(xu *xgbutil.XUtil, d display.WindowDetail) WindowInfo {
 	if st, err := QueryWindowState(xu, d.ID); err == nil {
 		info.State = st
 	}
+	if sw, sh := screenPixels(xu); sw > 0 && sh > 0 {
+		g := info.Geometry
+		info.FullyVisible = g.X >= 0 && g.Y >= 0 && g.X+g.W <= sw && g.Y+g.H <= sh
+	}
 	return info
+}
+
+// screenPixels reports the virtual screen size (width in pixels, height).
+// Multi-head Xinerama setups report the screen of the connection, which is what
+// XGetImage reads from, so it is the right bound for the visibility test.
+func screenPixels(xu *xgbutil.XUtil) (int, int) {
+	screen := xproto.Setup(xu.Conn()).DefaultScreen(xu.Conn())
+	if screen == nil {
+		return 0, 0
+	}
+	return int(screen.WidthInPixels), int(screen.HeightInPixels)
 }

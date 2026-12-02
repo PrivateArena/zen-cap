@@ -1,6 +1,8 @@
 package main
 
 import (
+	"zen-cap/pkg/automation"
+
 	"context"
 	"flag"
 	"fmt"
@@ -97,9 +99,11 @@ func handleScreenshot() error {
 		cfg = config.DefaultConfig()
 	}
 
-	outputPath := *output
-	if !filepath.IsAbs(outputPath) {
-		outputPath = filepath.Join(cfg.OutputDir, outputPath)
+	// The same rule the HTTP API enforces, so "where does -o write" has one answer:
+	// relative joins output_dir and may not walk out of it, absolute is honoured.
+	outputPath, err := automation.ResolveOutputPath(*output, cfg.OutputDir)
+	if err != nil {
+		return err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {

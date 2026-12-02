@@ -16,10 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgbutil"
 	"github.com/jezek/xgbutil/ewmh"
-	"github.com/jezek/xgbutil/xwindow"
 
 	"zen-cap/pkg/automation"
 	"zen-cap/pkg/capture"
@@ -114,6 +112,15 @@ func startAPIServer(cfg *config.Config) {
 		if _, err := requestDelay(opts.Delay, cfg); err != nil {
 			http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
 			return
+		}
+		// Same rule as the automation API: a relative output path may not walk out of
+		// output_dir. Checked before the capture, so the answer is 400, not a 500 after
+		// a file was written somewhere nobody approved.
+		if opts.Output != "" {
+			if _, err := automation.ResolveOutputPath(opts.Output, cfg.OutputDir); err != nil {
+				http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 
 		path, err := captureScreenshotWithOptions(opts, cfg)
@@ -404,15 +411,21 @@ func resolveAndActivateWindow(xu *xgbutil.XUtil, display string, pid int, class 
 	return 0, fmt.Errorf("window not found (pid=%d, class=%q, title=%q)", pid, class, title)
 }
 
+// activateSettleDelay is longer than the engine's clickSettleDelay on purpose: this path
+// activates a window it has just *resolved* (often one that was just launched or
+// restored), so it waits for a map and a repaint, not merely for a focus change.
+const activateSettleDelay = 250 * time.Millisecond
+
+// activateAndRaiseWindow is the API's front of house for "make this window the one the
+// user sees". The raise-and-focus sequence itself is automation.RaiseAndFocus — the same
+// one a run uses before its first click — so the two paths cannot disagree about what
+// "activate" means; only the wait differs, and it is named here.
 func activateAndRaiseWindow(xu *xgbutil.XUtil, winID uint32) error {
-	// Raise window
-	xwindow.New(xu, xproto.Window(winID)).Stack(xproto.StackModeAbove)
-	// Focus/Activate
-	err := ewmh.ActiveWindowReq(xu, xproto.Window(winID))
-	if err != nil {
-		_ = xproto.SetInputFocus(xu.Conn(), xproto.InputFocusParent, xproto.Window(winID), xproto.TimeCurrentTime).Check()
+	if err := automation.RaiseAndFocus(xu, winID); err != nil {
+		// Historically best effort: a WM that refuses focus must not fail a request
+		// whose window was found. Reported instead of swallowed.
+		fmt.Printf("[API] activate 0x%x: %v (continuing without focus)\n", winID, err)
 	}
-	// Give WM time to map/render
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(activateSettleDelay)
 	return nil
 }

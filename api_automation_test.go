@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -389,5 +390,72 @@ func TestAbortDoesNotQueueBehindTheGate(t *testing.T) {
 	// Headless: no display, so 503 — but a *response*, not a hang behind the gate.
 	if rec.Code == http.StatusOK {
 		t.Error("an abort cannot succeed with no display")
+	}
+}
+
+// TestEveryEngineCodeHasAnHTTPStatus keeps the two vocabularies aligned.
+//
+// The engine's codes and the HTTP codes are separate lists joined by a switch whose
+// default answers 500. That default is right for an unexpected failure and wrong for an
+// unmapped *known* one ("aborted" as a 500 tells an agent the server broke), so a new
+// RunError.Code must arrive here and be given a status deliberately.
+func TestEveryEngineCodeHasAnHTTPStatus(t *testing.T) {
+	// The explicit table is what a *changed* mapping must survive; the loop over
+	// automation.RunCodes() is what a *new* engine code must not survive without a
+	// deliberate status, because runErrorToAPI's default answers 500/step_failed.
+	explicit := map[string]struct {
+		status int
+		api    string
+	}{
+		automation.CodeWindowGone:    {http.StatusConflict, codeWindowGone},
+		automation.CodeWindowMissing: {http.StatusNotFound, codeWindowNotFound},
+		automation.CodeAborted:       {http.StatusOK, codeAborted},
+		automation.CodeTimeout:       {http.StatusGatewayTimeout, codeTimeout},
+		automation.CodeXError:        {http.StatusInternalServerError, codeXError},
+		automation.CodeDanglingGoto:  {http.StatusBadRequest, codeDanglingGoto},
+		automation.CodeBadRequest:    {http.StatusBadRequest, codeBadRequest},
+	}
+	for _, code := range automation.RunCodes() {
+		got := runErrorToAPI(&automation.RunError{Code: code, Cause: fmt.Errorf("boom")})
+		want, mapped := explicit[code]
+		if code == automation.CodeStepFailed {
+			continue // the fallthrough case, checked below
+		}
+		if !mapped {
+			t.Errorf("engine code %q has no expectation here; add one (and a case in runErrorToAPI)", code)
+			continue
+		}
+		if got.Status != want.status || got.Code != want.api {
+			t.Errorf("engine %q -> %d %q, want %d %q", code, got.Status, got.Code, want.status, want.api)
+		}
+	}
+	// Anything unmapped must be visibly the default, never accidentally correct.
+	if got := runErrorToAPI(&automation.RunError{Code: "code_invented_tomorrow", Cause: fmt.Errorf("boom")}); got.Code != codeStepFailed || got.Status != http.StatusInternalServerError {
+		t.Errorf("default mapping changed: %d %q", got.Status, got.Code)
+	}
+}
+
+// TestBackgroundStatusIsASmallClosedSet: the run status field is polled by agents, so it
+// must stay a state, not become an error-reason dump.
+func TestBackgroundStatusIsASmallClosedSet(t *testing.T) {
+	legal := map[string]bool{"done": true, "failed": true, "aborted": true, "timeout": true, "error": true}
+	for _, c := range []struct {
+		runErr *automation.RunError
+		err    error
+		want   string
+	}{
+		{nil, nil, "done"},
+		{&automation.RunError{Code: automation.CodeTimeout}, nil, "timeout"},
+		{&automation.RunError{Code: automation.CodeAborted}, nil, "aborted"},
+		{&automation.RunError{Code: automation.CodeWindowGone}, nil, "failed"},
+		{nil, fmt.Errorf("gate refused"), "error"},
+	} {
+		got := backgroundStatus(c.runErr, c.err)
+		if !legal[got] {
+			t.Errorf("status %q is outside the documented set", got)
+		}
+		if got != c.want {
+			t.Errorf("backgroundStatus(%v,%v) = %q, want %q", c.runErr, c.err, got, c.want)
+		}
 	}
 }

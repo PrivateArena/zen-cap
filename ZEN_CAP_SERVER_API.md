@@ -4,6 +4,26 @@ The `zen-cap` background service daemon runs a local HTTP API server designed to
 
 ---
 
+## One implementation, two transports
+
+The daemon's HTTP surface and `zen-cap automation-run` are meant to be two ways of saying
+the same thing, so they share the code that decides anything:
+
+| decision | the one place it lives |
+|---|---|
+| resolving a script name or path | `automation.LoadScript` |
+| listing scripts, and "would it run" | `automation.ListStoredScripts` |
+| restarting a script forever (`--loop`, background runs) | `automation.RunRepeated` |
+| request → script, validation, input policy, timeout ceiling | `automationAPI.resolve` (it does **not** take the pointer gate) |
+| one pass: connect → resolve the window to an id → gate → run | `automationAPI.perform` (used by `exec` and by a single background run) |
+| many rounds: gate per round → run | `automation.RunRepeated` (used by `--loop` and `{"loop":true}`), which resolves the window from the selector *every round* instead of once |
+
+`POST /automation/run` and `POST /automation/exec` differ only in whether a client is
+waiting on the socket. `automation-run --loop` and a background `{"loop":true}` differ only
+in whether the log goes to stdout or into a readable tail. A capability that exists on one
+side only is a defect to fix, not a feature to document — see the parity notes at the end
+of this file.
+
 ## Configuration
 
 The API server address is configured via `api_address` in the `config.json` file (typically stored at `~/.config/zen-cap/config.json`):
@@ -190,6 +210,8 @@ interpolation — works over HTTP with no translation layer.
   "class": "firefox",                   // target by WM_CLASS substring
   "title": "GitHub",                    // target by title substring
   "launch": "firefox --new-window",     // start this, then wait for its window
+  "script": "Auto Save Shopee",         // OR steps: a stored automation, resolved like the CLI's
+  "last_found": {"x":309,"y":176},      // seed "the last match" for a bare click {-1,-1}
   "display": ":0",                      // X display: aimed at launch, capture and search alike
   "no_activate": false,                 // true = never raise or focus the window (neither while resolving the target, nor before a click)
   "steps": [ { "action": "click", "x": 480, "y": 320, "clicks": 2 } ],
@@ -300,7 +322,7 @@ which grabs the pointer and keyboard and would deadlock the agent's own input.
 ```
 
 `output` is resolved inside `output_dir`, and a relative path that walks out of it
-(`"../../etc/x"`) is refused with `bad_request`. An absolute path is taken as given:
+(`"../../etc/x"`) is refused with `bad_request` (400), before any capture is attempted. An absolute path is taken as given:
 an agent that names `/tmp` gets `/tmp`.
 
 ### `GET /automation/windows` — read the window list
@@ -323,7 +345,7 @@ which drops them.
                  "demands_attention": false, "states": ["_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT"] },
       "active": true, "map_state": "viewable",
       "frame_geometry": { "x": 0, "y": 0, "w": 1707, "h": 960 },
-      "has_pixels": true, "depth": 24, "override_redirect": false
+      "has_pixels": true, "depth": 24, "override_redirect": false, "fully_visible": true
     }
   ]
 }
@@ -335,6 +357,7 @@ which drops them.
 | `frame_geometry` | the **decorated** rectangle the user sees. Different from `geometry` exactly when a window manager reparented and drew a title bar; equal on a bare `Xvfb` |
 | `has_pixels` | `false` for an `InputOnly` window. SDL2, GTK and friends map a 1x1 `InputOnly` helper carrying the *app's own* `WM_CLASS`, and on a display without a window manager that helper is enumerated **before** the visible one. Grabbing one fails with an X Match error that FFmpeg reports as `failed to read frame: Permission denied`. Such windows are excluded from this list, and the reason is now reported instead of silent |
 | `depth` | the window's own colour depth (bits); `0` means there is nothing to read |
+| `fully_visible` | Whether the client rectangle lies wholly inside the virtual screen. X reads pixels off the screen, so a window hanging off an edge cannot be grabbed in full: the capture pastes the visible part onto a black canvas and a template in the clipped-away part will never be found |
 | `override_redirect` | `true` for popups, menus and tooltips, which the window manager does not manage |
 
 A minimized window is unmapped as far as X is concerned, so it is **not** in this
@@ -345,9 +368,11 @@ Selection over this list takes the **largest** match, not the first: see
 ### `GET /automation/window` — read one window
 
 `?id=0x400001` (hex or decimal) or `?class=`/`?title=`/`?pid=`. Class and title use
-the engine's own matching rule — case-insensitive substring, first hit in
-`_NET_CLIENT_LIST` order — which is why the response also lists every other
-`candidates` match: when two windows share a title, re-ask with the `id`.
+the engine's own matching rule: case-insensitive substring, and among several matches the
+**largest by client area** — not the first in `_NET_CLIENT_LIST` order, because a toolkit
+helper window (SDL's 1x1 `InputOnly`, GTK's hidden window) is often mapped first and carries
+the app's own `WM_CLASS`. Several matches are listed under `candidates`, so "which window did
+I get" is answerable without a second request.
 
 ### `GET /automation/state` — read the whole display
 
@@ -408,6 +433,90 @@ starts the mirror on a virtual display and finds it. Two details matter:
   does not set `_NET_WM_PID` at all (any raw X client, anything on a bare `Xvfb`).
 - The child is reaped; launched programs no longer accumulate as zombies.
 
+### `POST /automation/run` — start it and walk away
+
+`/automation/exec` blocks and is capped by `api_max_run_duration_seconds`, which is right
+for "click this and tell me what happened" and wrong for the other half of automation: a
+bot that waits for a phone window and keeps clicking all day. `POST /automation/run`
+starts the same request in the background and answers immediately with an id, so a script
+with `loop: forever` is now runnable over HTTP — the thing only the CLI could do before.
+
+```bash
+curl -s -X POST $BASE/automation/run -d '{
+  "script": "Auto Save Shopee", "display": ":55",
+  "loop": true, "between": "20s", "timeout": "none"}'
+# {"status":"started","run_id":"b1","watch":"/automation/run?id=b1","abort_by":"POST /automation/abort {"run_id":"b1"}"}
+```
+
+| field | meaning |
+|---|---|
+| everything `/automation/exec` takes | same body, same validation, same `resolve()`; `script` and `steps`, selectors, `vars`, `last_found` |
+| `loop` | restart the script when a round ends — `automation-run --loop`, same function (`automation.RunRepeated`) |
+| `between` | pause between rounds, default `5s` (the CLI default) |
+| `timeout` | `"none"` runs uncapped, which a background run may ask for and a blocking one may not; `api_max_run_duration_seconds` still caps a bounded request |
+
+Watching one, three ways:
+
+```bash
+curl -s "$BASE/automation/run?id=b1&since=0"          # status + log tail + cursor
+curl -s "$BASE/automation/run?id=b1&since=18412"      # only what is new (cheap polling)
+curl -s "$BASE/automation/run?id=b1&since=7&wait=40s" # block up to 40s, return on finish
+curl -s "$BASE/automation/run?id=b1&trace=1"          # include the finished round's step trace
+curl -N "$BASE/automation/run?id=b1&stream=1"         # Server-Sent Events until it ends
+curl -s "$BASE/automation/runs"                       # what is running, and its last log line
+```
+
+```json
+{ "status": "success",
+  "run": { "run_id": "b1", "script": "Auto Save Shopee", "display": ":55", "loop": true,
+           "status": "running", "round": 3, "round_started_at": "…", "steps": 9,
+           "next": 18420, "lines": ["[Automation] Loop iteration 3", "…"],
+           "finished": false } }
+```
+
+`wait` returns as soon as the run **ends**; if the wait expires first you get the current
+state and the same cursor, which is what makes polling cheap without a subscription.
+
+`next` is an absolute line count, not an index into the returned tail, so a client that
+polls every few seconds ships a few hundred bytes instead of the whole log. The tail
+keeps 4000 lines (`dropped_lines` says how many went by). A finished run keeps its trace
+for 30 minutes; at most 8 background runs may be live.
+
+`cancel_on_disconnect=1` on the streaming form stops the bot when the reader hangs up.
+
+Stopping one:
+
+```bash
+curl -s -X POST $BASE/automation/abort -d '{"run_id":"b1"}'
+```
+
+A background run's id is its own: `abort` looks there first, then in the in-flight token
+table. Abort-without-body deliberately does **not** stop background bots — "stop
+everything" from a shell must not silently kill an automation someone left running on
+purpose.
+
+### `GET /automation/scripts` — what exists, and would it run
+
+```bash
+curl -s "$BASE/automation/scripts" | jq '.scripts[] | {name, steps, valid, error}'
+```
+
+Reads `automation_dir` and validates every YAML, from the *same function* as
+`zen-cap automation-list` (`automation.ListStoredScripts`). A file that does not parse is
+listed with its error rather than disappearing. `"steps"` counts the children of control
+flow, so a loop with three children is four.
+
+### `GET /automation/files` — where did that screenshot go
+
+```bash
+curl -s "$BASE/automation/files?kind=image&limit=5"
+# {"files":[{"name":"v_files_probe.png","path":"/media/…/out/v_files_probe.png","kind":"image","bytes":…,"mtime":…}]}
+```
+
+`kind` is `image | video | text | other`, newest first, capped at 500. The answer exists
+because a `screenshot` *step* writes to `output_dir` and the log only printed it; an agent
+should not have to scrape its own stdout to find a file it asked for.
+
 ### `POST /automation/validate` — check a script without running it
 
 Same validation `/automation/exec` performs internally, run *before* anything moves
@@ -416,7 +525,7 @@ agent normally has to guess at: is this body even a script?
 
 ```bash
 curl -s -X POST $BASE/automation/validate -d '{"script":"Auto Save Shopee"}'
-# {"status":"success","ok":true,"script":"…/automations","steps":7}
+# {"status":"success","ok":true,"script":"Auto Save Shopee","dir":"…/automations","steps":7}
 curl -s -X POST $BASE/automation/validate -d '{"steps":[{"action":"wait_until","wait_for":"window"}]}'
 # {"status":"error","ok":false,"steps":1,"error":"step 0: action \"wait_until\" needs at least one of window or image or text or color","code":"bad_request"}
 ```
@@ -475,8 +584,10 @@ machine has one trusted user. That has consequences worth stating plainly:
   the hook for suppressing them if it ever bites.
 * Focus cannot be verified generically (focus-follows-mouse, embedding, WMs without
   `_NET_ACTIVE_WINDOW`). Rather than pretend to detect it, the API makes the click
-  focus the window by default and reports `active_window` before and after, so the
-  agent can see reality instead of assuming it.
+  focus the window by default (`no_activate` opts out, request-wide or per step) and reports the
+  window it resolved (`window_id`, `geometry`, `screen`) so the coordinates in the response can
+  be checked against them. Read focus and mapped state back with `GET /automation/window?id=`
+  or `GET /automation/state`; that is the reality check, not an assumption in the response.
 
 
 ---
@@ -595,3 +706,65 @@ def capture_by_pid(pid: int, output_path: str):
     else:
         raise Exception(f"Failed to capture: {response.json().get('error')}")
 ```
+
+---
+
+## Parity: what each side can do
+
+Measured against the same script, the same display and the same coordinates. "Shared"
+names the function both sides call, so a row cannot rot on one side without an edit there.
+
+| capability | CLI | HTTP | shared implementation |
+|---|---|---|---|
+| run a stored script by name, stem, or path | `automation-run <which>` | `{"script":"…"}` (exec **and** run) | `automation.LoadScript` |
+| run an inline step list | — (a file is the CLI's unit) | `{"steps":[…]}` | `automationAPI.resolve` |
+| restart forever with a pause | `--loop --between 20s` | `{"loop":true,"between":"20s"}` | `automation.RunRepeated` |
+| override display / class / title | `--display --class --title` | `display`, `class`, `title` | `resolve` (request beats file, both directions) |
+| say whether it would run, first | `automation-list [-all]`, `automation-run --dry-run` | `POST /automation/validate`, `GET /automation/scripts` | `LoadScript`, `ValidateScript` |
+| watch progress live | stdout | log tail with a cursor, or `stream=1` | `RunOptions.OnLog` |
+| stop it | `Ctrl+C`, second one exits | `POST /automation/abort {"run_id":…}` | `RunToken` / `RunRegistry`, `spec.stop` |
+| step trace after the fact | stdout | always in `steps`; `?trace=1` on `GET /automation/run` | `RunResult.Steps` |
+| thread state between runs | variables live inside one *run* only (a restart starts clean) | `vars` in, `variables` out; `last_found` in | `RunOptions.SeedVars`, `SeedLastFound` |
+| read the screen | `zen-cap screenshot -w/-d/-r` (screen or window via `capture` + the clip/clipboard/upload pipeline) | `POST /automation/screenshot` (`pkg/target`, region crops, `inline`) | **not shared**: different reader, shared `ResolveOutputPath` and region parser. `-w` takes `active|list|interactive|<id>`, not a class |
+| list/describe windows | `zen-cap windows [-json] [-class] [-title]` | `GET /automation/windows`, `/window` | `automation.ListWindows` |
+| describe one window, including a minimized one | — (`zen-cap windows` lists mapped windows; `-all` adds unmapped) | `GET /automation/window?id=` | `automation.DescribeWindow` |
+| discover output files | `ls $output_dir` | `GET /automation/files` | `cfg.OutputDir` |
+| one run at a time on the pointer | nothing (single process) | `inputGate`, 429 `busy` | `automationAPI.gate` |
+
+Deliberate asymmetries, not debt:
+
+- **The CLI has what the daemon cannot be:** a picker GUI (`automation-picker`), hotkeys,
+  recording, and a `Ctrl+C` that aborts between steps without an HTTP client.
+- **HTTP has what the CLI must not do:** refuse input when `deny_api_input` is set, cap a
+  run that would hang a socket, queue instead of fighting another caller for the pointer,
+  and answer 4xx *before* touching X. Those live in `guardInput`, `runTimeout`, `gate`.
+- **A background run may be uncapped (`timeout: none`); a blocking one may not.** The cap
+  exists to protect a client waiting on a socket, and a background run instead has an id,
+  a listing and an abort.
+- **`abort` without a body does not stop background bots** (see above).
+
+Still open, in rough order of value (each of these is a real behavioural difference,
+not a missing convenience):
+
+1. **A selector that matches nothing.** Over HTTP both transports now refuse: a single run
+   404s before it touches focus, and a looping run fails each round
+   (`StrictWindow`) instead of clicking whatever is under the pointer. The CLI still warns
+   and continues in absolute screen coordinates, which is what YAML scripts have always
+   done and what a human watching a terminal can correct. A bot that needs the strict rule
+   can be started over HTTP, or with a `window:` block it can trust.
+2. **No cross-process pointer lock.** A CLI bot and an HTTP run can inject at the same
+   moment; the gate is in-process only. Until that is a real lock (a per-display `flock`
+   taken inside `RunSteps`), "one pointer" is a convention, and the safest operational rule
+   is: run one front end at a time on a display.
+3. **`GET /automation/state` does not list background runs**, so two calls are needed for
+   "what is touching my desktop" (`/state` for in-flight tokens, `/runs` for bots).
+4. **The reader behind "take a screenshot" differs**: `zen-cap screenshot` runs the capture
+   pipeline (clipboard, upload, overlay) over `pkg/capture`, while `/automation/screenshot`
+   and a `screenshot` step read through `pkg/target` with region crops. Same pixels for a
+   window grab, different side effects — do not assume the CLI's flags map one-to-one.
+5. **Two error vocabularies, joined by a switch.** The engine's codes (`CodeTimeout`, …)
+   and the HTTP codes (`timeout`, …) are separate constant lists with a mapping whose
+   `default` answers 500. `TestEveryEngineCodeHasAnHTTPStatus` keeps the lists aligned;
+   adding a code without a case now fails a test rather than silently mis-reporting.
+6. **Nothing tells an agent which templates a script references**, so a "template not
+   found" still requires reading the YAML.

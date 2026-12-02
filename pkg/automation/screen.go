@@ -36,6 +36,13 @@ type ShotResult struct {
 	Width  int    `json:"width"`
 	Height int    `json:"height"`
 	Bytes  int    `json:"bytes"`
+
+	// Encoding/Base64 carry the image itself when a step asked for `inline: true`.
+	// Truncated says it was too big to do so, in which case the file at Path is
+	// still complete — the step did not fail, it just did not inline.
+	Base64    string `json:"base64,omitempty"`
+	Encoding  string `json:"encoding,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 func (r ShotResult) String() string {

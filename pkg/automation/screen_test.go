@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"encoding/base64"
 	"image/color"
 	"image/png"
 	"os"
@@ -120,4 +121,41 @@ func sameColor(a, b color.Color) bool {
 	ar, ag, ab, _ := a.RGBA()
 	br, bg, bb, _ := b.RGBA()
 	return ar == br && ag == bg && ab == bb
+}
+
+func TestInlineShotHonoursTheCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.APIMaxInlineBytes = 1 << 20
+
+	res := &ShotResult{Path: path, Bytes: 4096}
+	inlineShot(res, cfg)
+	if res.Encoding != "base64" || res.Base64 == "" || res.Truncated {
+		t.Fatalf("not inlined: %+v", res)
+	}
+	if got := base64.StdEncoding.DecodedLen(len(res.Base64)); got < 4096 {
+		t.Errorf("decoded length %d for a 4096 byte file", got)
+	}
+
+	// Over the cap the file is still the answer; the step must not turn this into a
+	// failure the script has to handle.
+	cfg.APIMaxInlineBytes = 100
+	res = &ShotResult{Path: path, Bytes: 4096}
+	inlineShot(res, cfg)
+	if !res.Truncated || res.Base64 != "" {
+		t.Errorf("cap ignored: truncated=%v base64=%d bytes", res.Truncated, len(res.Base64))
+	}
+
+	// A file that vanished between writing and reading is not an error either.
+	res = &ShotResult{Path: filepath.Join(dir, "gone.png")}
+	inlineShot(res, cfg)
+	if res.Encoding != "" || res.Truncated {
+		t.Errorf("missing file should leave the result alone: %+v", res)
+	}
+	// Nil config must not panic: scripts run with the defaults, not a guarantee.
+	inlineShot(&ShotResult{Path: path}, nil)
 }

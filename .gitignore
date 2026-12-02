@@ -59,3 +59,4 @@ ffmpeg*/
 ffmpeg-src/
 x264-src/
 .scratch/
+.bash_history

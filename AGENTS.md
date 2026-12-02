@@ -33,6 +33,26 @@ The tests that need a window manager (EWMH move of a managed window, minimize
 verification) skip themselves when `_NET_SUPPORTED` is absent — i.e. under Xvfb.
 Run them against your real session once before shipping a window-management change.
 
+**Never run a test binary bare.** A stale test allocated 45 GB and took the desktop down:
+`FindImageScaled` had changed its last argument from a reference *width* to a *factor*, and
+the test still passed `3000` — a 270000x72000 RGBA image. Wrap every run:
+
+```bash
+.scratch/memrun.sh 600 /tmp/m.log -- /tmp/auto.test -test.count=1     # kills the group at 600 MB
+```
+
+It samples the process group's RSS every 0.5 s, kills it over the limit and logs the offender.
+Compiling is not the risk, *running* is. Code-side guard: `checkScale` in
+`pkg/automation/finder.go` rejects an implausible resample before anything is allocated — keep
+that call in front of `scaleImage`.
+
+**Say which display, every time.** A shell started from the IDE inherits `DISPLAY=:0`, the real
+desktop, so `-run Live` tests warp the user's pointer (a failure reading "click landed at root
+(778,75)" was that, on a screen only 560 px wide at the time). Run the suite headless
+(`env -u DISPLAY`) or on a scratch server (`DISPLAY=:99`) — never on `:55` while the Shopee bot
+is looping. Headless is not total: `pkg/automation/repeat_test.go` needs a display because the
+engine builds its x11 target before step 1, and now skips with that reason stated.
+
 ## Dev loop (edit → probe)
 
 `./run.sh` is the whole loop: it watches the sources, rebuilds and restarts
@@ -54,6 +74,14 @@ Run them against your real session once before shipping a window-management chan
 - **Never `go build` by hand** into `./zen-cap`: you will race the watcher over the
   same output file, and a manual build without the rpath flags above produces a
   binary that dies at exec time.
+- Edits to `../zen-bashrc/src/*.sh` (the `au_run` / `au_save` wrappers) are **inert until
+  `./stitch.sh` runs**: `~/.bashrc` is a symlink to the generated `zen-bashrc/bashrc`, not to
+  `src/`. When a launcher change appears to do nothing, compare what the shell actually
+  loaded — `bash -lic 'declare -f au_run'` — against the file you edited.
+- The bot in a live session **re-reads its YAML every round**, so a script edit takes effect
+  without a restart; a *binary* edit does not, because the running process is the old image.
+  Restart the whole `au_save` session for that, not just the `automation-run` child: the
+  wrapper's cleanup trap kills Xvfb and scrcpy when its child exits.
 
 ## Image-match / click testing under Xvfb
 
@@ -64,6 +92,25 @@ windows report every X button event they receive to `out/target_*.log`, so "the
 step reported success" and "the click actually landed" are separate facts. Use
 `--display :99` (or `LAB_DISPLAY=:99`) for anything that injects input; the live
 `./pkg/{target,automation,capture}` tests move the real pointer otherwise.
+
+## Templates and scale (read before re-cutting an image)
+
+- A template carries a scale. `scale_ref` on an image step says which frame the crop was
+  taken from and the matcher resamples it to the frame it is looking at. Measured on the
+  live mirror: 1:1 correlates 0.53 in a 464 px window, the correct ×0.680 correlates 0.94
+  and the click lands on the matched pixel.
+- Shrinking uses a box average (`areaScale`), not CatmullRom. On the same pixels at 112→76 px
+  an unfiltered interpolator scored 0.62 where the average scored 0.916 — the location was
+  right either way, which is what makes it easy to mistake for a threshold problem.
+- `scale_ref` is measured against the **whole capture**, so `region:` narrows the search
+  without changing the scale (that bug is pinned by
+  `TestTemplateScaleUsesTheFrameNotTheRegion`). A letterboxed window does skew it: force
+  `--window-width`/`--window-height` and the client area stops being the video, so `au_run`
+  sets only `--max-size`.
+- Keep the mirror big enough to read. Scale correction cannot invent detail: at a 326 px
+  window the corrected score was 0.65, which is below any usable threshold. On a 1024x768
+  virtual screen scrcpy shrinks to fit the *height*, which is why a YAML script starts a
+  560x1120 screen instead.
 
 ## Coordinates and grabbability (read before touching capture or input)
 

@@ -28,12 +28,22 @@ type Step struct {
 	OffsetY    int     `json:"offset_y,omitempty" yaml:"offset_y,omitempty"`
 	Relative   bool    `json:"relative,omitempty" yaml:"relative,omitempty"`
 	Output     string  `json:"output,omitempty" yaml:"output,omitempty"`
-	Region     string  `json:"region,omitempty" yaml:"region,omitempty"`
-	Command    string  `json:"command,omitempty" yaml:"command,omitempty"`
-	Mode       string  `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
-	Title      string  `json:"title,omitempty" yaml:"title,omitempty"`
-	Message    string  `json:"message,omitempty" yaml:"message,omitempty"`
-	Count      int     `json:"count,omitempty" yaml:"count,omitempty"`
+	// Inline asks for the captured PNG back as base64 in the step data, the way
+	// POST /automation/screenshot does: a script should not need a file round trip to
+	// look at what it just saw. Capped by api_max_inline_bytes — over the cap the file
+	// stays and the step says so, rather than failing.
+	Inline bool `json:"inline,omitempty" yaml:"inline,omitempty"`
+	// ScaleRef is the capture width, in pixels, that an image template was cropped from.
+	// When the screen or mirror is currently a different width the matcher resamples the
+	// template to fit, so `--max-size`, `-r` and the window size stop deciding whether an
+	// image can be found at all. 0 (absent) matches at 1:1, the historical behaviour.
+	ScaleRef int    `json:"scale_ref,omitempty" yaml:"scale_ref,omitempty"`
+	Region   string `json:"region,omitempty" yaml:"region,omitempty"`
+	Command  string `json:"command,omitempty" yaml:"command,omitempty"`
+	Mode     string `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
+	Title    string `json:"title,omitempty" yaml:"title,omitempty"`
+	Message  string `json:"message,omitempty" yaml:"message,omitempty"`
+	Count    int    `json:"count,omitempty" yaml:"count,omitempty"`
 	// Forever runs a `loop` until the run is aborted; the silent, unbounded form
 	// a bot needs (count alone forces you to guess an upper bound).
 	Forever     bool          `json:"forever,omitempty" yaml:"forever,omitempty"`

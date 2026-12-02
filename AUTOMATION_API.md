@@ -31,7 +31,7 @@ steps:
 If a `window` block is provided, Zen-Cap queries window properties via EWMH/ICCCM APIs to resolve the active `WindowID`:
 - **`title`**: String to match against window title.
 - **`class`**: String to match against window class name.
-- Zen-Cap runs all input actions (`click`, `type`, `key`, etc.) directly targeting the resolved `WindowID` without stealing mouse focus or switching active desktops.
+- Zen-Cap runs all input actions (`click`, `type`, `key`, etc.) directly against the resolved `WindowID`'s coordinate space, without stealing mouse focus or switching desktops. **One exception:** a run started over HTTP raises and activates its window before the *first click* (so a click cannot land on a window the WM had stacked under another). A YAML script run by `automation-run` or the picker never touches focus, and `no_activate: true` opts out everywhere — per request on the API, per step in YAML.
 - If omitted, coordinates and actions target the active fullscreen coordinate system.
 
 ---
@@ -312,8 +312,17 @@ Consequences worth knowing:
 - **A `find_image` → `click` round trip always lands.** The template is matched inside the captured image and the resulting coordinates are injected with the same origin, so a match found at `(x, y)` is clicked at `(x, y)`. Under a reparenting window manager this was not true for window-scoped runs: capture used the client origin while input used the decorated frame origin, so clicks landed one title-bar and border too far down and right.
 - **Window-scoped scripts are position-independent.** A script written against a window's client area keeps working after the window is moved, and never clicks through to whatever is behind it.
 - **Title bars and window borders are not addressable** in a window-scoped run. They are not part of the captured image, so no coordinate can reach them. Use a full-screen run to drive window chrome.
-- **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left.
+- **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left. The words are `TL TR BL BR` (quadrants), `HL HR HT HB` (halves), and `FULL` (or `SCREEN`) for all of it — the last one is what to write when a template might be anywhere, and it is a no-op alias for leaving `region` out.
 - `window` mode `geometry` reports and accepts **client-area** `x`/`y` too, so a geometry you read back can be reused as a click origin without conversion.
+- **A template can outgrow the size it was cut at; `scale_ref` fixes that.** A mirrored phone is drawn at whatever `--max-size`/`-r` happens to produce, so the same crop is a different number of pixels in the capture. Matching at 1:1 then depends on geometry, not content: measured on the live mirror, the December plate correlates 0.53 in a 464 px window and the composite tops out at 0.39 in a 326 px one, and no threshold bridges that gap. Say which frame the crop came from and the matcher resamples it to the frame it is looking at — the same image then matched at 0.889 (correlation 0.916) and the bot clicked it:
+
+  ```yaml
+  image: templates/save_december_crop.png
+  scale_ref: 682        # width of the capture this template was cropped from
+  ```
+
+  The factor is `captured width / scale_ref` — computed against the **whole** capture, so `region: TR` narrows the search without changing the scale. Shrink uses a box average (an interpolator without a pre-filter aliases at these sizes and loses ~0.3 of the score). Reported coordinates stay in the capture's space, so `x: -1` still clicks the middle of what was found, and `Match found …` logs `template resampled x0.680`. Omitted or 0 means 1:1, exactly as before; a factor outside 0.25–4.0, or one that would make the template bigger than the frame, is refused with an error rather than searched.
+
 - **Only windows with pixels are candidates, and the largest match wins.** SDL2, GTK and friends map a 1x1 `InputOnly` helper window carrying the same `WM_CLASS` as the real window, and on a display without a window manager (any `Xvfb`) that helper is enumerated *before* the visible one. `window: {class: scrcpy}` therefore resolves by area, not by first match, and `InputOnly` windows are excluded from every listing.
 - **A window-scoped run reads the part of the window that is on screen.** X can only return pixels it is displaying: `GetImage` of a rectangle that leaves the visible region is an error, not a partial read (FFmpeg renders it as `failed to read frame: Permission denied`, which is not a permission problem). When the client rectangle does not fit the screen, zen-cap reads the visible part and pastes it into a client-sized canvas, so coordinates keep their meaning; the pixels that are not displayed come back black and nothing drawn there can be found. A window taller than its screen — a portrait phone mirrored into a 1024x768 `Xvfb` — hits this on every frame, and says so once:
 
@@ -590,10 +599,16 @@ Writes one capture of the run's target to disk.
 action: screenshot
 output: "state/after.png"   # Under output_dir, or an absolute path (`ocr`/`if_found` resolve against the script directory; a capture is machine output, not a script asset)
 region: "0,0,800,600"       # Optional crop, resolved against the captured image
+inline: true                # Also hand the PNG back as base64 (capped by api_max_inline_bytes)
 ```
-The step's `data` is `{path, width, height, bytes}`. Over HTTP this writes no
-pipeline side effects — no clipboard copy, no upload, no overlay (see
-`ZEN_CAP_SERVER_API.md`); from YAML it is equally inert.
+The step's `data` is `{path, width, height, bytes}`. The capture writes no pipeline side
+effects — no clipboard copy, no upload, no overlay (see `ZEN_CAP_SERVER_API.md`); from
+YAML it is equally inert.
+
+With `inline: true` the data also carries `encoding: base64` and the image itself, which is
+what lets a script look at a frame without a file round trip — the same thing
+`POST /automation/screenshot` does with `"inline": true`. Past `api_max_inline_bytes` the
+step still succeeds and says `"truncated": true`, and the file at `path` is complete.
 
 ### `wait_until`
 Blocks on a condition, so a script waits for a state instead of guessing a duration.
@@ -608,9 +623,22 @@ timeout: 10s           # default 10s
 |------------|----------|---------------|
 | `window` | `window:` (default: the script's own `window:` selector) | a window matches |
 | `window_gone` | `window:` (same default) | no window matches any more |
-| `image` | `image:` (template), optional `confidence:` (0.9), `region:` | the template is on screen |
+| `image` | `image:` (template), optional `confidence:` (0.9), `region:`, `scale_ref:` | the template is on screen |
 | `text` | `text:` (or `target:`), optional `language:`/`model:`/`region:` | OCR reads the string |
 | `pixel` | `x:`, `y:`, `color:` (`#rrggbb`), optional `tolerance:` | the pixel matches |
+
+> **A template must match the state worth acting on — not just something stable-looking.**
+> Two failure modes, both from the same claim plate: a crop of the "232.072 Xu Hiện Có"
+> counter line scores 0.99 one minute and 0.45 the next, because that number counts up while
+> you watch (digits, timers, clocks and avatars never belong in a template); and a crop of
+> the "Nhận để nhận" button label matches *every* reward plate, including one that is not
+> finished, so the click leaves the stream and lands on a collection page — acting when it
+> should have waited is worse than doing nothing. The crop that works is the one that appears
+> only in the state to act in, and it is expected to miss most of the time.
+>
+> Size matters the same way: a template belongs to the window geometry it was cut for, and
+> thin text at 1 pixel high is mostly video-compression artefacts, so include some stable
+> surrounding area rather than tracing the glyphs.
 
 On success the match coordinates are recorded exactly as `find_image`/`find_text`
 records them, and `data` carries them. On failure the message names both halves of
@@ -698,6 +726,8 @@ region: "BL"                 # Optional search bounds: e.g. "x,y,w,h" OR quick-d
                              # "TL" (Top Left), "TR" (Top Right), "BL" (Bottom Left), "BR" (Bottom Right)
                              # "HL" (Left Half), "HR" (Right Half), "HT" (Top Half), "HB" (Bottom Half)
 similarity: 0.85             # Visual threshold (0.0 to 1.0)
+scale_ref: 682               # Width of the capture this template was cut from, so the
+                             # matcher resamples it to the size being looked at (0/omitted = 1:1)
 wait_timeout: 5s             # Max wait time for element to appear
 steps:
   - action: click            # Executes if target is found
@@ -918,6 +948,15 @@ steps:
 
 ## 7. Running a script from the shell
 
+`zen-cap windows` lists what a script could address — the same rows and the same function
+as `GET /automation/windows`, including `has_pixels`, `depth` and `fully_visible`:
+
+```
+zen-cap windows -display :55
+zen-cap windows -class scrcpy -json
+zen-cap windows -all            # include unmapped (minimized) windows
+```
+
 `zen-cap automation-run` executes one script with no picker GUI, which is what a
 wrapper (or a systemd unit) needs for an unattended bot:
 
@@ -926,7 +965,13 @@ zen-cap automation-run Auto_Save_Shopee                  # by name, or by file s
 zen-cap automation-run ./automations/Auto_Save_Shopee.yaml
 zen-cap automation-run Auto_Save_Shopee --display :55    # a virtual X screen
 zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
+zen-cap automation-run Auto_Save_Shopee --display :55 --timeout 90s   # ceiling per round
+zen-cap automation-run Auto_Save_Shopee --dry-run                     # resolve and validate, run nothing
 zen-cap automation-run Image_Clicker_Example --quiet     # outcome only, no step trace
+
+zen-cap automation-list                                  # what exists, and would it run
+zen-cap automation-list -all                             # include the ones that do not parse
+zen-cap automation-list -json                            # same data as GET /automation/scripts
 ```
 
 | flag | meaning |

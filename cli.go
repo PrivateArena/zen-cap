@@ -79,6 +79,17 @@ func runCLI() {
 		if err := automation.ShowPicker(autoMgr, cfg); err != nil {
 			log.Fatalf("Automation Picker failed: %v", err)
 		}
+	case "windows":
+		// Read-only: the same listing GET /automation/windows gives.
+		if err := handleWindows(os.Args[2:]); err != nil {
+			log.Fatalf("Window listing failed: %v", err)
+		}
+	case "automation-list":
+		// Read-only listing: what exists, and would it run. Same source as
+		// GET /automation/scripts.
+		if err := handleAutomationList(os.Args[2:]); err != nil {
+			log.Fatalf("Automation list failed: %v", err)
+		}
 	case "automation-run":
 		// Headless: the entry point a shell wrapper uses for a long-running bot.
 		if err := handleAutomationRun(os.Args[2:]); err != nil {
@@ -106,4 +117,6 @@ func printUsage() {
 	fmt.Println("  snippet-picker    Open the native X11 Snippet Picker GUI")
 	fmt.Println("  automation-picker Open the native X11 Automation Picker GUI")
 	fmt.Println("  automation-run    Run one automation script headless: <name|path.yaml> [--display :55] [--loop] [--quiet]")
+	fmt.Println("  automation-list   List stored scripts and say whether each would run [-all] [-json]")
+	fmt.Println("  windows           List windows a run could address (same data as GET /automation/windows)")
 }

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 
+	xdraw "golang.org/x/image/draw"
+
 	"zen-cap/pkg/capture"
 )
 
@@ -64,10 +66,14 @@ const (
 // step threshold is compared against; the components are reported so a miss can be
 // diagnosed without re-running the script with logging enabled.
 type MatchDetail struct {
-	X, Y            int
-	Score           float64
-	ColourScore     float64
-	Correlation     float64
+	X, Y        int
+	Score       float64
+	ColourScore float64
+	Correlation float64
+	// Scale is the factor the template was resampled by before matching (see
+	// FindImageScaled): 1 when the capture is at the width the template was cut for.
+	// Reported so a miss can be told apart from "the mirror was resized".
+	Scale           float64
 	TemplateStdDev  float64
 	PatchStdDev     float64
 	CorrelationUsed bool
@@ -93,6 +99,145 @@ func FindImage(haystack, needle image.Image, threshold float64) (int, int, float
 // FindImageDetail is FindImage with the score explained. The detail is returned
 // even when the threshold was not met, so a caller can log how close it got and
 // whether it failed on colour (wrong shade) or correlation (wrong picture).
+// FindImageScaled matches a template that was cut at a known capture width against a
+// capture that may have a different one, by resampling the *template* to the capture's
+// scale first.
+//
+// This exists because a mirrored phone is drawn at whatever size --max-size / -r happen
+// to ask for. A template cropped from a 640 px-wide mirror is 0.8 of the size it needs to
+// be in a 510 px-wide one, and no threshold makes that match — so the step says "this
+// picture comes from a 640 px frame" and the matcher does the arithmetic instead.
+//
+// `scale` is the factor to resample the template by, from ExecContext.templateScale
+// (which compares scale_ref against the *whole* capture, not the region being searched).
+//
+// The template is what gets resampled (a few thousand pixels), not the screenshot (a
+// million), so the cost is negligible and the reported coordinates are already in capture
+// space. scaleRefWidth <= 0 keeps the historical 1:1 behaviour exactly.
+func FindImageScaled(haystack, needle image.Image, threshold float64, scale float64) (MatchDetail, error) {
+	if scale <= 0 {
+		scale = 1
+	}
+	// Refuse before allocating: a factor that came from a mistake must not resize a
+	// template into a 79 GB image and take the machine down.
+	if err := checkScale(haystack, needle, scale); err != nil {
+		return MatchDetail{Scale: 1}, err
+	}
+	d, err := FindImageDetail(haystack, needle, threshold)
+	d.Scale = 1
+	if scale != 1 {
+		if nd, nerr := FindImageDetail(haystack, scaleImage(needle, scale), threshold); nerr == nil || nd.Score >= d.Score {
+			d, err = nd, nerr
+		}
+		d.Scale = scale
+	}
+	return d, err
+}
+
+// maxScaleFactor is the widest resample a template may ask for, in either direction. A
+// capture more than 4x off is not a resized mirror, it is a wrong number in the script.
+const maxScaleFactor = 4.0
+
+// checkScale reports whether a resample is plausible: within maxScaleFactor of 1:1, at
+// least a pixel on each axis, and small enough to fit the frame it will be searched in.
+// It is checked *before* the resample exists, so an impossible request costs nothing.
+func checkScale(haystack, needle image.Image, f float64) error {
+	if f < 1/maxScaleFactor || f > maxScaleFactor {
+		return fmt.Errorf("template scale %.3f is outside %.2f..%.2f: check scale_ref", f, 1/maxScaleFactor, maxScaleFactor)
+	}
+	nb := needle.Bounds()
+	w, h := float64(nb.Dx())*f, float64(nb.Dy())*f
+	if w < 1 || h < 1 {
+		return fmt.Errorf("template scaled by %.3f would be %gx%g px", f, w, h)
+	}
+	hb := haystack.Bounds()
+	// Fit is per axis: a template wider than the frame can never be found, and accepting it
+	// wastes a resample plus a full scan. Comparing areas instead let a 351x94 template
+	// "fit" a 300x200 frame.
+	if w > float64(hb.Dx()) || h > float64(hb.Dy()) {
+		return fmt.Errorf("template scaled by %.3f (%.0fx%.0f) does not fit the %dx%d frame", f, w, h, hb.Dx(), hb.Dy())
+	}
+	return nil
+}
+
+// scaleImage resamples an image by f, preserving the alpha channel so a masked template
+// stays masked. Callers screen f with checkScale first.
+func scaleImage(src image.Image, f float64) image.Image {
+	b := src.Bounds()
+	if !(1/maxScaleFactor <= f && f <= maxScaleFactor) {
+		// Last line of defence: never allocate on a factor nobody vetted.
+		f = 1
+	}
+	nw := int(math.Round(float64(b.Dx()) * f))
+	nh := int(math.Round(float64(b.Dy()) * f))
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
+	if f < 1 {
+		// Minify: box-average. An interpolator without a pre-filter (CatmullRom) aliases when
+		// shrinking, and at template sizes that is not subtle — the plate was found at the
+		// right pixel but scored 0.67 where an area average scores 0.94.
+		return areaScale(src, b, dst)
+	}
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, b, xdraw.Src, nil)
+	return dst
+}
+
+// areaScale box-averages src's rectangle into dst: every destination pixel takes the mean
+// of the whole-pixel source block it lands in. That keeps thin strokes readable when a
+// template is shrunk, which an interpolation without a pre-filter does not.
+func areaScale(src image.Image, b image.Rectangle, dst *image.RGBA) *image.RGBA {
+	sa := toRGBA(src, b)
+	sb, db := sa.Bounds(), dst.Bounds()
+	for y := db.Min.Y; y < db.Max.Y; y++ {
+		// Source rows covered by this destination row.
+		y0 := b.Min.Y + (y-db.Min.Y)*sb.Dy()/db.Dy()
+		y1 := b.Min.Y + (y-db.Min.Y+1)*sb.Dy()/db.Dy()
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := db.Min.X; x < db.Max.X; x++ {
+			x0 := b.Min.X + (x-db.Min.X)*sb.Dx()/db.Dx()
+			x1 := b.Min.X + (x-db.Min.X+1)*sb.Dx()/db.Dx()
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var r, g, bl, al, n uint32
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					c := sa.PixOffset(sx, sy)
+					r += uint32(sa.Pix[c])
+					g += uint32(sa.Pix[c+1])
+					bl += uint32(sa.Pix[c+2])
+					al += uint32(sa.Pix[c+3])
+					n++
+				}
+			}
+			o := dst.PixOffset(x, y)
+			dst.Pix[o] = uint8(r / n)
+			dst.Pix[o+1] = uint8(g / n)
+			dst.Pix[o+2] = uint8(bl / n)
+			dst.Pix[o+3] = uint8(al / n)
+		}
+	}
+	return dst
+}
+
+// toRGBA returns src as an *image.RGBA with the same bounds, copying when it has to, so the
+// pixel loops above can index directly.
+func toRGBA(src image.Image, b image.Rectangle) *image.RGBA {
+	if rgba, ok := src.(*image.RGBA); ok {
+		return rgba
+	}
+	out := image.NewRGBA(b)
+	draw.Draw(out, b, src, b.Min, draw.Src)
+	return out
+}
+
 func FindImageDetail(haystack, needle image.Image, threshold float64) (MatchDetail, error) {
 	hBounds := haystack.Bounds()
 	nBounds := needle.Bounds()
@@ -530,6 +675,10 @@ func FindText(img image.Image, ocrAddr, lang, targetText string) (int, int, floa
 func ParseRegion(regionStr string, hW, hH int) (int, int, int, int, error) {
 	regionStr = strings.TrimSpace(strings.ToUpper(regionStr))
 	switch regionStr {
+	case "FULL", "SCREEN":
+		// Documented since the start as "full"; it used to fall through to the
+		// x,y,w,h parser and fail with a strconv error.
+		return 0, 0, hW, hH, nil
 	case "TL":
 		return 0, 0, hW / 2, hH / 2, nil
 	case "TR":

@@ -286,7 +286,7 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		case "image":
 			confidence := imageThreshold
 			probe = func(haystack image.Image, offX, offY int) (bool, error) {
-				d, err := FindImageDetail(haystack, needle, confidence)
+				d, err := FindImageScaled(haystack, needle, confidence, ctx.templateScale(interpolatedStep.ScaleRef))
 				if d.Score > bestMissScore {
 					bestMissScore = d.Score
 					bestMiss = d
@@ -298,12 +298,12 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 				}
 				// Same trace as find_image: without the position and the score there
 				// is nothing to debug when a branch takes the wrong way.
-				ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f)",
-					d.X+offX, d.Y+offY, d.Score, d.ColourScore, d.Correlation)
+				ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f%s)",
+					d.X+offX, d.Y+offY, d.Score, d.ColourScore, d.Correlation, scaleNote(d.Scale))
 				ctx.setFound(d.X+offX, d.Y+offY)
 				ctx.setData(map[string]interface{}{
 					"x": d.X + offX, "y": d.Y + offY,
-					"confidence": d.Score, "correlation": d.Correlation,
+					"confidence": d.Score, "correlation": d.Correlation, "scale": d.Scale,
 				})
 				return true, nil
 			}

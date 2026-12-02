@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
+
 	"strings"
 	"syscall"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"zen-cap/pkg/automation"
 	"zen-cap/pkg/config"
@@ -25,8 +23,8 @@ import (
 //	zen-cap automation-run Auto_Save_Shopee --display :55 --loop
 //	zen-cap automation-run ./automations/Image_Clicker_Example.yaml
 //
-// Ctrl+C (or SIGTERM) aborts the running step and exits 130; a second signal exits
-// immediately. With --loop the script is restarted when it finishes or fails, so a
+// Ctrl+C (or SIGTERM) aborts the running step and exits 0 — an aborted bot is the
+// expected way to end a --loop run, not an error. A second signal exits 130 at once. With --loop the script is restarted when it finishes or fails, so a
 // scrcpy window that disappears mid-shift brings the bot back rather than ending it.
 func handleAutomationRun(args []string) error {
 	fs := flag.NewFlagSet("automation-run", flag.ContinueOnError)
@@ -36,6 +34,8 @@ func handleAutomationRun(args []string) error {
 		class   = fs.String("class", "", "override the script's window class selector")
 		loop    = fs.Bool("loop", false, "restart the script when it ends, until interrupted")
 		quiet   = fs.Bool("quiet", false, "print only the run outcome, not the step trace")
+		dryRun  = fs.Bool("dry-run", false, "resolve and validate the script, then stop: no display, no input")
+		runTo   = fs.Duration("timeout", 0, "ceiling for one round (0 = none, the historical behaviour)")
 		between = fs.Duration("between", 5*time.Second, "with --loop: pause before restarting")
 	)
 	fs.Usage = func() {
@@ -69,10 +69,11 @@ func handleAutomationRun(args []string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	script, scriptDir, err := loadScript(which, cfg.AutomationDir)
+	script, scriptDir, err := automation.LoadScript(which, cfg.AutomationDir)
 	if err != nil {
 		return err
 	}
+	scriptSource := which
 
 	// Command line beats YAML: the same script must be runnable against a
 	// different display or device without editing the file.
@@ -100,6 +101,23 @@ func handleAutomationRun(args []string) error {
 		return fmt.Errorf("script %q is invalid: %w", script.Name, err)
 	}
 
+	// The CLI's answer to POST /automation/validate, from the same two calls the
+	// endpoint makes (LoadScript + ValidateScript). Useful on a headless box, where
+	// "would this run" is otherwise only answerable over HTTP.
+	if *dryRun {
+		fmt.Printf("%s: %d steps, valid\n", script.Name, len(automation.FlattenSteps(script.Steps)))
+		fmt.Printf("  file:    %s\n", scriptSource)
+		fmt.Printf("  display: %s\n", orNone(targetDisplay(script)))
+		fmt.Printf("  window:  %s\n", windowSelector(script.Window))
+		if *loop {
+			fmt.Printf("  restart: every %s after a round\n", *between)
+		}
+		if *runTo > 0 {
+			fmt.Printf("  ceiling: %s per round\n", *runTo)
+		}
+		return nil
+	}
+
 	abort := make(chan struct{})
 	// One signal starts a clean abort (the current step finishes its input
 	// sequence, buttons are released); a second one is a hard exit.
@@ -123,84 +141,52 @@ func handleAutomationRun(args []string) error {
 		logf = func(string, ...interface{}) {}
 	}
 
-	for {
-		start := time.Now()
-		err := automation.RunScript(script, cfg, scriptDir, abort, logf)
-		select {
-		case <-abort:
-			fmt.Printf("[automation-run] %q aborted after %s\n", script.Name, time.Since(start).Round(time.Second))
-			return nil
-		default:
-		}
-		if err != nil {
-			fmt.Printf("[automation-run] %q failed after %s: %v\n", script.Name, time.Since(start).Round(time.Second), err)
-		} else {
-			fmt.Printf("[automation-run] %q finished in %s\n", script.Name, time.Since(start).Round(time.Second))
-		}
-		if !*loop {
-			return err
-		}
-		fmt.Printf("[automation-run] restarting in %s (Ctrl+C to stop)\n", *between)
-		select {
-		case <-abort:
-			return nil
-		case <-time.After(*between):
-		}
-	}
-}
-
-// loadScript resolves "name" against the configured automations directory, or a
-// path to a YAML file anywhere. scriptDir is what relative template paths such as
-// `templates/save.png` are resolved against, so it is the file's own directory for
-// a path argument and the automation dir for a name.
-func loadScript(which, autoDir string) (automation.Script, string, error) {
-	if ext := strings.ToLower(filepath.Ext(which)); ext == ".yaml" || ext == ".yml" {
-		path, err := filepath.Abs(which)
-		if err != nil {
-			return automation.Script{}, "", err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return automation.Script{}, "", fmt.Errorf("read script: %w", err)
-		}
-		var s automation.Script
-		if err := yaml.Unmarshal(data, &s); err != nil {
-			return automation.Script{}, "", fmt.Errorf("parse %s: %w", path, err)
-		}
-		if len(s.Steps) == 0 {
-			return s, "", fmt.Errorf("%s has no steps", path)
-		}
-		if s.Name == "" {
-			s.Name = filepath.Base(path)
-		}
-		return s, filepath.Dir(path), nil
-	}
-
-	mgr, err := automation.NewManager(autoDir)
-	if err != nil {
-		return automation.Script{}, "", fmt.Errorf("open %s: %w", autoDir, err)
-	}
-	var match *automation.Script
-	var names []string
-	for _, s := range mgr.GetAll() {
-		names = append(names, s.Name)
-		if strings.EqualFold(s.Name, which) {
-			m := s
-			match = &m
-		}
-	}
-	if match == nil {
-		// The YAML `name:` and the file name are both fair ways to address a
-		// script ("Auto Save Shopee" vs Auto_Save_Shopee.yaml), and a bot wrapper
-		// should not break when someone edits the title line.
-		for _, cand := range []string{which + ".yaml", which + ".yml"} {
-			path := filepath.Join(autoDir, cand)
-			if _, err := os.Stat(path); err == nil {
-				return loadScript(path, autoDir)
+	// One implementation for "run it" and "keep running it". The flag decides;
+	// RunRepeated owns the restart, the abort bridge and the per-round ceiling.
+	err = automation.RunRepeated(automation.RepeatOptions{
+		Script:       script,
+		Config:       cfg,
+		ScriptDir:    scriptDir,
+		Once:         !*loop,
+		Timeout:      *runTo, // 0 = none, the historical behaviour
+		Between:      *between,
+		Stop:         abort,
+		OnLog:        logf,
+		OnRoundStart: func(int) { roundStarted = time.Now() },
+		OnResult: func(round int, res *automation.RunResult, runErr *automation.RunError) {
+			elapsed := time.Since(roundStarted)
+			switch {
+			case runErr != nil:
+				fmt.Printf("[automation-run] round %d: %q failed after %s: %v\n", round, script.Name, elapsed.Round(time.Second), runErr)
+			default:
+				fmt.Printf("[automation-run] round %d: %q finished in %s (%d steps)\n", round, script.Name, elapsed.Round(time.Second), len(res.Steps))
 			}
-		}
-		return automation.Script{}, "", fmt.Errorf("no automation named %q in %s (available: %s)",
-			which, autoDir, strings.Join(names, ", "))
+			if *loop {
+				fmt.Printf("[automation-run] restarting in %s (Ctrl+C to stop)\n", *between)
+			}
+
+		},
+	})
+	if err != nil {
+		fmt.Printf("[automation-run] %q stopped: %v\n", script.Name, err)
 	}
-	return *match, autoDir, nil
+	return err
 }
+
+// targetDisplay reads the display a script asks for, if any.
+func targetDisplay(script automation.Script) string {
+	if script.Target != nil {
+		return script.Target.Display
+	}
+	return ""
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "(the daemon's $DISPLAY)"
+	}
+	return s
+}
+
+// roundStarted is the wall clock of the current round, for the log line above.
+var roundStarted = time.Now()

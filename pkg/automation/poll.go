@@ -164,6 +164,9 @@ func (p *screenPoller) step(regionStr string, fn func(haystack image.Image, offX
 		return outMissed, nil
 	}
 	p.okCaptures++
+	// The width of the *whole* capture, remembered before the region crop: a template's
+	// scale_ref names the full frame it was cut from, and the matcher is handed the crop.
+	p.ctx.captureW = haystack.Bounds().Dx()
 
 	offX, offY := 0, 0
 	if regionStr != "" {
