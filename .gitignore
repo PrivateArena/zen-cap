@@ -58,3 +58,4 @@ scratch/
 ffmpeg*/
 ffmpeg-src/
 x264-src/
+.scratch/
