@@ -46,6 +46,13 @@ type ExecContext struct {
 	Variables map[string]interface{}
 	Functions map[string][]Step
 
+	// RunWindow is the script's own window selector (Script.Window). Steps that
+	// ask about "the window I am running against" — currently wait_until's
+	// window/window_gone — use it when they name no selector of their own, so a
+	// script does not have to repeat the same title/class in two places and keep
+	// them in sync by hand.
+	RunWindow *WindowTarget
+
 	// tracker is non-nil only under RunSteps; direct ExecuteStep callers (unit
 	// tests, the picker's internals) leave it nil and nothing is recorded.
 	tracker     *stepTracker
@@ -753,10 +760,7 @@ func runFindImage(step Step, ctx *ExecContext) error {
 		return err
 	}
 
-	confidence := step.Confidence
-	if confidence <= 0 {
-		confidence = 0.90
-	}
+	confidence := step.matchThreshold(defaultImageConfidence)
 
 	timeout := defaultFindTimeout
 	if step.Timeout != "" {
@@ -769,22 +773,26 @@ func runFindImage(step Step, ctx *ExecContext) error {
 
 	poller := newScreenPoller(ctx, timeout, capturePollInterval)
 	var bestConf float64
+	var bestDetail MatchDetail
 	for {
 		res, err := poller.step(step.Region, func(haystack image.Image, offX, offY int) (bool, error) {
-			x, y, conf, err := FindImage(haystack, needle, confidence)
-			if conf > bestConf {
-				bestConf = conf
+			d, err := FindImageDetail(haystack, needle, confidence)
+			if d.Score > bestConf {
+				bestConf = d.Score
+				bestDetail = d
 			}
 			if err != nil {
 				return false, nil
 			}
 
 			// Restore coordinates to absolute screen/window bounds
-			x += offX
-			y += offY
-			ctx.logf("[Automation] Match found at (%d, %d) with confidence %.4f", x, y, conf)
+			x, y := d.X+offX, d.Y+offY
+			if !d.CorrelationUsed {
+				ctx.logf("[Automation] WARNING: template %q is featureless (stddev %.2f); matching is colour-only and cannot reject a same-colour background", step.Image, d.TemplateStdDev)
+			}
+			ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f)", x, y, d.Score, d.ColourScore, d.Correlation)
 			ctx.setFound(x, y)
-			ctx.setData(map[string]interface{}{"x": x, "y": y, "confidence": conf})
+			ctx.setData(map[string]interface{}{"x": x, "y": y, "confidence": d.Score, "correlation": d.Correlation})
 
 			switch strings.ToLower(step.Then) {
 			case "click":
@@ -801,7 +809,8 @@ func runFindImage(step Step, ctx *ExecContext) error {
 			return nil
 		}
 		if res == outTimeout || res == outCaptureFailed {
-			return fmt.Errorf("template image %q not found within timeout (best confidence %.4f)%s", step.Image, bestConf, poller.captureNote())
+			return fmt.Errorf("template image %q not found within timeout (best score %.4f: colour %.4f, correlation %.4f, threshold %.2f)%s",
+				step.Image, bestConf, bestDetail.ColourScore, bestDetail.Correlation, confidence, poller.captureNote())
 		}
 	}
 }
@@ -1099,8 +1108,12 @@ func runWaitUntil(step Step, ctx *ExecContext) error {
 }
 
 func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Duration) error {
-	if step.Window == nil {
-		return fmt.Errorf("wait_until %q requires a window selector", cond)
+	sel := step.Window
+	if sel == nil {
+		sel = ctx.RunWindow
+	}
+	if sel == nil {
+		return fmt.Errorf("wait_until %q requires a window selector (none on the step, and the script targets the screen)", cond)
 	}
 	x11 := ctx.x11ctx()
 	if x11 == nil {
@@ -1112,7 +1125,7 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 	poller := newScreenPoller(ctx, timeout, statePollInterval)
 	for {
 		res, err := poller.tick(func() (bool, error) {
-			_, err := ResolveWindow(xu, step.Window)
+			_, err := ResolveWindow(xu, sel)
 			if err != nil {
 				return !want, nil
 			}
@@ -1123,19 +1136,28 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		}
 		if res == outDone {
 			// Re-resolve for the report: the id the condition matched is the id the
-			// agent wants to address next.
-			id, _ := ResolveWindow(xu, step.Window)
+			// agent wants to address next. Note `sel`, not `step.Window` — with an
+			// inherited selector the step's own field is nil, which used to make this
+			// report "window 0x0 \"\"" and store an empty window in the step data.
+			id, _ := ResolveWindow(xu, sel)
 			info, infoErr := DescribeWindow(xu, id)
 			if infoErr != nil {
 				info = WindowInfo{ID: id, IDHex: fmt.Sprintf("0x%x", id)}
 			}
 			ctx.setData(info)
-			ctx.logf("[Automation] wait_until %s satisfied: window 0x%x %q", cond, id, info.Title)
+			ctx.logf("[Automation] wait_until %s satisfied: window 0x%x %q (class %q)",
+				cond, id, info.Title, info.Class)
 			return nil
 		}
 		if res == outTimeout {
+			// `sel`, again: step.Window is nil for an inherited selector, and this
+			// message used to panic on exactly the path that produces it.
+			title, class := "", ""
+			if sel != nil {
+				title, class = sel.Title, sel.Class
+			}
 			return fmt.Errorf("timed out after %v waiting for %s: no window matching title=%q class=%q%s",
-				timeout, cond, step.Window.Title, step.Window.Class, poller.captureNote())
+				timeout, cond, title, class, poller.captureNote())
 		}
 	}
 }
@@ -1158,10 +1180,7 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		if err != nil {
 			return err
 		}
-		confidence := step.Confidence
-		if confidence <= 0 {
-			confidence = 0.90
-		}
+		confidence := step.matchThreshold(defaultImageConfidence)
 		describe = fmt.Sprintf("image %q at confidence %.2f", path, confidence)
 		match = func(haystack image.Image, offX, offY int) (bool, error) {
 			x, y, conf, err := FindImage(haystack, needle, confidence)

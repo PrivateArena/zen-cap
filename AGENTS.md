@@ -11,6 +11,13 @@ pointing at `ffmpeg8/lib`) the test binary aborts at load time with
 `libavdevice.so.61/62: cannot open shared object file` — the `ffmpeg8` bundle is
 built for this tree, and the system FFmpeg is a different soname major.
 
+**Live tests move the real pointer and send real keys.** `go test ./...` runs
+packages in *parallel*, so `pkg/capture`'s interactive-selection tests and
+`pkg/target`'s live tests will fight over the same cursor and fail
+(`TestInteractiveSelectRegionAndAbort` is the usual victim). Run them per package,
+or serialise with `go test -p 1 ./...`. A test that fails only inside `./...` and
+passes alone is that collision, not a regression.
+
 Live-X tests (`-run Live`) are part of `./pkg/target/...`, `./pkg/automation/...` and
 `./pkg/capture/...` (region/window selection and the delayed-capture re-grab) and
 **self-skip when `$DISPLAY` is empty**, so the plain command above is safe on a
@@ -48,7 +55,39 @@ Run them against your real session once before shipping a window-management chan
   same output file, and a manual build without the rpath flags above produces a
   binary that dies at exec time.
 
-## Coordinates (read before touching capture or input)
+## Image-match / click testing under Xvfb
+
+`.scratch/xvfb-lab/lab.sh` (gitignored) drives the whole loop: `build`, `up`
+(Xvfb :99 + two target windows + a private zen-cap API on 127.0.0.1:4445),
+`shot NAME`, `exec steps.json`, `run <script>`, `clicks`, `down`. The target
+windows report every X button event they receive to `out/target_*.log`, so "the
+step reported success" and "the click actually landed" are separate facts. Use
+`--display :99` (or `LAB_DISPLAY=:99`) for anything that injects input; the live
+`./pkg/{target,automation,capture}` tests move the real pointer otherwise.
+
+## Coordinates and grabbability (read before touching capture or input)
+
+X can only read pixels it is displaying. `GetImage` on a *window* is a screen read:
+the requested rectangle must lie inside the part of that window that is currently
+visible, and any part outside it is a **Match error** — not a partial success, and
+not a permission problem even though FFmpeg says `failed to read frame: Permission
+denied`. Measured on a 1280x800 root for a 500x1030 window: positioned `-350,300`
+even a 1x1 read at the window's origin fails; at `400,0` (fully horizontal, taller
+than the screen) the whole-rectangle read fails while `1x1@0,0` works.
+
+So a window-scoped capture needs *both* a drawable with pixels and a rectangle on
+screen. `pkg/target.X11Target.Screenshot` therefore: picks the visible part when the
+client rectangle does not fit, reads it as a screen region, and pastes it into a
+client-sized canvas (off-screen pixels stay black) after logging one `[Target]`
+warning. Coordinates a script uses stay client-relative in both paths.
+
+An `InputOnly` window (SDL2, GTK and friends map a 1x1 one carrying the app's
+WM_CLASS) has no pixels at all and cannot be grabbed. `pkg/display` excludes such
+windows from every listing, and window selection takes the **largest** match rather
+than the first, because a display without a window manager enumerates raw root
+children in stacking order and the helper sorts first there.
+
+
 
 A window-scoped run addresses the **client area**: `Screenshot()` grabs the client
 drawable (FFmpeg `xcbgrab window_id=`) and input is offset by the client origin

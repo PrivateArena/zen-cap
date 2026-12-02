@@ -314,6 +314,21 @@ Consequences worth knowing:
 - **Title bars and window borders are not addressable** in a window-scoped run. They are not part of the captured image, so no coordinate can reach them. Use a full-screen run to drive window chrome.
 - **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left.
 - `window` mode `geometry` reports and accepts **client-area** `x`/`y` too, so a geometry you read back can be reused as a click origin without conversion.
+- **Only windows with pixels are candidates, and the largest match wins.** SDL2, GTK and friends map a 1x1 `InputOnly` helper window carrying the same `WM_CLASS` as the real window, and on a display without a window manager (any `Xvfb`) that helper is enumerated *before* the visible one. `window: {class: scrcpy}` therefore resolves by area, not by first match, and `InputOnly` windows are excluded from every listing.
+- **A window-scoped run reads the part of the window that is on screen.** X can only return pixels it is displaying: `GetImage` of a rectangle that leaves the visible region is an error, not a partial read (FFmpeg renders it as `failed to read frame: Permission denied`, which is not a permission problem). When the client rectangle does not fit the screen, zen-cap reads the visible part and pastes it into a client-sized canvas, so coordinates keep their meaning; the pixels that are not displayed come back black and nothing drawn there can be found. A window taller than its screen — a portrait phone mirrored into a 1024x768 `Xvfb` — hits this on every frame, and says so once:
+
+```
+[Target] window 0x800001 (500x1030, depth 24, InputOutput, map_state 2) at 400,0 on root is
+         only partly on screen: reading 500x800 at offset 0,0 of a 500x1030 window; off-screen pixels read as black
+```
+
+- **A blind condition is reported as blind.** `if_found` still takes its `else` branch when nothing could be captured (a condition never breaks a run), but the log and the step data say the screen could not be read, rather than implying the target was absent:
+
+```
+[Automation] Condition NOT MET (found image): nothing could be read, and all 4 screen capture
+             attempt(s) failed (…) — the branch below is taken because the screen was blind,
+             not because the target is absent
+```
 
 The one place frame (decorated) geometry is still reported is the window-picker API (`pkg/display`), which lists windows the way the user sees them on screen. Those coordinates are for display, not for clicking.
 
@@ -574,14 +589,14 @@ Blocks on a condition, so a script waits for a state instead of guessing a durat
 ```yaml
 action: wait_until
 wait_for: window       # "window", "window_gone", "image", "text", "pixel"
-window:                # for window / window_gone
-  title: "Preview"
+window:                # for window / window_gone; omit to reuse the script's
+  title: "Preview"     # own selector (one place to change, no drift)
 timeout: 10s           # default 10s
 ```
 | `wait_for` | also needs | succeeds when |
 |------------|----------|---------------|
-| `window` | `window:` | a window matches the selector |
-| `window_gone` | `window:` | no window matches any more |
+| `window` | `window:` (default: the script's own `window:` selector) | a window matches |
+| `window_gone` | `window:` (same default) | no window matches any more |
 | `image` | `image:` (template), optional `confidence:` (0.9), `region:` | the template is on screen |
 | `text` | `text:` (or `target:`), optional `language:`/`model:`/`region:` | OCR reads the string |
 | `pixel` | `x:`, `y:`, `color:` (`#rrggbb`), optional `tolerance:` | the pixel matches |
@@ -644,6 +659,21 @@ steps:
   - action: wait
     duration: 500ms
 ```
+
+For a bot that runs until it is stopped, use `forever` instead of guessing a count.
+`Ctrl+C` on `zen-cap automation-run`, or `POST /automation/abort`, ends it between
+steps; the iteration trace is throttled to one line per 20 iterations so an
+overnight run does not fill a terminal.
+
+```yaml
+action: loop
+forever: true          # counts are ignored
+steps:
+  - action: if_found
+    ...
+```
+Over HTTP the run is still bounded by `api_max_run_duration_seconds`, so a
+`forever` loop ends at the ceiling instead of holding the pointer forever.
 
 ### `if_found` (Conditionals)
 Performs vision-based search queries on the targeted window (or screen) and branches execution based on existence.
@@ -731,9 +761,36 @@ else:
 ## 5. Vision Engine Mechanics
 
 ### Image Template Matching (`type: image`)
-- Uses optimized **Sum of Absolute Differences (SAD)** pixel calculation.
-- Automatically handles downsampling and early-exit thresholds to ensure high-performance evaluations.
+- Two terms are combined into the score the step threshold is compared against:
+  1. **Colour** — Sum of Absolute Differences (SAD) between the template and the
+     candidate patch, mapped to `1 - SAD / (255*3*N)`. Answers *how close are the
+     pixels*.
+  2. **Correlation** — zero-mean normalised cross-correlation over the same
+     pixels, kept between `corrZero` (rejected) and `corrFull` (passes the colour
+     score through, with half the colour score kept at zero correlation). Answers
+     *is this the same picture*.
+- Why both: colour alone rates a flat dark panel as a good match for a small dark
+  glyph (measured 0.914, above the 0.90 default). With correlation the same
+  comparison scores ~0.47, while the real glyph still scores 1.000 and a copy
+  shifted by +10 brightness scores 0.945. Thresholds written against the old
+  colour-only score therefore still work; false positives on flat areas do not.
+- A template with no structure (per-channel stddev < 4, e.g. a solid colour)
+  cannot be correlated and keeps the colour-only score. The run logs a warning
+  when such a template matches, because nothing can tell "found it" from "found
+  the same colour".
+- The trace always names both terms, on a hit and on a miss:
+  `Match found at (236, 630) score 1.0000 (colour 1.0000, correlation 1.0000)` /
+  `closest was (147, 542) score 0.4718: colour 0.9435, correlation 0.0000, threshold 0.85`.
+- Automatically handles downsampling (step 3 above 500 px) and early-exit
+  thresholds to ensure high-performance evaluations; the best 16 distinct coarse
+  positions are re-scored locally, so a coarse grid still lands on the exact pixel.
 - Paths are resolved relative to the script's directory.
+
+### Threshold field names
+`confidence` and `similarity` are the same setting; `confidence` wins if both are
+present. Both were accepted silently-by-the-parser or documented respectively
+until both became real fields — a script that set `similarity: 0.75` used to run
+at the 0.90 default.
 
 ### OCR Substring Finding (`type: text` or `type: ocr`)
 - Communicates natively with the local `zen-lights` PaddleOCR server (`http://localhost:8765/recognize` or `/ocr`).
@@ -848,7 +905,34 @@ steps:
 ```
 ---
 
-## 7. Over HTTP
+## 7. Running a script from the shell
+
+`zen-cap automation-run` executes one script with no picker GUI, which is what a
+wrapper (or a systemd unit) needs for an unattended bot:
+
+```bash
+zen-cap automation-run Auto_Save_Shopee                  # by name, or by file stem
+zen-cap automation-run ./automations/Auto_Save_Shopee.yaml
+zen-cap automation-run Auto_Save_Shopee --display :55    # a virtual X screen
+zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
+zen-cap automation-run Image_Clicker_Example --quiet     # outcome only, no step trace
+```
+
+| flag | meaning |
+|---|---|
+| `--display` | X display to drive (default `$DISPLAY`), overrides `target.display` |
+| `--title` / `--class` | override the script's window selector |
+| `--loop` | restart the script when it ends *or fails*, `--between` apart (default 5 s) — a disappeared scrcpy window retries instead of ending the bot |
+| `--quiet` | suppress the step trace; errors and the run outcome are still printed |
+
+`Ctrl+C`/`SIGTERM` aborts the current step, releases the pointer buttons and exits
+0; a second signal exits at once. Relative template paths resolve against the
+script's own directory, so a YAML outside `automations/` must name `../…`.
+
+The shell wrapper in `zen-bashrc` (`au_save`) uses this: it starts Xvfb + scrcpy
+like `au_run` does, then hands over to the YAML.
+
+## 8. Over HTTP
 
 Everything in this document is also reachable without a YAML file: the daemon exposes
 the same step vocabulary at `POST /automation/exec`, where `steps` is exactly the step

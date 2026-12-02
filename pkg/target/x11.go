@@ -3,6 +3,8 @@ package target
 import (
 	"fmt"
 	"image"
+	"image/draw"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -32,6 +34,9 @@ type X11Target struct {
 	windowID uint32
 	display  string
 	w, h     int
+	// noticed records that the partial-visibility warning has been printed, so a
+	// forever-loop that captures twice a second does not repeat it forever.
+	noticed bool
 }
 
 // NewX11Target opens an X connection to cfg.Display, falling back to the
@@ -71,9 +76,148 @@ func NewX11Target(cfg Config, windowID uint32) (*X11Target, error) {
 			xu.Conn().Close()
 			return nil, fmt.Errorf("x11: cannot get geometry of window 0x%x: %w", windowID, err)
 		}
+		// Refuse an ungrabbable window here rather than three layers down. An
+		// InputOnly window has no pixels, and FFmpeg's answer to GetImage on one is
+		// an X Match error that surfaces as "failed to read frame: Permission
+		// denied" — which reads like a permissions problem and is not one.
+		if attrs, err := xproto.GetWindowAttributes(xu.Conn(), xproto.Window(windowID)).Reply(); err == nil {
+			if attrs.Class != xproto.WindowClassInputOutput {
+				xu.Conn().Close()
+				return nil, fmt.Errorf("x11: window 0x%x is InputOnly (%dx%d at %d,%d): a toolkit helper window, not the app's top-level; select the window that has pixels",
+					windowID, geom.Width(), geom.Height(), geom.X(), geom.Y())
+			}
+		}
+		if geom.Width() <= 0 || geom.Height() <= 0 {
+			xu.Conn().Close()
+			return nil, fmt.Errorf("x11: window 0x%x is %dx%d: nothing to capture", windowID, geom.Width(), geom.Height())
+		}
 		t.w, t.h = geom.Width(), geom.Height()
 	}
 	return t, nil
+}
+
+// windowFacts describes the scoped window in one line, for error messages.
+// Without it a capture failure names nothing but an errno, and "Permission denied"
+// sends everyone looking at X permissions instead of at the window they named.
+func (t *X11Target) windowFacts() string {
+	if t.windowID == 0 {
+		return "whole screen"
+	}
+	c := t.xu.Conn()
+	out := fmt.Sprintf("window 0x%x", t.windowID)
+	if g, err := xproto.GetGeometry(c, xproto.Drawable(t.windowID)).Reply(); err == nil {
+		out += fmt.Sprintf(" (%dx%d, depth %d", g.Width, g.Height, g.Depth)
+		if a, err := xproto.GetWindowAttributes(c, xproto.Window(t.windowID)).Reply(); err == nil {
+			kind := "InputOnly"
+			if a.Class == xproto.WindowClassInputOutput {
+				kind = "InputOutput"
+			}
+			out += fmt.Sprintf(", %s, map_state %d", kind, a.MapState)
+		}
+		out += ")"
+		if tr, err := xproto.TranslateCoordinates(c, xproto.Window(t.windowID), xproto.Window(t.xu.RootWin()), 0, 0).Reply(); err == nil {
+			out += fmt.Sprintf(" at %d,%d on root", tr.DstX, tr.DstY)
+		}
+	} else {
+		out += " (no longer exists: " + err.Error() + ")"
+	}
+	return out
+}
+
+func (t *X11Target) Screenshot() (image.Image, error) {
+	if t.windowID == 0 {
+		return capture.CaptureScreen(capture.CaptureConfig{Display: t.display})
+	}
+
+	// A window-drawable grab reads the whole client rectangle in one request, and X
+	// refuses any part of that rectangle that is not currently on the screen:
+	// GetImage of a window is a SCREEN read, so even a 1x1 read of an off-screen
+	// corner is a Match error, which FFmpeg reports as "failed to read frame:
+	// Permission denied". A window taller than the virtual screen (a phone mirrored
+	// into a 1024x768 Xvfb) hits this on every single frame.
+	if clip, origin, fully, err := t.visibleClip(); err == nil {
+		if !fully {
+			if clip.Dx() <= 0 || clip.Dy() <= 0 {
+				return nil, fmt.Errorf("%s is entirely off screen: nothing to capture", t.windowFacts())
+			}
+			t.notePartial(clip, origin)
+			return t.grabVisiblePart(clip, origin)
+		}
+	}
+
+	img, err := capture.CaptureScreen(capture.CaptureConfig{
+		Display:  t.display,
+		WindowID: t.windowID,
+	})
+	if err == nil {
+		return img, nil
+	}
+	// The window may have moved between the check above and the grab, so fall back
+	// to reading the visible part instead of failing outright.
+	if clip, origin, _, cerr := t.visibleClip(); cerr == nil && clip.Dx() > 0 && clip.Dy() > 0 {
+		if img2, err2 := t.grabVisiblePart(clip, origin); err2 == nil {
+			return img2, nil
+		}
+	}
+	return nil, fmt.Errorf("%s: %w", t.windowFacts(), err)
+}
+
+// visibleClip returns the part of the client rectangle that lies on the screen, in
+// root coordinates, the client rectangle's own root origin, and whether that part
+// is everything.
+func (t *X11Target) visibleClip() (clip image.Rectangle, origin image.Point, fully bool, err error) {
+	ox, oy, err := t.clientOrigin()
+	if err != nil {
+		return image.Rectangle{}, image.Point{}, false, err
+	}
+	r := image.Rect(ox, oy, ox+t.w, oy+t.h)
+	screen := image.Rect(0, 0, int(t.xu.Screen().WidthInPixels), int(t.xu.Screen().HeightInPixels))
+	clip = r.Intersect(screen)
+	return clip, image.Pt(ox, oy), clip.Eq(r), nil
+}
+
+// grabVisiblePart reads the on-screen part of the window as a screen region and
+// places it in a client-sized canvas, so every coordinate a window-scoped run
+// works in (match positions, clicks, region shorthands) keeps meaning "pixels
+// inside the client area". Where the window is off screen the canvas stays black:
+// pixels that are not being displayed cannot be read, and a template living there
+// will never be found.
+func (t *X11Target) grabVisiblePart(clip image.Rectangle, origin image.Point) (image.Image, error) {
+	part, err := capture.CaptureScreen(capture.CaptureConfig{
+		Display: t.display,
+		X:       clip.Min.X,
+		Y:       clip.Min.Y,
+		Width:   clip.Dx(),
+		Height:  clip.Dy(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("visible part %dx%d at %d,%d of %s: %w",
+			clip.Dx(), clip.Dy(), clip.Min.X, clip.Min.Y, t.windowFacts(), err)
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, t.w, t.h))
+	// Destination rectangle in canvas coordinates, trimmed to what was actually
+	// grabbed (the grab can come back a pixel short of the request).
+	d := clip.Sub(origin)
+	if pb := part.Bounds(); d.Dx() > pb.Dx() {
+		d.Max.X = d.Min.X + pb.Dx()
+	}
+	if pb := part.Bounds(); d.Dy() > pb.Dy() {
+		d.Max.Y = d.Min.Y + pb.Dy()
+	}
+	draw.Draw(canvas, d, part, part.Bounds().Min, draw.Over)
+	return canvas, nil
+}
+
+// notePartial tells the developer once per target that reads are clipped, because
+// "the button is off screen" and "the matcher is broken" look identical from the
+// outside.
+func (t *X11Target) notePartial(clip image.Rectangle, origin image.Point) {
+	if t.noticed {
+		return
+	}
+	t.noticed = true
+	log.Printf("[Target] %s is only partly on screen: reading %dx%d at offset %d,%d of a %dx%d window; off-screen pixels read as black",
+		t.windowFacts(), clip.Dx(), clip.Dy(), clip.Min.X-origin.X, clip.Min.Y-origin.Y, t.w, t.h)
 }
 
 // IsWindowTarget reports whether this target is scoped to a single client
@@ -89,13 +233,6 @@ func (t *X11Target) WinID() uint32 { return t.windowID }
 
 // Display returns the display string, e.g. ":0.0".
 func (t *X11Target) Display() string { return t.display }
-
-func (t *X11Target) Screenshot() (image.Image, error) {
-	return capture.CaptureScreen(capture.CaptureConfig{
-		Display:  t.display,
-		WindowID: t.windowID,
-	})
-}
 
 func (t *X11Target) ScreenSize() (int, int) { return t.w, t.h }
 

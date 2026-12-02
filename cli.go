@@ -79,6 +79,11 @@ func runCLI() {
 		if err := automation.ShowPicker(autoMgr, cfg); err != nil {
 			log.Fatalf("Automation Picker failed: %v", err)
 		}
+	case "automation-run":
+		// Headless: the entry point a shell wrapper uses for a long-running bot.
+		if err := handleAutomationRun(os.Args[2:]); err != nil {
+			log.Fatalf("Automation run failed: %v", err)
+		}
 	default:
 		fmt.Printf("Unknown subcommand: %s\n", subcommand)
 		printUsage()
@@ -100,4 +105,5 @@ func printUsage() {
 	fmt.Println("  manage            Launch the Snippet Manager TUI")
 	fmt.Println("  snippet-picker    Open the native X11 Snippet Picker GUI")
 	fmt.Println("  automation-picker Open the native X11 Automation Picker GUI")
+	fmt.Println("  automation-run    Run one automation script headless: <name|path.yaml> [--display :55] [--loop] [--quiet]")
 }

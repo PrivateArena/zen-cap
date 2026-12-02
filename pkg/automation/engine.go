@@ -9,10 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgbutil"
-	"github.com/jezek/xgbutil/ewmh"
-	"github.com/jezek/xgbutil/icccm"
 
 	"zen-cap/pkg/config"
 )
@@ -138,7 +135,17 @@ func executeStepList(steps []Step, ctx *ExecContext) error {
 	return nil
 }
 
-// ResolveWindow finds a matching window ID using native X11 window listing.
+// ResolveWindow turns a YAML `window:` selector into a window id.
+//
+// It used to walk the raw window list and return the first substring match, which
+// on a display without a window manager (Xvfb, or any session where
+// _NET_CLIENT_LIST is absent) means "the first root child in stacking order" —
+// and toolkits put their InputOnly helper windows there. SDL does exactly that for
+// scrcpy: a mapped 1x1 window carrying WM_CLASS=scrcpy sorts before the real
+// 500x1030 one, so every capture of "the scrcpy window" hit a window with no
+// pixels. Selection now goes through the same filtered, largest-match rule as an
+// HTTP selector, so a script and an agent asking for the same window get the same
+// one (see FindWindow and selectWindow).
 var ResolveWindow = func(xu *xgbutil.XUtil, target *WindowTarget) (uint32, error) {
 	if target == nil {
 		return 0, nil
@@ -146,36 +153,37 @@ var ResolveWindow = func(xu *xgbutil.XUtil, target *WindowTarget) (uint32, error
 	if xu == nil {
 		return 0, fmt.Errorf("X connection is nil")
 	}
-	clientIDs, err := ewmh.ClientListGet(xu)
+	if target.Title == "" && target.Class == "" {
+		return 0, fmt.Errorf("no window matching: the selector has neither title nor class")
+	}
+	if id, ok := lookupSelector(xu, target, false); ok {
+		return id, nil
+	}
+	// Nothing visible matched. A minimized window is unmapped, and a script that
+	// is about to restore or activate one still has to name it first.
+	if id, ok := lookupSelector(xu, target, true); ok {
+		return id, nil
+	}
+	return 0, fmt.Errorf("no window matching title=%q class=%q found", target.Title, target.Class)
+}
+
+// lookupSelector is ResolveWindow's one attempt: filtered listing, best match.
+func lookupSelector(xu *xgbutil.XUtil, target *WindowTarget, allowUnmapped bool) (uint32, bool) {
+	var windows []WindowInfo
+	var err error
+	if allowUnmapped {
+		windows, err = ListWindowsIncludingUnmapped(xu)
+	} else {
+		windows, err = ListWindows(xu)
+	}
 	if err != nil {
-		tree, err := xproto.QueryTree(xu.Conn(), xu.RootWin()).Reply()
-		if err != nil {
-			return 0, fmt.Errorf("failed to query window tree: %w", err)
-		}
-		clientIDs = tree.Children
+		return 0, false
 	}
-
-	for _, winID := range clientIDs {
-		if target.Title != "" {
-			title, err := ewmh.WmNameGet(xu, winID)
-			if err != nil || title == "" {
-				title, err = icccm.WmNameGet(xu, winID)
-			}
-			if err == nil && strings.Contains(strings.ToLower(title), strings.ToLower(target.Title)) {
-				return uint32(winID), nil
-			}
-		} else if target.Class != "" {
-			classInfo, err := icccm.WmClassGet(xu, winID)
-			if err == nil && classInfo != nil {
-				if strings.Contains(strings.ToLower(classInfo.Class), strings.ToLower(target.Class)) ||
-					strings.Contains(strings.ToLower(classInfo.Instance), strings.ToLower(target.Class)) {
-					return uint32(winID), nil
-				}
-			}
-		}
+	best, ok := selectWindow(windows, target, 0)
+	if !ok {
+		return 0, false
 	}
-
-	return 0, fmt.Errorf("no window matching target found")
+	return best.ID, true
 }
 
 func executeStepWithControl(step Step, ctx *ExecContext) error {
@@ -197,6 +205,24 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 	switch strings.ToLower(interpolatedStep.Action) {
 	case "loop":
 		count := interpolatedStep.Count
+		if interpolatedStep.Forever {
+			// An unbounded loop is what a bot is, not what a helper is: the trace is
+			// throttled so an overnight run does not fill a terminal with 30k lines.
+			ctx.logf("[Automation] Loop: forever (Ctrl+C or the abort channel stops it)")
+			for i := 1; ; i++ {
+				select {
+				case <-ctx.AbortChan:
+					return ErrAborted
+				default:
+				}
+				if i == 1 || i%20 == 0 {
+					ctx.logf("[Automation] Loop iteration %d", i)
+				}
+				if err := runNested(interpolatedStep.Steps, ctx); err != nil {
+					return err
+				}
+			}
+		}
 		if count <= 0 {
 			count = 1
 		}
@@ -251,18 +277,34 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		// is a script error and must surface before anything is captured, just
 		// as the hand-rolled loop this replaces did.
 		var probe func(haystack image.Image, offX, offY int) (bool, error)
+		// Best near-miss, so a "not met" branch can say how close it got instead of
+		// leaving the author to guess between a wrong threshold and a wrong template.
+		var bestMiss MatchDetail
+		var bestMissScore = -1.0
+		var imageThreshold = interpolatedStep.matchThreshold(defaultImageConfidence)
 		switch findType {
 		case "image":
-			confidence := interpolatedStep.Confidence
-			if confidence <= 0 {
-				confidence = 0.90
-			}
+			confidence := imageThreshold
 			probe = func(haystack image.Image, offX, offY int) (bool, error) {
-				x, y, _, err := FindImage(haystack, needle, confidence)
+				d, err := FindImageDetail(haystack, needle, confidence)
+				if d.Score > bestMissScore {
+					bestMissScore = d.Score
+					bestMiss = d
+					bestMiss.X += offX
+					bestMiss.Y += offY
+				}
 				if err != nil {
 					return false, nil
 				}
-				ctx.setFound(x+offX, y+offY)
+				// Same trace as find_image: without the position and the score there
+				// is nothing to debug when a branch takes the wrong way.
+				ctx.logf("[Automation] Match found at (%d, %d) score %.4f (colour %.4f, correlation %.4f)",
+					d.X+offX, d.Y+offY, d.Score, d.ColourScore, d.Correlation)
+				ctx.setFound(d.X+offX, d.Y+offY)
+				ctx.setData(map[string]interface{}{
+					"x": d.X + offX, "y": d.Y + offY,
+					"confidence": d.Score, "correlation": d.Correlation,
+				})
 				return true, nil
 			}
 		case "text", "ocr":
@@ -315,11 +357,17 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		}
 
 		// if_found never errors out on a miss — taking the else branch *is* the
-		// result. The poller only supplies the cadence, the abort check and,
-		// unlike the old loop, a deadline that capture failures cannot outrun.
+		// result. It does error when it never got to look: "the button is not on
+		// screen" and "the screen cannot be read" have opposite meanings for a bot,
+		// and reporting the second as the first turns a broken window selector into a
+		// forever loop that asks a question it cannot answer twice a second.
+		// The poller still supplies the cadence, the abort check and a deadline that
+		// capture failures cannot outrun.
 		poller := newScreenPoller(ctx, waitTimeout, statePollInterval)
+		var res outcome
 		for {
-			res, err := poller.step(interpolatedStep.Region, probe)
+			var err error
+			res, err = poller.step(interpolatedStep.Region, probe)
 			if err != nil {
 				return err
 			}
@@ -328,13 +376,33 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 				break
 			}
 		}
+		// A run is not allowed to be told "absent" when nobody looked: keep the
+		// documented contract (a condition never breaks a run, the else branch is
+		// the answer) but say "blind" instead of "not found", and record it, so a
+		// forever loop that cannot see is diagnosable from its own log.
+		unreadable := res == outCaptureFailed
 
 		var targetSteps []Step
 		if found {
 			ctx.logf("[Automation] Condition MET (found %s)", findType)
 			targetSteps = interpolatedStep.Steps
 		} else {
-			ctx.logf("[Automation] Condition NOT MET (found %s)", findType)
+			if unreadable {
+				ctx.logf("[Automation] Condition NOT MET (found %s): nothing could be read%s — the branch below is taken because the screen was blind, not because the target is absent",
+					findType, poller.captureNote())
+				ctx.setData(map[string]interface{}{
+					"unreadable":    true,
+					"captures":      poller.captures,
+					"capture_error": poller.lastCapErr,
+				})
+			} else {
+				ctx.logf("[Automation] Condition NOT MET (found %s)", findType)
+			}
+			if findType == "image" && bestMissScore >= 0 && !unreadable {
+				ctx.logf("[Automation] closest was (%d, %d) score %.4f: colour %.4f, correlation %.4f, threshold %.2f%s",
+					bestMiss.X, bestMiss.Y, bestMiss.Score, bestMiss.ColourScore, bestMiss.Correlation,
+					imageThreshold, poller.captureNote())
+			}
 			targetSteps = interpolatedStep.Else
 		}
 

@@ -6,29 +6,37 @@ type WindowTarget struct {
 }
 
 type Step struct {
-	Action      string        `json:"action" yaml:"action"`
-	X           interface{}   `json:"x,omitempty" yaml:"x,omitempty"`
-	Y           interface{}   `json:"y,omitempty" yaml:"y,omitempty"`
-	X2          interface{}   `json:"x2,omitempty" yaml:"x2,omitempty"`
-	Y2          interface{}   `json:"y2,omitempty" yaml:"y2,omitempty"`
-	Button      string        `json:"button,omitempty" yaml:"button,omitempty"` // left, right, middle
-	Text        string        `json:"text,omitempty" yaml:"text,omitempty"`
-	Keys        string        `json:"keys,omitempty" yaml:"keys,omitempty"`
-	Duration    string        `json:"duration,omitempty" yaml:"duration,omitempty"` // e.g. "2s", "500ms"
-	Image       string        `json:"image,omitempty" yaml:"image,omitempty"`
-	Timeout     string        `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Confidence  float64       `json:"confidence,omitempty" yaml:"confidence,omitempty"` // 0.0 - 1.0
-	Then        string        `json:"then,omitempty" yaml:"then,omitempty"`             // click, move, none
-	OffsetX     int           `json:"offset_x,omitempty" yaml:"offset_x,omitempty"`
-	OffsetY     int           `json:"offset_y,omitempty" yaml:"offset_y,omitempty"`
-	Relative    bool          `json:"relative,omitempty" yaml:"relative,omitempty"`
-	Output      string        `json:"output,omitempty" yaml:"output,omitempty"`
-	Region      string        `json:"region,omitempty" yaml:"region,omitempty"`
-	Command     string        `json:"command,omitempty" yaml:"command,omitempty"`
-	Mode        string        `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
-	Title       string        `json:"title,omitempty" yaml:"title,omitempty"`
-	Message     string        `json:"message,omitempty" yaml:"message,omitempty"`
-	Count       int           `json:"count,omitempty" yaml:"count,omitempty"`
+	Action     string      `json:"action" yaml:"action"`
+	X          interface{} `json:"x,omitempty" yaml:"x,omitempty"`
+	Y          interface{} `json:"y,omitempty" yaml:"y,omitempty"`
+	X2         interface{} `json:"x2,omitempty" yaml:"x2,omitempty"`
+	Y2         interface{} `json:"y2,omitempty" yaml:"y2,omitempty"`
+	Button     string      `json:"button,omitempty" yaml:"button,omitempty"` // left, right, middle
+	Text       string      `json:"text,omitempty" yaml:"text,omitempty"`
+	Keys       string      `json:"keys,omitempty" yaml:"keys,omitempty"`
+	Duration   string      `json:"duration,omitempty" yaml:"duration,omitempty"` // e.g. "2s", "500ms"
+	Image      string      `json:"image,omitempty" yaml:"image,omitempty"`
+	Timeout    string      `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Confidence float64     `json:"confidence,omitempty" yaml:"confidence,omitempty"` // 0.0 - 1.0
+	// Similarity is the alias used by AUTOMATION_API.md and by the shipped
+	// example scripts. It was silently dropped before it was ever read, so a
+	// script that asked for 0.75 got the 0.90 default; matchThreshold resolves
+	// the pair, `confidence` winning when both are present.
+	Similarity float64 `json:"similarity,omitempty" yaml:"similarity,omitempty"`
+	Then       string  `json:"then,omitempty" yaml:"then,omitempty"` // click, move, none
+	OffsetX    int     `json:"offset_x,omitempty" yaml:"offset_x,omitempty"`
+	OffsetY    int     `json:"offset_y,omitempty" yaml:"offset_y,omitempty"`
+	Relative   bool    `json:"relative,omitempty" yaml:"relative,omitempty"`
+	Output     string  `json:"output,omitempty" yaml:"output,omitempty"`
+	Region     string  `json:"region,omitempty" yaml:"region,omitempty"`
+	Command    string  `json:"command,omitempty" yaml:"command,omitempty"`
+	Mode       string  `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
+	Title      string  `json:"title,omitempty" yaml:"title,omitempty"`
+	Message    string  `json:"message,omitempty" yaml:"message,omitempty"`
+	Count      int     `json:"count,omitempty" yaml:"count,omitempty"`
+	// Forever runs a `loop` until the run is aborted; the silent, unbounded form
+	// a bot needs (count alone forces you to guess an upper bound).
+	Forever     bool          `json:"forever,omitempty" yaml:"forever,omitempty"`
 	Steps       []Step        `json:"steps,omitempty" yaml:"steps,omitempty"`   // for loop, if_found
 	Find        string        `json:"find,omitempty" yaml:"find,omitempty"`     // image, text
 	Type        string        `json:"type,omitempty" yaml:"type,omitempty"`     // alias for find
@@ -64,6 +72,18 @@ type Step struct {
 	// ChunkRunes bounds how much text a single `type` step pushes through XTEST
 	// before checking the abort channel; 0 = default (200).
 	ChunkRunes int `json:"chunk_runes,omitempty" yaml:"chunk_runes,omitempty"`
+}
+
+// matchThreshold resolves the visual match threshold for a step. Zero means the
+// field was not set, so the caller keeps its own default.
+func (s Step) matchThreshold(def float64) float64 {
+	if s.Confidence > 0 {
+		return s.Confidence
+	}
+	if s.Similarity > 0 {
+		return s.Similarity
+	}
+	return def
 }
 
 type Script struct {

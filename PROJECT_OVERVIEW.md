@@ -29,6 +29,7 @@ zen-cap/
 ├── service_*.go             8 files: capture, ocr, recording, picker, misc, delay loops
 ├── record.go                Recording mode handler
 ├── screenshot.go            Screenshot mode handler
+├── automation_run.go        Headless "zen-cap automation-run <name|file>" entry point
 ├── helpers.go               Shared helpers (screen/window info, clipboard actions)
 ├── banner.go                Startup hotkey banner
 ├── pkg/config/              Configuration loading + defaults

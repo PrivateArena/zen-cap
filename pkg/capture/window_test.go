@@ -17,7 +17,10 @@ func TestInteractiveSelectWindowAndAbort(t *testing.T) {
 
 	xu, err := xgbutil.NewConn()
 	if err != nil {
-		t.Fatalf("failed to connect to X server: %v", err)
+		// A display that is configured but not running cannot host a live test;
+		// that is "cannot run here", not "the code is wrong". Reporting it as a
+		// failure hides real regressions behind environment noise.
+		t.Skipf("cannot open X server %q: %v", os.Getenv("DISPLAY"), err)
 	}
 	defer xu.Conn().Close()
 
@@ -99,7 +102,10 @@ func TestInteractiveSelectWindowClassAndAbort(t *testing.T) {
 
 	xu, err := xgbutil.NewConn()
 	if err != nil {
-		t.Fatalf("failed to connect to X server: %v", err)
+		// A display that is configured but not running cannot host a live test;
+		// that is "cannot run here", not "the code is wrong". Reporting it as a
+		// failure hides real regressions behind environment noise.
+		t.Skipf("cannot open X server %q: %v", os.Getenv("DISPLAY"), err)
 	}
 	defer xu.Conn().Close()
 

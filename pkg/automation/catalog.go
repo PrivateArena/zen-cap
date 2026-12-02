@@ -153,7 +153,7 @@ var catalogDocs = map[string]catalogEntry{
 		fields: []FieldSpec{
 			field("wait_for", "string", "What to wait for.", "window|window_gone|image|text|pixel", "required"),
 			field("timeout", "string", "Give up after this long.", "default=10s"),
-			field("window", "object", "{title,class} selector, for wait_for window/window_gone."),
+			field("window", "object", "{title,class} selector, for wait_for window/window_gone. Defaults to the script's own window selector."),
 			field("image", "string", "Template path, for wait_for image."),
 			field("text", "string", "Text to look for, for wait_for text."),
 			field("confidence", "float", "Match threshold for wait_for image.", "default=0.9"),
@@ -184,6 +184,7 @@ var catalogDocs = map[string]catalogEntry{
 		fields: []FieldSpec{
 			field("image", "string", "Template PNG path (relative to the script or automation dir).", "required"),
 			field("confidence", "float", "Match threshold.", "default=0.9"),
+			field("similarity", "float", "Alias of confidence."),
 			field("timeout", "string", "Search budget.", "default=10s"),
 			field("region", "string", "Restrict the search area."),
 			field("then", "string", "Act on the match immediately.", "click|move|none", "default=none"),
@@ -270,9 +271,10 @@ var catalogDocs = map[string]catalogEntry{
 
 	// --- control flow (executeStepWithControl) ---
 	"loop": {
-		summary: "Repeat `steps` count times.",
+		summary: "Repeat `steps` count times, or forever with `forever: true`.",
 		fields: []FieldSpec{
 			field("count", "integer", "Iterations.", "default=1"),
+			field("forever", "boolean", "Loop until the run is aborted (Ctrl+C, /automation/abort). Ignores count."),
 			field("steps", "array", "The body."),
 		},
 	},
@@ -283,6 +285,8 @@ var catalogDocs = map[string]catalogEntry{
 			field("type", "string", "Alias of find."),
 			field("image", "string", "Template path, for find image."),
 			field("text", "string", "String, for find text."),
+			field("confidence", "float", "Image match threshold.", "default=0.9"),
+			field("similarity", "float", "Alias of confidence."),
 			field("wait_timeout", "string", "Search budget."),
 			field("steps", "array", "Run when found."),
 			field("else", "array", "Run when not found."),
@@ -423,14 +427,16 @@ var stepFieldDocs = map[string]string{
 	"keys": "Key chord.", "duration": "Duration string, e.g. 500ms, 2s.",
 	"image": "Template image path.", "timeout": "Deadline for this step.",
 	"confidence": "Template match threshold, 0..1.", "then": "Act on a match: click or move.",
-	"offset_x": "Offset applied to a `then` action; width for `window: geometry`.",
-	"offset_y": "Offset applied to a `then` action; height for `window: geometry`.",
-	"relative": "Interpret coordinates relative to the last match.",
-	"output":   "Output file path.", "region": "Capture/search region.",
+	"similarity": "Alias of confidence; `confidence` wins when both are set.",
+	"offset_x":   "Offset applied to a `then` action; width for `window: geometry`.",
+	"offset_y":   "Offset applied to a `then` action; height for `window: geometry`.",
+	"relative":   "Interpret coordinates relative to the last match.",
+	"output":     "Output file path.", "region": "Capture/search region.",
 	"command": "Shell command for `run`.", "mode": "Sub-operation selector.",
 	"title": "Notification title.", "message": "Notification or log text.",
 	"count": "Loop iterations.", "steps": "Nested step list.", "find": "What if_found looks for.",
-	"type": "Alias of find.", "target": "Alias of image/text; also goto/call/file target.",
+	"forever": "Loop until aborted (unbounded `loop`).",
+	"type":    "Alias of find.", "target": "Alias of image/text; also goto/call/file target.",
 	"else": "Nested steps for the false branch.", "delay": "Per-key delay for `type`.",
 	"wait_timeout": "Poll budget for the if_* actions.", "language": "OCR language.",
 	"model": "OCR model.", "window": "{title,class} window selector.",
@@ -495,15 +501,32 @@ func actionInjectsInput(name string) bool {
 // unknown action, missing required field or a value outside an enum is a 400, not
 // a half-executed run.
 func ValidateSteps(steps []Step) error {
+	return validateStepList(steps, false)
+}
+
+// ValidateScript validates a script with the one thing a bare step list cannot
+// know: the script names a window, so a `wait_until: window` step may leave its
+// own selector out and inherit it. Without this the checker refused at load time
+// what the engine accepts at run time.
+func ValidateScript(s Script) error {
+	return validateStepList(s.Steps, s.Window != nil)
+}
+
+// hasRunWindow is threaded through the recursion, so a wait_until nested in a loop
+// inherits exactly like a top-level one.
+func validateStepList(steps []Step, hasRunWindow bool) error {
 	for i, step := range steps {
-		if err := validateStep(step); err != nil {
+		if err := validateStep(step, hasRunWindow); err != nil {
 			return &RunError{Code: CodeBadRequest, Message: fmt.Sprintf("step %d: %s", i, err), StepIndex: i}
 		}
 	}
 	return nil
 }
 
-func validateStep(step Step) error {
+// validateStep checks one step. hasRunWindow tells it that a step addressing
+// "the window this run is aimed at" (wait_until window/window_gone) has something
+// to inherit, so it need not name a selector of its own.
+func validateStep(step Step, hasRunWindow bool) error {
 	name := strings.ToLower(step.Action)
 	if name == "" {
 		return fmt.Errorf("missing action")
@@ -538,6 +561,12 @@ func validateStep(step Step) error {
 				break
 			}
 		}
+		if !set && name == "wait_until" && hasRunWindow {
+			switch strings.ToLower(step.WaitFor) {
+			case "window", "window_gone":
+				set = true // inherits the script's window selector
+			}
+		}
 		if !set {
 			return fmt.Errorf("action %q needs at least one of %s", name, strings.Join(group, " or "))
 		}
@@ -562,10 +591,10 @@ func validateStep(step Step) error {
 		}
 	}
 
-	if err := ValidateSteps(step.Steps); err != nil {
+	if err := validateStepList(step.Steps, hasRunWindow); err != nil {
 		return fmt.Errorf("in %s steps: %w", name, err)
 	}
-	if err := ValidateSteps(step.Else); err != nil {
+	if err := validateStepList(step.Else, hasRunWindow); err != nil {
 		return fmt.Errorf("in %s else: %w", name, err)
 	}
 	return nil

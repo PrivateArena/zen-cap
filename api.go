@@ -19,9 +19,9 @@ import (
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgbutil"
 	"github.com/jezek/xgbutil/ewmh"
-	"github.com/jezek/xgbutil/icccm"
 	"github.com/jezek/xgbutil/xwindow"
 
+	"zen-cap/pkg/automation"
 	"zen-cap/pkg/capture"
 	"zen-cap/pkg/config"
 	"zen-cap/pkg/pipeline"
@@ -337,53 +337,23 @@ func resolveAndActivateWindow(xu *xgbutil.XUtil, pid int, class string, title st
 		}
 	}
 
+	if pid == 0 && class == "" && title == "" {
+		// Nothing but the process we just started: find the window it owns.
+		pid = spawnedPID
+	}
+
+	// Matching itself belongs to automation.FindWindow, so that /screenshot, an
+	// HTTP run and a YAML `window:` selector cannot name three different windows
+	// for the same string (this function used to walk the raw window list and take
+	// the first substring match, which on a display without a window manager can be
+	// a toolkit's InputOnly helper window). This function keeps only what is
+	// specific to it: launching, waiting for the app to map, and raising.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		clientIDs, err := ewmh.ClientListGet(xu)
-		if err != nil {
-			tree, err := xproto.QueryTree(xu.Conn(), xu.RootWin()).Reply()
-			if err == nil {
-				clientIDs = tree.Children
-			}
+		if info, err := automation.FindWindow(xu, class, title, pid); err == nil {
+			_ = activateAndRaiseWindow(xu, info.ID)
+			return info.ID, nil
 		}
-
-		for _, winID := range clientIDs {
-			// Match by PID
-			if pid > 0 || (spawnedPID > 0 && pid == 0 && class == "" && title == "") {
-				targetPID := pid
-				if targetPID == 0 {
-					targetPID = spawnedPID
-				}
-				wPid, err := ewmh.WmPidGet(xu, winID)
-				if err == nil && int(wPid) == targetPID {
-					_ = activateAndRaiseWindow(xu, uint32(winID))
-					return uint32(winID), nil
-				}
-			}
-			// Match by Class
-			if class != "" {
-				classInfo, err := icccm.WmClassGet(xu, winID)
-				if err == nil && classInfo != nil {
-					if strings.Contains(strings.ToLower(classInfo.Class), strings.ToLower(class)) ||
-						strings.Contains(strings.ToLower(classInfo.Instance), strings.ToLower(class)) {
-						_ = activateAndRaiseWindow(xu, uint32(winID))
-						return uint32(winID), nil
-					}
-				}
-			}
-			// Match by Title
-			if title != "" {
-				wTitle, err := ewmh.WmNameGet(xu, winID)
-				if err != nil || wTitle == "" {
-					wTitle, _ = icccm.WmNameGet(xu, winID)
-				}
-				if strings.Contains(strings.ToLower(wTitle), strings.ToLower(title)) {
-					_ = activateAndRaiseWindow(xu, uint32(winID))
-					return uint32(winID), nil
-				}
-			}
-		}
-
 		if time.Now().After(deadline) {
 			break
 		}

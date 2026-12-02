@@ -142,6 +142,19 @@ func (m *X11DisplayManager) GetWindows() ([]Window, error) {
 // A minimized window is unmapped as far as X is concerned, so it is absent here;
 // use GetWindowDetailed (or the id-based lookup) to inspect one.
 func (m *X11DisplayManager) GetWindowsDetailed() ([]WindowDetail, error) {
+	return m.enumerateWindows(true)
+}
+
+// GetWindowsIncludingUnmapped is GetWindowsDetailed without the viewable filter.
+// A script whose job is to restore, activate or raise a minimized window has to
+// name it first, and a minimized window is unmapped as far as X is concerned.
+func (m *X11DisplayManager) GetWindowsIncludingUnmapped() ([]WindowDetail, error) {
+	return m.enumerateWindows(false)
+}
+
+// enumerateWindows is the single window enumeration. onlyViewable drops the
+// windows nobody can see, which is right for a listing and wrong for a restore.
+func (m *X11DisplayManager) enumerateWindows(onlyViewable bool) ([]WindowDetail, error) {
 	clientIDs, err := ewmh.ClientListGet(m.xu)
 	if err != nil {
 		// Fallback: query tree of the root window
@@ -157,12 +170,28 @@ func (m *X11DisplayManager) GetWindowsDetailed() ([]WindowDetail, error) {
 	var windows []WindowDetail
 	for _, winID := range clientIDs {
 		attrs, err := xproto.GetWindowAttributes(m.xu.Conn(), winID).Reply()
-		if err != nil || attrs.MapState != xproto.MapStateViewable {
+		if err != nil {
+			continue
+		}
+		if onlyViewable && attrs.MapState != xproto.MapStateViewable {
+			continue
+		}
+		// InputOnly windows have no pixels. Toolkit helper windows are InputOnly and
+		// carry the same WM_CLASS as the real window (SDL2 maps a 1x1 event window as
+		// a root child for every app), and with no window manager the enumeration
+		// walks raw root children, where such a helper sorts BEFORE the visible one.
+		// Listing them offers the caller a window it can neither capture nor read.
+		if attrs.Class != xproto.WindowClassInputOutput {
 			continue
 		}
 
 		detail, err := m.describe(winID, activeErr == nil && winID == activeID)
 		if err != nil {
+			continue
+		}
+		// A 0x0 client window is a window the toolkit created but never configured;
+		// grabbing it is a Match error at best.
+		if detail.Window.Geometry.Width <= 0 || detail.Window.Geometry.Height <= 0 {
 			continue
 		}
 		windows = append(windows, detail)

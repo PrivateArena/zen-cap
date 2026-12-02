@@ -1,0 +1,71 @@
+# Auto Save Shopee — headless "Tap to claim" clicker.
+#
+# Port of /media/jang/home/actiona/shopee/autoluu.ascr (Actiona's
+# ActionFindImage/correlationcoefficient + ActionClick + Goto loop) to zen-cap.
+# Deliberately silent: no notify popups, no log steps, the forever loop traces one
+# line per 20 iterations. Everything the run prints goes to stdout of the caller.
+#
+# Run it from the shell wrapper (starts Xvfb + scrcpy, then this script):
+#     au_save -u <adb-serial>
+# or directly, against any display that already shows the phone:
+#     zen-cap automation-run Auto_Save_Shopee --display :55
+#     zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
+#
+# The scrcpy window is addressed by WM_CLASS so the script survives a different
+# phone; its title is the device model ("Pixel 3a"), which --title can override.
+#
+# A template is a picture, so it belongs to a size: templates/save.png is cut for
+# the window au_save builds by default (-r 1024x768x24 -> a 372x767 scrcpy window).
+# Change -r and the plate is drawn at another size and will not match; re-cut it
+# with:  zen-cap screenshot -w 0x<id> -d :55 -c none -o shot.png, then crop the
+# plate out of shot.png.
+name: Auto Save Shopee
+target:
+  type: x11
+window:
+  class: scrcpy
+steps:
+  # An unresolved window selector degrades to absolute screen space, which on a
+  # desktop means the bot would happily click your editor. Refuse to start until
+  # the mirror is actually there; with --loop the wrapper retries every few
+  # seconds instead of ending.
+  - action: wait_until
+    wait_for: window          # no window: here → the script's own selector
+    timeout: 60s
+  # Give scrcpy and the Shopee page time to settle before the first probe,
+  # exactly like Actiona's opening 30s pause.
+  - action: wait
+    duration: 30s
+  - action: loop
+    forever: true
+    steps:
+      - action: if_found
+        type: image
+        target: templates/save.png
+        # Top-right quadrant only: the coin plate lives there, it is what the old
+        # script could see through its -350,300 window crop, and it drops the pixels
+        # searched from 372x767 to 186x383 (4x less work, and none of the live video
+        # or chat text can raise a false score).
+        region: TR
+        # Correlation-based; 0.85 matches the old confidenceMinimum=85 and sits
+        # between the two states of the plate: 0.99 for "Nhấn để nhận" (claimable)
+        # and 0.70 for "Xem 10 mins để nhận" (already claimed, do not tap).
+        similarity: 0.85
+        # One pass over the phone screen, then try again after the idle wait.
+        wait_timeout: 2s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          # The button is gone once claimed; give the app time to redraw before
+          # the next probe (Actiona's 15s pause).
+          - action: wait
+            duration: 15s
+        else:
+          # A miss costs the same idle time as a hit. Without this the loop asks
+          # again every wait_timeout, which is 450 probes an hour of a screen that
+          # is not changing — and if the screen cannot be read at all, it becomes a
+          # stream of failure lines every couple of seconds instead of a pause.
+          - action: wait
+            duration: 15s

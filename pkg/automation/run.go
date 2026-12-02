@@ -343,6 +343,7 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 		Config:         cfg,
 		Variables:      vars,
 		Functions:      opts.Script.Functions,
+		RunWindow:      opts.Script.Window,
 		tracker:        tracker,
 		stopOnError:    opts.StopOnError,
 		activateClicks: opts.ActivateClicks,
@@ -374,7 +375,9 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 		// is scoped to runs that *could* have pressed something: doing it for a
 		// read-only batch would cancel a drag the human is performing right now.
 		if ReleaseButtons(tgt) {
-			ctx.logf("[Automation] Force-released pointer buttons after failed run")
+			// Note that ReleaseButtons reports "a release ran", not "a button was
+			// stuck": the releases are fired blind. Say exactly that.
+			ctx.logf("[Automation] Pointer buttons force-released (safety net)")
 		}
 	}
 	if watchdog != nil {

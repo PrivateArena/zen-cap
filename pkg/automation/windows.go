@@ -121,27 +121,65 @@ func DescribeWindow(xu *xgbutil.XUtil, id uint32) (WindowInfo, error) {
 	return windowInfoFrom(xu, d), nil
 }
 
-// FindWindow picks the first window matching class/title/pid, using the same
+// FindWindow picks the best window matching class/title/pid, using the same
 // substring, case-insensitive rule as a YAML `window:` selector, so a script and
 // an HTTP request with the same selector name the same window.
+//
+// "Best" is the largest matching area, not the first hit: a WM-less enumeration
+// (Xvfb, or any session without _NET_CLIENT_LIST) walks raw root children in
+// stacking order, and SDL/GTK helper windows come first there. Area also loses to
+// nothing useful — a 1x1 event window can never be the window the user meant.
 func FindWindow(xu *xgbutil.XUtil, class, title string, pid int) (WindowInfo, error) {
 	windows, err := ListWindows(xu)
 	if err != nil {
 		return WindowInfo{}, err
 	}
 	sel := &WindowTarget{Title: title, Class: class}
+	if best, ok := selectWindow(windows, sel, pid); ok {
+		return best, nil
+	}
+	return WindowInfo{}, fmt.Errorf("no window matching pid=%d class=%q title=%q", pid, class, title)
+}
+
+// ListWindowsIncludingUnmapped is ListWindows plus the windows nobody can currently
+// see, for the callers whose job is to make a window visible again.
+func ListWindowsIncludingUnmapped(xu *xgbutil.XUtil) ([]WindowInfo, error) {
+	if xu == nil {
+		return nil, fmt.Errorf("X connection is nil")
+	}
+	details, err := display.NewX11DisplayManagerWith(xu).GetWindowsIncludingUnmapped()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WindowInfo, 0, len(details))
+	for _, d := range details {
+		out = append(out, windowInfoFrom(xu, d))
+	}
+	return out, nil
+}
+
+// selectWindow applies the one selection rule the whole program shares: among the
+// windows a listing considers real (pkg/display already removed InputOnly helper
+// windows and zero-size ones), take the largest match rather than the first.
+// pid > 0 with no text selector means "whatever this process owns".
+func selectWindow(windows []WindowInfo, sel *WindowTarget, pid int) (WindowInfo, bool) {
+	var best WindowInfo
+	bestArea := -1
 	for _, w := range windows {
 		if pid > 0 && w.PID != pid {
 			continue
 		}
-		if pid > 0 && title == "" && class == "" {
-			return w, nil
+		if pid > 0 && sel != nil && sel.Title == "" && sel.Class == "" {
+			return w, true
 		}
-		if MatchWindowTitleClass(w, sel) {
-			return w, nil
+		if sel != nil && (sel.Title != "" || sel.Class != "") && !MatchWindowTitleClass(w, sel) {
+			continue
+		}
+		if area := w.Geometry.W * w.Geometry.H; area > bestArea {
+			best, bestArea = w, area
 		}
 	}
-	return WindowInfo{}, fmt.Errorf("no window matching pid=%d class=%q title=%q", pid, class, title)
+	return best, bestArea > 0
 }
 
 // MatchWindowTitleClass is the predicate behind both ResolveWindow and the HTTP
