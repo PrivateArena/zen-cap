@@ -33,18 +33,37 @@ The tests that need a window manager (EWMH move of a managed window, minimize
 verification) skip themselves when `_NET_SUPPORTED` is absent — i.e. under Xvfb.
 Run them against your real session once before shipping a window-management change.
 
-**Never run a test binary bare.** A stale test allocated 45 GB and took the desktop down:
-`FindImageScaled` had changed its last argument from a reference *width* to a *factor*, and
-the test still passed `3000` — a 270000x72000 RGBA image. Wrap every run:
+**A test must be unable to hurt the machine — from inside the code, not from a wrapper.** There used
+to be a `memrun.sh` that sampled RSS and killed the process group. It is gone, because it patched
+symptoms: on 2026-12-02 a plain `go test ./pkg/pipeline` rebooted the box while that guard reported
+`killed=0`. Do not bring the wrapper back; fix whatever makes a run dangerous.
 
-```bash
-.scratch/memrun.sh 600 /tmp/m.log -- /tmp/auto.test -test.count=1     # kills the group at 600 MB
-```
+Two incidents, two permanent rules:
 
-It samples the process group's RSS every 0.5 s, kills it over the limit and logs the offender.
-Compiling is not the risk, *running* is. Code-side guard: `checkScale` in
-`pkg/automation/finder.go` rejects an implausible resample before anything is allocated — keep
-that call in front of `scaleImage`.
+*Unbounded allocation.* A stale test allocated 45 GB: `FindImageScaled` had changed its last
+argument from a reference *width* to a *factor*, and the test still passed `3000` — a
+270000x72000 RGBA image. Guard: `checkScale` in `pkg/automation/finder.go` rejects an implausible
+resample before `scaleImage` allocates; keep that call in front of it. Any new path that sizes an
+image from YAML/JSON input needs the same refusal *before* the allocation, and a test that asserts
+the refusal (not just that the call returns).
+
+*A test binary must never spawn itself.* `capture.SpawnClipboardDaemon` re-executes
+`os.Executable()`, which under `go test` is the test binary — whose generated `main` ignores the
+subcommand argument and re-runs the whole package, reaching the same spawn again. ~1500
+generations of a 20 MB process is what killed the session: not memory, but PIDs and D-Bus
+file descriptors, with `notify-send` on every generation. Guard:
+`pkg/capture/clipboard.go:isSelfReplicating` refuses that re-exec, pinned by
+`TestSpawnClipboardDaemonRefusesSelfReExec`. Any future "spawn ourselves in the background" helper
+needs the same check *and* a `Wait`/context, because `cmd.Start()` with no reaper also leaves a
+child that outlives the test binary, its wrapper and its timeout. `os.Executable()` is not "the
+zen-cap binary" in a test — never assume it is.
+
+**Headless is not inert — notifications do not use `DISPLAY`.** `notify-send` talks to the desktop
+over `DBUS_SESSION_BUS_ADDRESS`, so `env -u DISPLAY` still reaches the user's notification daemon.
+`pkg/config.SendNotification` now returns early when there is no session bus (or
+`ZEN_CAP_NO_NOTIFICATIONS` is set), and `pkg/pipeline` / `pkg/clipboard` tests set
+`config.NotificationsDisabled`. When a package's code can notify, its tests disable it — a side
+effect that fires once manually is a side effect that fires thousands of times in a loop.
 
 **Say which display, every time.** A shell started from the IDE inherits `DISPLAY=:0`, the real
 desktop, so `-run Live` tests warp the user's pointer (a failure reading "click landed at root

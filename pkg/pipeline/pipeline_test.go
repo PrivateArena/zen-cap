@@ -3,11 +3,21 @@ package pipeline
 import (
 	"context"
 	"image"
+	"os"
 	"testing"
 
 	"zen-cap/pkg/capture"
 	"zen-cap/pkg/config"
 )
+
+// TestMain keeps the suite off the user's desktop. Several tasks notify, and a notification is a
+// notify-send on the session bus — which `env -u DISPLAY` does not remove, so an unrelated test
+// run can reach the real notification daemon. Clipboard daemons are refused by
+// capture.SpawnClipboardDaemon itself (see clipboard_test.go); notifications are turned off here.
+func TestMain(m *testing.M) {
+	config.NotificationsDisabled = true
+	os.Exit(m.Run())
+}
 
 func defaultTestCfg() *config.Config {
 	cfg := config.DefaultConfig()

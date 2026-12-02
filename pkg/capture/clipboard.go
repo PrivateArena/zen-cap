@@ -2,9 +2,12 @@ package capture
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,14 +48,54 @@ var CopyTextToClipboard = func(text string) error {
 	return nil
 }
 
+// ErrClipboardDaemonUnavailable means the detached daemon could not be started because this
+// image is not the zen-cap binary. Callers should fall back to the in-process clipboard write.
+var ErrClipboardDaemonUnavailable = errors.New("clipboard daemon unavailable in this image")
+
 // SpawnClipboardDaemon starts a detached background daemon to keep the clipboard selection alive.
+//
+// It re-executes os.Executable() with a subcommand, so the child only behaves when that file is
+// zen-cap. Under `go test` it is the *test binary*, whose main ignores positional arguments and
+// therefore re-runs the entire package from step one — and does the same spawn again. That is an
+// unbounded self-replicating chain of processes, one generation every few milliseconds, each also
+// forking a notify-send; it exhausted the session D-Bus and rebooted the machine on 2026-12-02.
+// A test binary must never be allowed to be its own parent, hence the check below.
 func SpawnClipboardDaemon(mode string, payload string) error {
+	if isSelfReplicating() {
+		return ErrClipboardDaemonUnavailable
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(exe, "clipboard-daemon", mode, payload)
 	return cmd.Start()
+}
+
+// isSelfReplicating reports whether this process would re-run tests (or itself) if it were
+// re-executed with a subcommand argument: a compiled test binary, or anything launched with
+// -test.* flags. That includes a process a test spawned, so check os.Args, not just the filename.
+func isSelfReplicating() bool {
+	if exe, err := os.Executable(); err == nil && isTestImage(filepath.Base(exe)) {
+		return true
+	}
+	return hasTestFlag(os.Args[1:])
+}
+
+// isTestImage reports whether an executable base name is a compiled test binary.
+func isTestImage(base string) bool {
+	return strings.HasSuffix(strings.ToLower(base), ".test")
+}
+
+// hasTestFlag reports whether any argument is a testing flag, which catches a test binary that
+// re-execed itself under a different name and no longer looks like one.
+func hasTestFlag(args []string) bool {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-test.") || strings.HasPrefix(a, "--test.") {
+			return true
+		}
+	}
+	return false
 }
 
 // RunClipboardServer handles the "clipboard-daemon" background command-line mode.

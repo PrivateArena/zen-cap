@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type TransformRule struct {
@@ -754,7 +756,7 @@ var (
 // SendNotification displays a desktop notification via notify-send unless disabled.
 // It uses notify-send's -p (print-id) and -r (replace-id) to update the previous notification in-place.
 func SendNotification(title, message string) {
-	if NotificationsDisabled {
+	if NotificationsDisabled || NotificationsUnavailable() {
 		return
 	}
 	lastNotificationMu.Lock()
@@ -766,7 +768,12 @@ func SendNotification(title, message string) {
 	}
 	args = append(args, title, message)
 
-	cmd := exec.Command("notify-send", args...)
+	// notify-send can wedge on a busy or dying session bus; never let a cosmetic message
+	// hold the caller (and the shared notification lock) indefinitely.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "notify-send", args...)
 	output, err := cmd.Output()
 	if err == nil {
 		idStr := strings.TrimSpace(string(output))
@@ -774,6 +781,20 @@ func SendNotification(title, message string) {
 			lastNotificationID = idStr
 		}
 	}
+}
+
+// NotificationsUnavailable reports whether a desktop notification could reach anyone at all.
+//
+// notify-send reaches the daemon over DBUS_SESSION_BUS_ADDRESS, never over DISPLAY, so unsetting
+// DISPLAY does not make a run inert on the desktop — that misunderstanding cost a session bus on
+// 2026-12-02, when a test that notified on every iteration kept spawning notify-send until
+// dbus-broker ran out of file descriptors. A harness therefore strips the bus (or sets
+// ZEN_CAP_NO_NOTIFICATIONS) and this returns true instead of letting the exec through.
+func NotificationsUnavailable() bool {
+	if os.Getenv("ZEN_CAP_NO_NOTIFICATIONS") != "" {
+		return true
+	}
+	return os.Getenv("DBUS_SESSION_BUS_ADDRESS") == ""
 }
 
 func readConfig(path string, binDir string, isPortable bool) (*Config, error) {
