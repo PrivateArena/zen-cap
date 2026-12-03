@@ -210,24 +210,26 @@ func TestMirror560SpecRendersTheMirrorWidth(t *testing.T) {
 	assertClipped(t, b, map[string]int{"phone_screen": 35})
 
 	// The crop sits on the plate's own copy of the same artwork: plate source
-	// (309,175) — where zen-cap's own FindImageScaled matches the 61x11 resample
-	// (score 0.9060, correlation 0.9281) — mapped by render_w/natural_w == 560/372.
-	want := board.MapRect(board.Rect{X: 309, Y: 175}, plate.RenderScale(), image.Point{})
-	t.Logf("plate source (309,175) maps to client (%d,%d); december_crop at (%d,%d)",
+	// (279,170) — the TOP-LEFT of the 61x11 rect whose CENTRE (309,175) is where
+	// zen-cap's own FindImageScaled puts the match (score 0.9060, corr 0.9281;
+	// MatchDetail.X/Y = cx+nW/2, pkg/automation/finder.go:408) — mapped by
+	// render_w/natural_w == 560/372.
+	want := board.MapRect(board.Rect{X: 279, Y: 170}, plate.RenderScale(), image.Point{})
+	t.Logf("plate source (279,170) maps to client (%d,%d); december_crop at (%d,%d)",
 		want.X, want.Y, crop.At.X, crop.At.Y)
 	if crop.At != (image.Point{X: want.X, Y: want.Y}) {
 		t.Errorf("december_crop at = %v, want %v (the plate's own pixels for the same artwork)", crop.At, image.Point{X: want.X, Y: want.Y})
 	}
-	// And the two zone centres: (510,271) via the plate, (511,271) via the crop —
+	// And the two zone centres: (465,263) via the plate, (466,263) via the crop —
 	// 1 px apart, i.e. sub-px rounding of two different render widths (91 vs 92),
-	// not a scale gap.
+	// not a scale gap. A `click x:-1 y:-1` after a match lands on that centre.
 	pc := plate.ExpectedCenter(zoneOf(t, plate, "same_banner_372px"))
 	cc := crop.ExpectedCenter(zoneOf(t, crop, "claim_btn"))
 	t.Logf("zone centres: plate %v, crop %v (dx %d, dy %d)", pc, cc, cc.X-pc.X, cc.Y-pc.Y)
-	if want := (image.Point{X: 510, Y: 271}); pc != want {
+	if want := (image.Point{X: 465, Y: 263}); pc != want {
 		t.Errorf("plate zone centre = %v, want %v", pc, want)
 	}
-	if want := (image.Point{X: 511, Y: 271}); cc != want {
+	if want := (image.Point{X: 466, Y: 263}); cc != want {
 		t.Errorf("crop zone centre = %v, want %v", cc, want)
 	}
 }
@@ -298,10 +300,11 @@ func TestShopeePlateZoneIsWhereTheCropMatches(t *testing.T) {
 	plate := pinOf(t, b, "plate_frame")
 	crop := pinOf(t, b, "december_crop")
 
-	// The measured rect, straight from the matcher run above.
-	const mx, my = 309, 175
-	if got := plate.Zones[0].Rect; got != (board.Rect{X: mx, Y: my, W: 61, H: 11}) {
-		t.Errorf("plate claim_btn rect = %v, want {309 175 61 11} — the position zen-cap's FindImageScaled reports", got)
+	// The measured rect: CENTRE (309,175) reported by the matcher, rect anchored
+	// at the top-left (279,170).
+	const tx, ty = 279, 170
+	if got := plate.Zones[0].Rect; got != (board.Rect{X: tx, Y: ty, W: 61, H: 11}) {
+		t.Errorf("plate claim_btn rect = %v, want {279 170 61 11} — the 61x11 rect zen-cap's FindImageScaled centres on (309,175)", got)
 	}
 	if crop.RenderW != 61 || crop.RenderH != 11 {
 		t.Errorf("crop render = %dx%d, want 61x11 at capture_w %d (scale_ref 682)", crop.RenderW, crop.RenderH, captureW)
@@ -309,7 +312,7 @@ func TestShopeePlateZoneIsWhereTheCropMatches(t *testing.T) {
 
 	// One artwork, two declarations: plate px and crop px must map to the SAME
 	// client rect, or the fixture is showing two different buttons.
-	fromPlate := plate.MapRect(board.Rect{X: mx, Y: my, W: 61, H: 11})
+	fromPlate := plate.MapRect(board.Rect{X: tx, Y: ty, W: 61, H: 11})
 	fromCrop := crop.MapRect(board.Rect{X: 0, Y: 0, W: 112, H: 20})
 	t.Logf("one banner, two declarations: plate -> %v, crop -> %v (capture_w %d)", fromPlate, fromCrop, captureW)
 	if dx, dy := abs(fromPlate.X-fromCrop.X), abs(fromPlate.Y-fromCrop.Y); dx > 1 || dy > 1 {
@@ -318,8 +321,8 @@ func TestShopeePlateZoneIsWhereTheCropMatches(t *testing.T) {
 	pc := plate.ExpectedCenter(plate.Zones[0])
 	cc := crop.ExpectedCenter(crop.Zones[0])
 	t.Logf("zone centres: plate %v, crop %v", pc, cc)
-	if pc != (image.Point{X: 339, Y: 220}) {
-		t.Errorf("plate zone centre = %v, want (339,220) = found (309,215) + (30,5)", pc)
+	if want := (image.Point{X: 309, Y: 215}); pc != want {
+		t.Errorf("plate zone centre = %v, want %v — the engine's found point (match centre (309,175) + the plate's at:[0,40])", pc, want)
 	}
 	if dx, dy := abs(pc.X-cc.X), abs(pc.Y-cc.Y); dx > 1 || dy > 1 {
 		t.Errorf("zone centres differ by %d,%d px", dx, dy)

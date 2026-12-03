@@ -33,24 +33,27 @@ pins:
     # scale_ref_w omitted -> 372 == natural_w
     zones:
       - id: claim_btn
-        # WHERE THE ARTWORK ACTUALLY IS — measured, not guessed. zen-cap's own
-        # matcher on the committed 372x767 plate with the 112x20 crop resampled by
-        # 372/682 (=61x11):
+        # WHERE THE ARTWORK ACTUALLY IS — measured with zen-cap's own matcher on
+        # the committed 372x767 plate with the 112x20 crop resampled by 372/682
+        # (the engine's own 61x11):
         #   FindImageScaled(plate, crop, 0.0, 372.0/682.0) -> X=309 Y=175 score=0.9060 corr=0.9281
-        # The engine's found point is the template's TOP-LEFT, so a `click x:-1 y:-1`
-        # lands at (309,175) in capture px and `then: click` with offset_x:30
-        # offset_y:5 lands on this rect's centre. Pinned by
-        # TestShopeePlateZoneRectIsWhereTheCropMatches (assets/specs_test.go).
-        rect: [309, 175, 61, 11]            # SOURCE px (of the pinned file)
-        note: "the December save banner: client (309,215,61,11), centre (339,220) == where a centre-clicking script clicks"
+        #   the same template at scale 1 -> X=315 Y=175 score=0.3862 corr=0.1840 (the §4.1 miss)
+        # MatchDetail.X/Y is the match CENTRE (pkg/automation/finder.go:408 returns
+        # X: cx+nW/2), so (309,175) is the centre of a 61x11 rect whose TOP-LEFT is
+        # (279,170) — and `setFound`/`click x:-1 y:-1` click that centre. A zone is
+        # declared as a rect, so the rect starts at the top-left and its centre lands
+        # exactly where the engine clicks: no offset_x/offset_y needed.
+        # Pinned by TestShopeePlateZoneIsWhereTheCropMatches (assets/specs_test.go).
+        rect: [279, 170, 61, 11]            # SOURCE px (of the pinned file)
+        note: "the December save banner: client (279,210,61,11), centre (309,215) == the engine's found point"
   - id: december_crop
     image: autobox://imgs/save_december_crop.png # 112x20, cut from a 682-wide frame
     scale_ref_w: 682
     # Painted ON TOP of the plate's own copy of the same artwork: the plate is at
-    # [0,40] at 1:1, and the artwork sits at plate px (309,175) => client
-    # (309,215). One artwork, two declarations (§4.1), so a find_image of either
+    # [0,40] at 1:1 and the banner's top-left is plate px (279,170) => client
+    # (279,210). One artwork, two declarations (§4.1), so a find_image of either
     # representation resolves to the same pixels and the two zone rects coincide.
-    at: [309, 215]
+    at: [279, 210]
     fit: engine_scale                      # -> render_w = round(112*372/682) = 61
     zones:
       - id: claim_btn                        # the same button as the plate's, in the

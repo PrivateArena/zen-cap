@@ -23,16 +23,14 @@
 #                    288 < 682-288=394, so it rounds DOWN to 16)
 #                 engine f = 560/682 = 0.821 — PASS 682 AS THE STEP's scale_ref.
 #
-# WHERE THE ARTWORK IS (measured with zen-cap's OWN matcher, not with a
-# hand-made scan): the 112x20 crop resampled by 372/682 to 61x11 best-matches the
-# 372-wide plate at top-left (309,175) — score 0.9060, correlation 0.9281, the
-# same numbers pkg/automation/doc_numbers_test.go quotes for this pair.
-# FindImageScaled reports the template's TOP-LEFT, so:
-#   zone rect (plate source px) = [309,175,61,11]   <- the button
-#   crop pin at (client px)     = MapRect(309,175) by 560/372 = (465,263)
-# and a script that wants the button CENTRE clicks found + (render_w/2, render_h/2)
-# = found + (46,8) here — see the note at the bottom about the engine's
-# top-left convention.
+# WHERE THE ARTWORK IS (measured with zen-cap's OWN matcher, not a hand-made
+# scan): the 112x20 crop resampled by 372/682 to 61x11 best-matches the 372-wide
+# plate with its CENTRE at (309,175) — score 0.9060, correlation 0.9281, the same
+# numbers pkg/automation/doc_numbers_test.go quotes for this pair. MatchDetail.X/Y
+# is the match centre (pkg/automation/finder.go:408 returns X: cx+nW/2), so:
+#   zone rect (plate source px) = [279,170,61,11]   <- the button, top-left based
+#   crop pin at (client px)     = MapRect(279,170) by 560/372 = (420,255)
+# and a `click x:-1 y:-1` after a match lands on the rect's CENTRE for free.
 #
 # THE PLATE CLIPS — AND THAT IS A WARN, NOT AN ERROR: render_h 1155 in a
 # 1120-px client hangs 35 px off the bottom ("~34 px" is the same number before
@@ -81,17 +79,17 @@ pins:
     fit: engine_scale        # no scale_ref_w -> 372 == natural_w -> render 560x1155
     zones:
       - id: same_banner_372px
-        rect: [309, 175, 61, 11]     # SOURCE px of THIS pinned file (the 372 plate)
-        note: "the December save banner in the plate's own px; the crop pin below declares the SAME button in crop px"
+        rect: [279, 170, 61, 11]     # SOURCE px of THIS pinned file (the 372 plate)
+        note: "the December save banner in the plate's own px; client (420,255,91,16), centre (465,263) == the crop pin's banner"
   - id: december_crop
     image: autobox://imgs/save_december_crop.png   # 112x20, cut from a 682-wide frame
     scale_ref_w: 682         # PASS THIS AS THE STEP's scale_ref (f = 560/682 = 0.821)
-    at: [465, 263]           # MapRect of plate px (309,175) by 560/372 (see header)
+    at: [420, 255]           # MapRect of plate px (279,170) by 560/372 (see header)
     fit: engine_scale        # -> render 92x16 = round(112*560/682) x round(20*560/682)
     zones:
       - id: claim_btn
         rect: [0, 0, 112, 20]        # SOURCE px: the whole crop is the button
-        note: "the same banner as phone_screen/same_banner_372px, declared in crop px; hit-test resolves to this pin (defined later, equal area — §4.6 tie rule)"
+        note: "client (420,255,92,16), centre (466,263); the same banner as phone_screen/same_banner_372px, declared in crop px — hit-test resolves here (defined later, §4.6 tie rule)"
 # NOTE on zone ids vs shopee_plate.yaml: BOTH specs declare a zone called
 # claim_btn on the december_crop pin, which IS the button (the whole 112x20
 # sprite). The plate pins carry the same button in plate px under

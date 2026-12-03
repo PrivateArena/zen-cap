@@ -113,7 +113,7 @@ func TestEmbeddedSpecIsReadableYAML(t *testing.T) {
 		"save_december_crop.png",   // the crop pin
 		"scale_ref_w: 682",         // the ×0.545 declaration
 		"class: Autobox",           // what zen-cap's window:{class:…} resolves
-		"rect: [309, 175, 61, 11]", // the claim_btn zone in SOURCE px (measured)
+		"rect: [279, 170, 61, 11]", // the claim_btn zone in SOURCE px (measured)
 	} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("embedded spec does not mention %q", want)

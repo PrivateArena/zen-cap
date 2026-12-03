@@ -18,7 +18,11 @@
 # `autobox://` scheme use):
 #   <from>/pkg/automation/testdata/shopee_plate_claimable.png -> assets/imgs/shopee_plate_372.png
 #   <from>/automations/templates/save_december_crop.png       -> assets/imgs/save_december_crop.png
+#   <from>/automations/templates/save_december_crop.png       -> integration/zen-cap/templates/save_december_crop.png
 #   <from>/automations/templates/play_button.png             -> assets/imgs/play_button.png
+# The integration/ destination is the zen-cap script's OWN copy (row 32): the
+# same artwork bytes again, so `verify` screams if upstream re-cuts the crop and
+# either local copy stayed behind.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +49,9 @@ map_pairs() {
         "$FROM/pkg/automation/testdata/shopee_plate_claimable.png" "$IMGS/shopee_plate_372.png"
     printf '%s\t%s\n' "$FROM/automations/templates/save_december_crop.png" "$IMGS/save_december_crop.png"
     printf '%s\t%s\n' "$FROM/automations/templates/play_button.png"        "$IMGS/play_button.png"
+    # row 32: the integration script's committed template copy (same artwork).
+    printf '%s\t%s\n' "$FROM/automations/templates/save_december_crop.png" \
+        "$HERE/integration/zen-cap/templates/save_december_crop.png"
 }
 
 sha() { sha256sum "$1" | awk '{print $1}'; }
@@ -54,6 +61,7 @@ copy() {
     local src dst
     while IFS=$'\t' read -r src dst; do
         [ -f "$src" ] || { echo "ERROR: source missing: $src" >&2; exit 1; }
+        mkdir -p "$(dirname "$dst")"
         cp "$src" "$dst"
         echo "copied ${src#$FROM/} -> ${dst#$HERE/}  $(sha "$dst")"
     done < <(map_pairs)
