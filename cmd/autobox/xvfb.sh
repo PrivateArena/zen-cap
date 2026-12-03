@@ -99,7 +99,21 @@ up() {
     local pid
     # lab.sh lesson: start it plainly backgrounded from THIS shell so the PID we
     # record is the Xvfb itself, then wait (bounded) for the socket.
-    Xvfb "$BOX_DISPLAY" -screen 0 "$BOX_RES" -nolisten tcp \
+    #
+    # The `bash -c ... exec "$@"` wrapper exists for ONE reason: it closes every
+    # descriptor inherited above 0/1/2 before the X server starts. A daemon that
+    # keeps a copy of its caller's stdout socket open makes that caller's
+    # supervisor wait for an EOF that never arrives — `./xvfb.sh up` and
+    # `./box.sh up` then look hung forever although they finished (the measured
+    # incident behind cmd/autobox/HANG_ISSUES.md). `exec` keeps the pid, so
+    # $! below is still the Xvfb itself (lab.sh:88-94 discipline).
+    bash -c '
+        for fd in $(ls /proc/self/fd 2>/dev/null); do
+            case "$fd" in (*[!0-9]*|"") continue ;; esac
+            [ "$fd" -gt 2 ] && eval "exec $fd>&-" 2>/dev/null
+        done
+        exec "$@"
+    ' _ Xvfb "$BOX_DISPLAY" -screen 0 "$BOX_RES" -nolisten tcp \
         >> "$OUT_DIR/xvfb.log" 2>&1 &
     pid=$!
     printf '%s %s\n' "$pid" "$BOX_DISPLAY" >> "$PIDS"

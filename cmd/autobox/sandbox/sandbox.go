@@ -109,8 +109,9 @@ type Presenter interface {
 	Readback(r image.Rectangle) (*image.RGBA, error)
 	// LiveGeometry re-reads every geometry fact fresh (FM12).
 	LiveGeometry() (board.Geometry, error)
-	// Pointer returns the pointer in root px and whether it is inside us.
-	Pointer() (image.Point, bool, error)
+	// Pointer returns the pointer in root AND client px and whether it is
+	// over our client area (see board.PointerState for the membership rule).
+	Pointer() (board.PointerState, error)
 	// Focus returns the focus window id and the revert-to mode.
 	Focus() (uint32, byte, error)
 }

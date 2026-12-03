@@ -57,17 +57,43 @@ func (w *Window) Readback(r image.Rectangle) (*image.RGBA, error) {
 	return out, nil
 }
 
-// Pointer returns the pointer position in ROOT coordinates and whether it is
-// inside our window (or one of our inferiors). Precedent: the xprobe tool in
-// .scratch/xvfb-lab.
-func (w *Window) Pointer() (image.Point, bool, error) {
+// Pointer returns the pointer position in both coordinate spaces and whether
+// it is over our client area.
+//
+// THE in_window BUG this replaces: the old answer was `SameScreen && Child !=
+// 0`, but QueryPointer's CHILD names the inferior under the pointer *relative
+// to* the queried window — measured on :99 with the pointer dead centre in a
+// childless 300x200 window it answers child=0x0, so a board with no child
+// windows reported in_window:false while the cursor sat on the artwork
+// (README §8.1, TestLivePointerInWindow). Membership is therefore decided by
+// CONTAINMENT of the pointer's root point in our client rect, computed from a
+// fresh TranslateCoordinates; a non-zero Child (or Child == our own id) can
+// only mean "inside", so it is kept as a cross-check, never as the authority.
+func (w *Window) Pointer() (board.PointerState, error) {
 	q, err := xproto.QueryPointer(w.conn, w.win).Reply()
 	if err != nil {
-		return image.Point{}, false, fmt.Errorf("xwindow: QueryPointer: %w", err)
+		return board.PointerState{}, fmt.Errorf("xwindow: QueryPointer: %w", err)
 	}
-	// Child is non-None iff the pointer is inside win or its subtree; if the
-	// pointer is outside, both child and same_screen come back None/False.
-	return image.Point{X: int(q.RootX), Y: int(q.RootY)}, q.SameScreen && q.Child != 0, nil
+	st := board.PointerState{Root: image.Point{X: int(q.RootX), Y: int(q.RootY)}}
+	if !q.SameScreen {
+		// Pointer on another screen: neither the client point nor membership
+		// mean anything, so both stay zero (0,0 would be a lie).
+		return st, nil
+	}
+	// The CLIENT point is a TranslateCoordinates of the ROOT point (never the
+	// raw event/reply coordinates, and never a cached origin: §3).
+	tr, err := xproto.TranslateCoordinates(w.conn, w.root, w.win, int16(st.Root.X), int16(st.Root.Y)).Reply()
+	if err != nil {
+		return st, fmt.Errorf("xwindow: TranslateCoordinates(root→win) for the pointer: %w", err)
+	}
+	st.Client = image.Point{X: int(tr.DstX), Y: int(tr.DstY)}
+	inside := st.Client.X >= 0 && st.Client.X < w.w && st.Client.Y >= 0 && st.Client.Y < w.h
+	// Cross-check only: a Child naming our own window or any inferior can only
+	// mean "inside". Measured, Xvfb answers 0x0 in BOTH cases, so this never
+	// decides anything on this box — containment above is the authority.
+	childSaysInside := q.Child != 0
+	st.InWindow = inside || childSaysInside
+	return st, nil
 }
 
 // Focus returns the current input-focus window id and the revert-to mode.

@@ -107,6 +107,35 @@ self-skip without one.
   session, not just the child: the wrapper's cleanup trap kills Xvfb and scrcpy when
   its child exits.
 
+## Autobox (automation sandbox)
+
+`cmd/autobox` is a nested Go module (`module autobox`): one window that paints a *declared* scene and
+reports every X event over HTTP, so "the step returned ok" and "the press landed at root (x,y)" stay
+separate facts. The agent contract is `cmd/autobox/README.md`; the short version:
+
+- Build the fixture, never the parent's binary: `cd cmd/autobox && env -u CGO_CFLAGS -u CGO_LDFLAGS -u PKG_CONFIG_PATH go build -o out/autobox .`
+  (`./box.sh build` is that line). **Never `go build` into `./zen-cap`** — that is `run.sh`'s watched
+  file; `box.sh service` *copies* it to `out/zen-cap` and runs the copy. `run.env:32` excludes `cmd`
+  from the watcher, so an autobox edit does not restart the live service — do not "verify" by restarting it.
+- Driver, from `cmd/autobox`: `./box.sh build up down status health geometry pins events wait compare shot exec run service e2e wmcheck clean`;
+  Xvfb lifecycle `./xvfb.sh up|status|down` (`:99`, 1280x800x24; a non-24 depth is refused).
+- Two ports: autobox API `127.0.0.1:4446` (`BOX_API_PORT`), the **private** zen-cap API `127.0.0.1:4445`
+  (`BOX_ZENCAP_API_PORT`). `:4444` is the operator's live service and is hard-refused — no opt-in.
+- `:99` only. `:0`/`:0.0` are refused by `xvfb.sh`, `box.sh` and the binary; `AUTOBOX_ALLOW_REAL=1`
+  (`-allow-real-display` on the binary) is a human saying "I am watching" — `wmcheck` still runs nothing.
+- **The fixture reports, the agent judges** (plan D4): there is no matcher in autobox, because a second
+  `finder.go` inside the harness agrees with itself when both are wrong. Run zen-cap's matcher, then read
+  `/events/wait?since=`, `/pins/{id}` and `/health.checks`.
+- Scale: `render_w = round(natural_w * capture_w / scale_ref_w)` — the 112-px crop with
+  `scale_ref_w: 682` in a 372-px board renders **61**, the 372-wide plate renders **372** (1:1); pass the
+  pin's `scale_ref_w` as the step's `scale_ref`. `pkg/automation/finder.go:408` returns the match
+  **CENTRE**, so a zone is declared at the measured top-left and its centre is where `click x:-1 y:-1` lands.
+- Headless as everything else: `cd cmd/autobox && env -u DISPLAY go test ./...` — the `-run Live` files
+  skip on an empty `$DISPLAY` and on `:0`/`:0.0`; run them for real on `:99` after `./xvfb.sh up`.
+- `.scratch/xvfb-lab` stays as the historical harness its findings are cited from, and it is stale in one
+  known way: `lab.sh:40` points `SAVE_PNG` at `automations/templates/save.png`, which does not exist —
+  `save_december_crop.png` (112×20) is the file that stands in for it.
+
 ## Image-match / click testing under Xvfb
 
 `.scratch/xvfb-lab/lab.sh` (gitignored) drives the whole loop: `build`, `up`

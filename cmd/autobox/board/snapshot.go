@@ -60,9 +60,13 @@ type PinView struct {
 	// AtEngineScale: Render[0] equals RecommendedRenderW(natural, capture_w,
 	// scale_ref_w) — false means checks.pinNotAtEngineScale (error) fires.
 	AtEngineScale bool
-	// EngineScaleInBand: the engine's f is inside [1/maxScaleFactor,
-	// maxScaleFactor] (pkg/automation/finder.go:189) — false means the
-	// engine WILL refuse this template (FM17).
+	// EngineScaleInBand: the engine's f is inside the plausibleScale band
+	// 0.4..2.5 (pkg/automation/actions.go:1291-1292, applied by templateScale
+	// at actions.go:1301) — false means the engine WILL refuse this template,
+	// permanently, on every frame (FM17). NOT the matcher's wider
+	// 1/maxScaleFactor..maxScaleFactor band: the fixture already refuses that
+	// one at pin time (board/pin.go checkBand), so against it this field could
+	// never say anything the caller had not already been told with a 400.
 	EngineScaleInBand bool
 	Visible           bool
 	ClientRect        Rect
@@ -167,10 +171,15 @@ func (b *Board) viewPin(p *Pin, geo Geometry, client Rect) PinView {
 	// engine scale (they are not painted at all).
 	pv.AtEngineScale = p.RenderW > 0 &&
 		p.RenderW == RecommendedRenderW(p.NaturalW, b.CaptureW, p.ScaleRefW)
-	// The engine's refusal band (finder.go:189 maxScaleFactor). Negated form
-	// so a NaN scale reports out-of-band instead of passing every test.
+	// The ENGINE's refusal band (actions.go:1291-1292 plausibleScaleMin/Max),
+	// which is what this field promises (§4.3). The positive form is the
+	// NaN-safe one: every comparison against NaN is false, so `f >= lo &&
+	// f <= hi` reports "out of band" for a NaN or a zero scale instead of
+	// waving it through. The matcher's outer band (0.25..4.0) is a DIFFERENT
+	// fact and is reported where it belongs: checks.scaleRefUnmatchable (warn)
+	// and the pin-time 400 from board/pin.go checkBand.
 	f := pv.EngineScale
-	pv.EngineScaleInBand = f != 0 && !(f < minScaleFactor || f > maxScaleFactor)
+	pv.EngineScaleInBand = f >= plausibleScaleMin && f <= plausibleScaleMax
 	// FM7: clipped only means something once the pin has an area.
 	if !pv.ClientRect.Empty() {
 		_, fits := pv.ClientRect.Clamp(client)

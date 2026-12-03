@@ -100,6 +100,23 @@ type Geometry struct {
 	ObscuredAbove []uint32 `json:"obscured_above"` // stacking-order windows drawn over us
 }
 
+// PointerState is the pointer position in BOTH coordinate spaces plus the
+// membership answer — the payload of GET /pointer (§4.3) and the return of
+// the Presenter's Pointer method (plan §5 row 16 declared it as
+// `(root image.Point, inWindow bool)`; the client point is the third fact the
+// endpoint documents, so it travels explicitly instead of being re-derived by
+// subtraction in the handler). No JSON tags: the wire shape is api.PointerReply.
+type PointerState struct {
+	Root   image.Point // root px — XQueryPointer's pos_x/pos_y
+	Client image.Point // client px — TranslateCoordinates(root→our window) of Root
+	// InWindow is "the pointer is over our client area", decided by containing
+	// the ROOT point in the client rect — NOT by QueryPointer's child field,
+	// which names the inferior under the pointer *relative to* the queried
+	// window and is 0 for a childless board even when the pointer is on it
+	// (measured on :99; see xwindow.Pointer).
+	InWindow bool
+}
+
 // MapRect maps a rect given in an image's SOURCE px into client px: the
 // origin and size are scaled by `scale` (= render_w/natural_w, §4.1) and the
 // result is anchored at `at`. Rounding is integer truncation of the mapped

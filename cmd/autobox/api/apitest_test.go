@@ -50,8 +50,11 @@ type fakePresenter struct {
 
 	geo board.Geometry
 
-	ptr      image.Point
-	inWindow bool
+	// ptr is the answer GET /pointer reports; ptrClientExact distinguishes
+	// "the fake derived client from the live origin" (the TranslateCoordinates
+	// stand-in) from "the test installed an exact client point".
+	ptr            board.PointerState
+	ptrClientExact bool
 
 	// gate, when non-nil, blocks every Present until it is closed; entered
 	// is signalled (non-blocking) when a Present starts.
@@ -191,11 +194,18 @@ func (f *fakePresenter) LiveGeometry() (board.Geometry, error) {
 	return f.geo, nil
 }
 
-func (f *fakePresenter) Pointer() (image.Point, bool, error) {
+func (f *fakePresenter) Pointer() (board.PointerState, error) {
 	f.record("pointer")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.ptr, f.inWindow, nil
+	st := f.ptr
+	if f.ptrClientExact {
+		return st, nil
+	}
+	// The fake's stand-in for TranslateCoordinates(root→win): the client point
+	// is the root point minus the LIVE client origin.
+	st.Client = image.Point{X: st.Root.X - f.geo.Client.X, Y: st.Root.Y - f.geo.Client.Y}
+	return st, nil
 }
 
 func (f *fakePresenter) Focus() (uint32, byte, error) {
@@ -203,11 +213,22 @@ func (f *fakePresenter) Focus() (uint32, byte, error) {
 	return 0, 0, nil
 }
 
-// setPointer moves the fake pointer (GET /pointer test).
-func (f *fakePresenter) setPointer(p image.Point, inWin bool) {
+// setPointer moves the fake pointer (GET /pointer test). `in` is the fake's
+// answer for membership; the client point is derived from the live origin.
+func (f *fakePresenter) setPointer(p image.Point, in bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ptr, f.inWindow = p, inWin
+	f.ptr = board.PointerState{Root: p, InWindow: in}
+}
+
+// setPointerState installs an EXACT PointerState (client point included, so a
+// test can prove the handler reports the presenter's client coordinate and
+// not root-minus-a-cached-origin).
+func (f *fakePresenter) setPointerState(st board.PointerState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ptrClientExact = true
+	f.ptr = st
 }
 
 // setClientOrigin moves the fake window's root-relative client origin, so a
@@ -222,6 +243,22 @@ func (f *fakePresenter) setClientOrigin(x, y int) {
 
 // presentCount is the reset-no-repaint gate's counter.
 func (f *fakePresenter) presentCount() int { return f.countCalls("present") }
+
+// damage writes DIRECTLY into the fake "X server" buffer, bypassing Present.
+// That is the only way a test can make /truth.png differ from /board.png on
+// purpose — the simulated stale/corrupted frame the fidelity gate exists to
+// catch — and it is what proves a /compare with a non-zero-origin rect really
+// reads pixels (README §8.14: before the fix it reported `identical:true` for
+// a board that differed in every pixel of the rect).
+func (f *fakePresenter) damage(r image.Rectangle, c color.RGBA) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			f.win.Set(x, y, c)
+		}
+	}
+}
 
 // ---------------------------------------------------------------- harness
 
@@ -265,6 +302,13 @@ type testEnv struct {
 // READY-after-first-Present+Sync contract, and Prime must not race Run over
 // the owner-only state. lim == zero => spec.DefaultLimits.
 func newEnv(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration) *testEnv {
+	return newEnvChecker(t, prime, lim, opTimeout, nil)
+}
+
+// newEnvChecker is newEnv with the row-22 Checker wired, so a test can assert
+// the LEDGER a real board would publish (/health.checks). `checker` == nil
+// keeps the default "no checks" behaviour every other test relies on.
+func newEnvChecker(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration, checker func(sandbox.CheckInput) ([]sandbox.CheckView, error)) *testEnv {
 	t.Helper()
 	f := newFake(testW, testH)
 	b := board.New(testW, testH, testW, board.Background{Mode: "flat", Color: color.RGBA{0x20, 0x20, 0x20, 0xff}, Seed: 1})
@@ -284,6 +328,7 @@ func newEnv(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration) 
 		RingCap:   64,
 		OpTimeout: opTimeout,
 		Out:       out,
+		Checker:   checker,
 	}
 	sb, err := sandbox.New(cfg, b, f)
 	if err != nil {
@@ -291,7 +336,7 @@ func newEnv(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := New(sb, Config{
-		Addr:       "127.0.0.1:4445",
+		Addr:       "127.0.0.1:4446",
 		Display:    ":97",
 		Version:    "test",
 		ImagesRoot: t.TempDir(),

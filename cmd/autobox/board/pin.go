@@ -18,6 +18,27 @@ const (
 	minScaleFactor = 1.0 / maxScaleFactor
 )
 
+// plausibleScaleMin/plausibleScaleMax mirror the ENGINE's *step-level* band:
+// pkg/automation/actions.go:1291-1292 declares
+//
+//	plausibleScaleMin = 0.4
+//	plausibleScaleMax = 2.5
+//
+// and ExecContext.templateScale (actions.go:1301 — the function run.go's
+// scale path calls) rejects any factor outside it as a PERMANENT script error
+// (errPermanentMatch: every frame computes the same wrong factor, so the poll
+// loop fails fast rather than retrying). That refusal — not the wider matcher
+// band above — is what ViewPin.engine_scale_in_band means (§4.3: "false => the
+// engine WILL refuse (actions.go:1291)"), so it is the band the field is
+// computed against. The two bands are NESTED (0.25..4.0 ⊃ 0.4..2.5), which is
+// why the pin-time 400 (checkBand) and this flag can disagree: a factor of
+// 0.372 is pinnable and engine-refusable, and the ledger says so with
+// checks.scaleRefOutOfBand (warn) while scaleRefUnmatchable stays quiet.
+const (
+	plausibleScaleMin = 0.4
+	plausibleScaleMax = 2.5
+)
+
 // Fit values (§4.2). The zero value / empty string means engine_scale.
 const (
 	FitEngineScale  = "engine_scale"

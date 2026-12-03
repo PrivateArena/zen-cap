@@ -314,3 +314,59 @@ func TestViewImageNamingAndEventsSince(t *testing.T) {
 		t.Errorf("board size fields: %+v", v)
 	}
 }
+
+// ---- EngineScaleInBand = THE ENGINE'S REFUSAL BAND (defect 3) ----
+
+// TestViewEngineScaleInBandIsTheEngineRefusalBand pins the meaning §4.3 gives
+// the field: "false => the engine WILL refuse (actions.go:1291)". That is the
+// STEP-LEVEL plausibleScale band 0.4..2.5 (pkg/automation/actions.go:1291-1292,
+// applied by templateScale at :1301), NOT the matcher's outer
+// 1/maxScaleFactor..maxScaleFactor = 0.25..4.0 (pkg/automation/finder.go:189)
+// which board/pin.go's checkBand already refuses at pin time — computed
+// against that band the field could never say false for a pin that exists.
+func TestViewEngineScaleInBandIsTheEngineRefusalBand(t *testing.T) {
+	const captureW = 372
+	cases := []struct {
+		name        string
+		scaleRefW   int
+		wantF       float64
+		wantInBand  bool
+		wantPinFail bool // the PIN-TIME (0.25..4.0) refusal, a different band
+	}{
+		// README §6's example: scale_ref_w 1000 against a 372 px capture.
+		{"f=0.372 (scale_ref_w 1000): engine refuses, fixture does not", 1000, 0.372, false, false},
+		{"f=0.5 (scale_ref_w 744): inside both bands", 744, 0.5, true, false},
+		// 0.3 is INSIDE the matcher band, so a pin-time refusal is impossible
+		// here — that is the second half of the defect's test clause.
+		{"f=0.3 (scale_ref_w 1240): engine refuses, pin-time cannot", 1240, 0.3, false, false},
+		{"f=3.0 (scale_ref_w 124): above plausibleScaleMax, inside maxScaleFactor", 124, 3.0, false, false},
+		{"f=0.1 (scale_ref_w 3720): outside BOTH bands => the pin itself is refused", 3720, 0.1, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := mustNewPin(t, "p", 112, 20, PinOpts{ScaleRefW: c.scaleRefW, Fit: FitEngineScale})
+			err := p.ResolveRender(captureW)
+			if c.wantPinFail {
+				if err == nil {
+					t.Fatalf("f=%.3f must be refused at PIN time (outside 0.25..4.0, board/pin.go checkBand)", c.wantF)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveRender(%d): %v — f=%.3f is inside the matcher's 0.25..4.0 band, so the fixture must accept it", captureW, c.wantF, err)
+			}
+			b := New(captureW, 800, captureW, Background{})
+			if err := b.Upsert(p); err != nil {
+				t.Fatal(err)
+			}
+			pv := b.View().Pins[0]
+			if pv.EngineScale != c.wantF {
+				t.Errorf("EngineScale = %v, want %v", pv.EngineScale, c.wantF)
+			}
+			if pv.EngineScaleInBand != c.wantInBand {
+				t.Errorf("EngineScaleInBand = %v, want %v for f=%.3f (the engine's band is 0.4..2.5)",
+					pv.EngineScaleInBand, c.wantInBand, c.wantF)
+			}
+		})
+	}
+}

@@ -93,7 +93,7 @@ func schemaSamples() map[string]any {
 		Version:      "0.1.0",
 		Display:      ":99",
 		WinID:        "0x3a00001",
-		HTTP:         "127.0.0.1:4445",
+		HTTP:         "127.0.0.1:4446",
 		PID:          4242,
 		UptimeMS:     5120,
 		Seq:          5,
@@ -138,7 +138,7 @@ func schemaSamples() map[string]any {
 			{Name: "since", In: "query", Type: "uint", Default: "0", Bound: ">= 0"},
 			{Name: "kind", In: "query", Type: "csv", Default: "all kinds", Bound: "press|release|click"},
 		},
-		Example:         `curl -s 'http://127.0.0.1:4445/events/wait?since=4&kind=click&timeout=3s'`,
+		Example:         `curl -s 'http://127.0.0.1:4446/events/wait?since=4&kind=click&timeout=3s'`,
 		ExampleResponse: `{"events":[…],"first_seq":1,"next_seq":5,"dropped":0}`,
 		Errors:          []string{"400", "405", "408", "503", "504"},
 	}

@@ -19,7 +19,7 @@
         "default": "all kinds"
       }
     ],
-    "example": "curl -s 'http://127.0.0.1:4445/events/wait?since=4\u0026kind=click\u0026timeout=3s'",
+    "example": "curl -s 'http://127.0.0.1:4446/events/wait?since=4\u0026kind=click\u0026timeout=3s'",
     "example_response": "{\"events\":[…],\"first_seq\":1,\"next_seq\":5,\"dropped\":0}",
     "errors": [
       "400",
@@ -242,7 +242,7 @@
     "version": "0.1.0",
     "display": ":99",
     "win_id": "0x3a00001",
-    "http": "127.0.0.1:4445",
+    "http": "127.0.0.1:4446",
     "pid": 4242,
     "uptime_ms": 5120,
     "seq": 5,

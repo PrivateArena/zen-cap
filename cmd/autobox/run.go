@@ -205,10 +205,13 @@ func buildScene(cfg Config) (*scene, error) {
 		}
 		pin, err := board.NewPin(p.ID, pi, opts)
 		if err != nil {
-			return nil, fmt.Errorf("autobox: pin %q: %w", p.ID, err)
+			// board.NewPin's errors already carry `pin "id":` — prefixing it
+			// again doubled it (defect 6).
+			return nil, fmt.Errorf("autobox: %w", err)
 		}
 		if err := pin.ResolveRender(captureW); err != nil {
-			return nil, fmt.Errorf("autobox: pin %q: %w", p.ID, err)
+			// Same: ResolveRender names the pin.
+			return nil, fmt.Errorf("autobox: %w", err)
 		}
 		if err := b.Upsert(pin); err != nil {
 			return nil, fmt.Errorf("autobox: pin %q: %w", p.ID, err)

@@ -6,6 +6,7 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"net/http"
@@ -143,6 +144,14 @@ func parseRectParam(str string) (image.Rectangle, error) {
 // handleCompare is /board.png vs /truth.png over ?rect= or ?zone=id, the
 // whole client area by default. Both sides are read INSIDE one Peek, so the
 // answer is a consistent pair (FM2's gate test relies on this).
+//
+// THE COMPARISON SPACE (README §8.14): ?rect= and ?zone= name CLIENT rects
+// (the space GET /board.png lives in), while Presenter.Readback answers with
+// a LOCALLY bounded image — bounds (0,0,dx,dy), xwindow/readback.go:30. The
+// two are therefore aligned TOP-LEFT to TOP-LEFT (compare takes a rect per
+// image), the rect reported back is ALWAYS the client rect that was really
+// compared, and a rect with no pixel inside the client area is a 400 — never
+// a vacuous `{"identical":true,"rect":[0,0,0,0]}`.
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	if e := s.readyErr(); e != nil {
 		s.fail(w, r, e)
@@ -176,16 +185,24 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		} else if r2.Empty() {
 			r2 = client // whole client area by default
 		}
+		asked := r2
 		r2 = r2.Intersect(client)
 		if r2.Empty() {
 			return newAPIError(http.StatusBadRequest, "bad_request",
-				"rect %v shares no pixel with the client area %v (bound: inside 0,0..%dx%d)", r2, client, c.B.W, c.B.H)
+				"rect %d,%d,%d,%d shares no pixel with the client area 0,0,%d,%d (bound: a rect must start inside 0,0..%dx%d)",
+				asked.Min.X, asked.Min.Y, asked.Dx(), asked.Dy(), client.Dx(), client.Dy(), c.B.W, c.B.H)
 		}
 		truth, err := c.P.Readback(r2)
 		if err != nil {
 			return err
 		}
-		out = compare(c.Content, truth, r2)
+		// The readback must cover EXACTLY the pixels we asked for, or the two
+		// spaces cannot be aligned and the answer would be a lie (a silently
+		// clipped readback is the §8.14 failure in a different costume).
+		if lb := truth.Bounds(); lb.Dx() != r2.Dx() || lb.Dy() != r2.Dy() {
+			return fmt.Errorf("Readback(%v) answered a %dx%d image: the two comparison spaces cannot be aligned", r2, lb.Dx(), lb.Dy())
+		}
+		out = compare(c.Content, r2, truth, truth.Bounds())
 		if !r2.Eq(want) && !want.Empty() {
 			out.Note = "rect clamped to the client area"
 		}
@@ -216,18 +233,39 @@ func zoneRectByName(c *sandbox.Ctx, id string) (image.Rectangle, error) {
 		"zone %q does not exist on any pin (known zones: %s)", id, strings.Join(known, ", "))
 }
 
-// compare diffs two RGBA buffers over r (all four channels; the alpha plane
-// of a presented window is constant, but comparing it keeps the function
-// honest for any pair). r is intersected with both bounds.
-func compare(a, b *image.RGBA, r image.Rectangle) Compare {
-	r = r.Intersect(a.Bounds()).Intersect(b.Bounds())
+// compare diffs two RGBA buffers over the SAME window of pixels, expressed
+// once per image: `ar` in a's coordinate space (CLIENT px for the composited
+// content buffer) and `br` in b's (the LOCAL 0,0-based bounds a Readback
+// returns). They are aligned top-left to top-left, so a rect that does not
+// start at (0,0) compares dx*dy pixels instead of the empty intersection
+// §8.14 measured. All four channels are visited (the alpha plane of a
+// presented window is constant, but comparing it keeps the function honest
+// for any pair); a pixel is counted ONCE however many channels differ.
+//
+// Signature note vs plan §5 row 26 (`compare(a, b *image.RGBA, r
+// image.Rectangle)`): one rect cannot address both spaces, which IS defect
+// §8.14; the second rect is the fix. `ar` is the authority for the reported
+// rect and for the pixel count.
+func compare(a *image.RGBA, ar image.Rectangle, b *image.RGBA, br image.Rectangle) Compare {
+	ar = ar.Intersect(a.Bounds())
+	br = br.Intersect(b.Bounds())
+	// Never index past either image: compare the overlapping footprint, which
+	// is the smaller of the two rects (they are the same window of pixels, so
+	// a difference here is a caller bug, not a normal case).
+	w, h := min(ar.Dx(), br.Dx()), min(ar.Dy(), br.Dy())
+	if w < 0 {
+		w = 0
+	}
+	if h < 0 {
+		h = 0
+	}
 	maxDiff, diffPx := 0, 0
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		for x := r.Min.X; x < r.Max.X; x++ {
-			pa := a.PixOffset(x, y)
-			ib := b.PixOffset(x, y)
+	for dy := 0; dy < h; dy++ {
+		for dx := 0; dx < w; dx++ {
+			pa := a.PixOffset(ar.Min.X+dx, ar.Min.Y+dy)
+			pb := b.PixOffset(br.Min.X+dx, br.Min.Y+dy)
 			for k := 0; k < 4; k++ {
-				d := int(a.Pix[pa+k]) - int(b.Pix[ib+k])
+				d := int(a.Pix[pa+k]) - int(b.Pix[pb+k])
 				if d < 0 {
 					d = -d
 				}
@@ -250,6 +288,6 @@ func compare(a, b *image.RGBA, r image.Rectangle) Compare {
 		Identical:      maxDiff == 0,
 		MaxChannelDiff: maxDiff,
 		DiffPixels:     diffPx,
-		Rect:           []int{r.Min.X, r.Min.Y, r.Dx(), r.Dy()},
+		Rect:           []int{ar.Min.X, ar.Min.Y, w, h},
 	}
 }

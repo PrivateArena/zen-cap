@@ -133,12 +133,45 @@ wait_for() { # wait_for <seconds> <description> <test-cmd...>
     return 0
 }
 
-spawn() { # spawn <name> <cmd...> — detached, fds closed, pid recorded (lab.sh:88-94)
-    local name="$1"; shift
-    setsid nohup "$@" </dev/null >"$OUT/$name.log" 2>&1 &
+# spawn_clean <logfile> <cmd...> — detach a long-lived child AND close every
+# descriptor it inherited above 0/1/2.
+#
+# WHY (cmd/autobox/HANG_ISSUES.md): `setsid nohup cmd </dev/null >log 2>&1 &`
+# redirects the three standard fds but INHERITS ALL THE OTHERS. Started from an
+# agent / IDE shell, the board therefore keeps that shell's private descriptors
+# open — measured on this box with `ls -l /proc/<pid>/fd` while the board ran:
+# it held the caller's fd 32 (a socket), an inotify fd, an eventpoll and a dozen
+# open log files. Whoever waits for EOF on that socket waits FOREVER, so
+# `./box.sh up` looks hung minutes after it printed its last line (the same
+# hazard on `service` and `xvfb.sh up`). Closing the inherited set in the child
+# is what makes the verb return when its own work is done.
+#
+# The fd list comes from /proc/self/fd: this box's `ulimit -n` is 2097152, so a
+# `for fd in 3..$(ulimit -n)` loop is not an option.
+spawn_clean() {
+    local log="$1"; shift
+    setsid nohup bash -c '
+        for fd in $(ls /proc/self/fd 2>/dev/null); do
+            case "$fd" in (*[!0-9]*|"") continue ;; esac
+            [ "$fd" -gt 2 ] && eval "exec $fd>&-" 2>/dev/null
+        done
+        exec "$@"
+    ' _ "$@" </dev/null >>"$log" 2>&1 &
+}
+
+# spawn_detached <name> <logfile> <cmd...> — spawn_clean plus the pid record
+# (the caller sets the cwd, because the board resolves spec-relative paths).
+spawn_detached() {
+    local name="$1" log="$2"; shift 2
+    spawn_clean "$log" "$@"
     local pid=$!
     echo "$pid $name" >>"$PIDS"
-    say "started $name (pid $pid) -> out/$name.log"
+}
+
+spawn() { # spawn <name> <cmd...> — detached, fds closed, pid recorded (lab.sh:88-94)
+    local name="$1"; shift
+    spawn_detached "$name" "$OUT/$name.log" "$@"
+    say "started $name (pid $!) -> out/$name.log"
 }
 
 alive() { # still-running recorded children as "pid name"
@@ -277,15 +310,19 @@ up() {
         BOX_DISPLAY="$BOX_DISPLAY" BOX_RES="$BOX_RES" "$HERE/xvfb.sh" up
     fi
 
-    # The board itself. cwd = cmd/autobox so the spec-relative out/ paths land here.
+    # The board itself. cwd = cmd/autobox so the spec-relative out/ paths land
+    # here. spawn_detached = setsid + nohup + EVERY inherited fd closed, so a
+    # board started from an agent shell cannot hold that shell's stdout open
+    # (HANG_ISSUES.md: that is what made `box.sh up` look hung forever).
     say "starting the board: -spec $BOX_SPEC_RESOLVED"
-    ( cd "$HERE" && setsid nohup "$OUT/autobox" \
+    : >"$OUT/autobox.log"    # append in spawn_clean; truncate once per up
+    ( cd "$HERE" && spawn_detached autobox "$OUT/autobox.log" \
+        "$OUT/autobox" \
         -spec "$BOX_SPEC_RESOLVED" \
         -display "$BOX_DISPLAY" \
         -http "127.0.0.1:${BOX_API_PORT}" \
         -ready-file out/ready.json \
-        -report out/last_event.txt \
-        </dev/null >"$OUT/autobox.log" 2>&1 & echo "$! autobox" >>"$PIDS" )
+        -report out/last_event.txt )
     if ! wait_for "${BOX_READY_TIMEOUT:-20}" "READY on stdout (out/autobox.log)" grep -q '^READY' "$OUT/autobox.log"; then
         echo "--- last lines of out/autobox.log ---" >&2
         tail -8 "$OUT/autobox.log" >&2 || true
@@ -411,8 +448,7 @@ PY
     # env DISPLAY=... beats the exported one so the :99 pin survives whatever the
     # calling shell inherited (AGENTS.md: an IDE shell carries DISPLAY=:0).
     ( cd "$OUT" && LD_LIBRARY_PATH="$REPO_DIR/ffmpeg8/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        setsid nohup env "DISPLAY=$BOX_DISPLAY" "$OUT/zen-cap" service \
-        </dev/null >"$OUT/service.log" 2>&1 & echo "$! zen-cap" >>"$PIDS" )
+        spawn_detached zen-cap "$OUT/service.log" env "DISPLAY=$BOX_DISPLAY" "$OUT/zen-cap" service )
     if ! wait_for "${BOX_SERVICE_TIMEOUT:-30}" "private zen-cap API on $BOX_ZENCAP_API" service_ready_check_for_wait; then
         echo "--- last lines of out/service.log ---" >&2
         tail -8 "$OUT/service.log" >&2 || true

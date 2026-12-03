@@ -145,9 +145,9 @@ func (f *fakePresenter) LiveGeometry() (board.Geometry, error) {
 	return f.geo, nil
 }
 
-func (f *fakePresenter) Pointer() (image.Point, bool, error) {
+func (f *fakePresenter) Pointer() (board.PointerState, error) {
 	f.record("pointer")
-	return image.Point{}, false, nil
+	return board.PointerState{}, nil
 }
 
 func (f *fakePresenter) Focus() (uint32, byte, error) {

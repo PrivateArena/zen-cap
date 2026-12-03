@@ -359,6 +359,64 @@ func TestFocusNotOurs(t *testing.T) {
 	mustQuiet(t, Run(in2), "focusNotOurs")
 }
 
+// TestFocusNotOursMessageNamesTheFocusConstants (defect 4) table-tests the
+// WORDING, because the old message quoted the two constants the wrong way
+// round: xgb defines InputFocusNone = 0 and InputFocusPointerRoot = 1
+// (xgb@v1.3.0/xproto/xproto.go:3227-3228, verified against the module cache),
+// and a session with no WM reports focus_win = 1 — so "0x00000000 means
+// XPointerRoot" told the reader to look for the wrong number.
+func TestFocusNotOursMessageNamesTheFocusConstants(t *testing.T) {
+	_, in := healthy(t)
+	cases := []struct {
+		name     string
+		focusWin uint32
+		want     []string // must appear in Msg
+		deny     []string // must NOT appear in Msg
+	}{
+		{
+			name:     "1 is PointerRoot (the no-WM case)",
+			focusWin: 0x1,
+			want:     []string{"0x00000001", "InputFocusPointerRoot", "pointer"},
+			deny:     []string{"0x00000000 means"},
+		},
+		{
+			name:     "0 is InputFocusNone, not PointerRoot",
+			focusWin: 0x0,
+			want:     []string{"0x00000000", "InputFocusNone"},
+			deny:     []string{"XPointerRoot/XNone", "0x00000000 means XPointerRoot"},
+		},
+		{
+			name:     "a real window id is quoted as a hex id",
+			focusWin: 0x0200000b,
+			want:     []string{"0x0200000b"},
+			deny:     []string{"InputFocusNone", "InputFocusPointerRoot", "InputFocusParent", "InputFocusFollowKeyboard"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in.FocusWin = c.focusWin
+			got := mustFire(t, Run(in), "focusNotOurs")
+			for _, s := range c.want {
+				if !contains(got.Msg, s) {
+					t.Errorf("Msg must quote %q: %s", s, got.Msg)
+				}
+			}
+			for _, s := range c.deny {
+				if contains(got.Msg, s) {
+					t.Errorf("Msg must not contain %q (the reversed-constants wording): %s", s, got.Msg)
+				}
+			}
+			// The operational consequence must be in the hint, not just the msg.
+			for _, s := range []string{"click", "type"} {
+				if !contains(got.Hint, s) && !contains(got.Msg, s) {
+					t.Errorf("the fix must say what to do about it (%q missing from both Msg and Hint): %s / %s", s, got.Msg, got.Hint)
+				}
+			}
+			t.Logf("msg: %s\nhint: %s", got.Msg, got.Hint)
+		})
+	}
+}
+
 func TestEventsOverflow(t *testing.T) {
 	_, in := healthy(t)
 	mustQuiet(t, Run(in), "eventsOverflow")

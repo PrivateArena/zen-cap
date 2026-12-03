@@ -530,7 +530,7 @@ func TestHealthCounters(t *testing.T) {
 	e.waitEvents(t, "click", 1)
 	var h Health
 	e.mustStatus2(http.MethodGet, "/health", nil, http.StatusOK, &h)
-	if !h.Ready || h.PID <= 0 || h.Version != "test" || h.HTTP != "127.0.0.1:4445" {
+	if !h.Ready || h.PID <= 0 || h.Version != "test" || h.HTTP != "127.0.0.1:4446" {
 		t.Errorf("health basics: %+v", h)
 	}
 	if h.Pins.Count != 1 {
@@ -732,7 +732,7 @@ func TestActionsCompleteness(t *testing.T) {
 		if d.Summary == "" {
 			t.Errorf("%s: empty summary", where)
 		}
-		if d.Example == "" || !strings.Contains(d.Example, "127.0.0.1:4445") {
+		if d.Example == "" || !strings.Contains(d.Example, "127.0.0.1:4446") {
 			t.Errorf("%s: example %q is not a concrete request", where, d.Example)
 		}
 		if d.ExampleResponse == "" {

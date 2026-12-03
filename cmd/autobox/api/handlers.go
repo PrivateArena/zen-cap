@@ -425,7 +425,10 @@ func (s *Server) handlePostBoard(w http.ResponseWriter, r *http.Request) {
 		c.B.Pins = nil
 		for _, p := range pins {
 			if err := p.ResolveRender(c.B.CaptureW); err != nil {
-				return newAPIError(http.StatusBadRequest, "bad_request", "pin %q: %v", p.ID, err)
+				// NO `pin %q:` prefix here: every error ResolveRender can
+				// return already names the pin (board/pin.go), and re-adding it
+				// produced the doubled `pin "b2": pin "b2": scale 0.2 …`.
+				return newAPIError(http.StatusBadRequest, "bad_request", "%v", err)
 			}
 			if err := c.B.Upsert(p); err != nil {
 				return err
@@ -530,7 +533,9 @@ func (s *Server) handlePostPin(w http.ResponseWriter, r *http.Request) {
 				"board would hold %d pins, over Limits.MaxPins (%d, flag -max-pins)", len(c.B.Pins)+1, s.lim.MaxPins)
 		}
 		if err := pin.ResolveRender(c.B.CaptureW); err != nil {
-			return newAPIError(http.StatusBadRequest, "bad_request", "pin %q: %v", sp.ID, err)
+			// See the POST /board note: the board error already names the pin,
+			// so prefixing it again doubled the `pin "id":`.
+			return newAPIError(http.StatusBadRequest, "bad_request", "%v", err)
 		}
 		// Mark the space the pin USED to occupy (a moved/replaced pin must
 		// not leave ghosts) and the space it now occupies.
@@ -1035,14 +1040,18 @@ func (s *Server) handlePointer(w http.ResponseWriter, r *http.Request) {
 	}
 	var out PointerReply
 	err := s.sb.Peek(r.Context(), "pointer", func(c *sandbox.Ctx) error {
-		root, inWin, err := c.P.Pointer()
+		st, err := c.P.Pointer()
 		if err != nil {
 			return err
 		}
+		// The client point is the PRESENTER's TranslateCoordinates answer, not
+		// root minus a cached origin (§3: a client coordinate is a translated
+		// root coordinate, and the two round-trips would otherwise be free to
+		// disagree about where the window is).
 		out = PointerReply{
-			Root:     pointToInts(root),
-			Client:   pointToInts(image.Point{X: root.X - c.Geo.Client.X, Y: root.Y - c.Geo.Client.Y}),
-			InWindow: inWin,
+			Root:     pointToInts(st.Root),
+			Client:   pointToInts(st.Client),
+			InWindow: st.InWindow,
 		}
 		return nil
 	})

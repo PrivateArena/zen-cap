@@ -105,7 +105,7 @@ type ViewInput struct {
 	V           *board.View // CheckInput.View (deep-copied scene, geometry-stamped)
 	Dups        []uint32    // same-class InputOutput windows besides ours
 	Obscured    []uint32    // windows stacked above us (QueryTree order)
-	FocusWin    uint32      // XGetInputFocus focus (0 == XPointerRoot)
+	FocusWin    uint32      // XGetInputFocus focus (1 == xproto.InputFocusPointerRoot, 0 == InputFocusNone)
 	OurWin      uint32      // CheckInput.OurWin
 	Overlay     bool        // CheckInput.OverlayOn
 	RingDropped uint64      // CheckInput.Ring.Dropped (FirstSeq is V.EventsSince)
@@ -757,18 +757,33 @@ func checkObscuredAbove(f facts) []Check {
 }
 
 // checkFocusNotOurs (warn, FM23) — without a WM keys follow focus, and
-// pkg/target/x11.go only ASKS the WM to focus us. FocusWin 0 is XPointerRoot
-// / XNone — a genuine "not ours", not a missing query (an adapter whose
-// Focus() call failed must pass OurWin, i.e. no opinion, not 0).
+// pkg/target/x11.go only ASKS the WM to focus us. xgb defines
+// InputFocusNone = 0 and InputFocusPointerRoot = 1
+// (xgb@v1.3.0/xproto/xproto.go:3227-3228 — verified), and a session with no
+// WM reports focus_win = 1 (PointerRoot), NOT 0; the previous wording had the
+// two constants the wrong way round. An adapter whose Focus() call failed must
+// pass OurWin 0, i.e. no opinion, not a focus of 0.
 func checkFocusNotOurs(f facts) []Check {
 	if f.ourWin == 0 || f.focusWin == f.ourWin {
 		return nil
 	}
+	meaning := ""
+	switch f.focusWin {
+	case 0:
+		meaning = " = xproto.InputFocusNone, i.e. NO window has the focus at all"
+	case 1:
+		meaning = " = xproto.InputFocusPointerRoot: with no WM the input focus follows the POINTER, so keys go to whatever window the pointer is over right now"
+	case 2:
+		meaning = " = xproto.InputFocusParent"
+	case 3:
+		meaning = " = xproto.InputFocusFollowKeyboard"
+	}
 	return []Check{{
 		ID:    "focusNotOurs",
 		Level: LevelWarn,
-		Msg:   fmt.Sprintf("input focus is 0x%08x, not our window 0x%08x — a `type` step can report ok and deliver nothing here (0x00000000 means XPointerRoot/XNone)", f.focusWin, f.ourWin),
-		Hint:  "click inside the board before typing (FM23: no-WM focus follows the pointer; pkg/target/x11.go:323-328 only asks the WM) and prove the keys landed with GET /events?kind=key",
+		Msg: fmt.Sprintf("input focus is 0x%08x%s, not our window 0x%08x — a `type` step can report ok and deliver nothing here",
+			f.focusWin, meaning, f.ourWin),
+		Hint: "click inside the board (or raise it) immediately before the `type` step: under PointerRoot a key press goes to the window under the pointer, so the click that positions the pointer IS the focus request (FM23: pkg/target/x11.go:323-328 only asks the WM, and on `:99` there is none); prove the keys landed with GET /events?kind=key",
 	}}
 }
 

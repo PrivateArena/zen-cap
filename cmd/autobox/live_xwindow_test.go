@@ -399,7 +399,7 @@ func TestLiveReadbackRectOffset(t *testing.T) {
 	// Pointer/Focus surfaces answer on a WM-less Xvfb (values are not
 	// asserted — other tests may have left the pointer where they left it;
 	// the LIVENESS of the round-trip is the assertion here).
-	if _, _, err := w.Pointer(); err != nil {
+	if _, err := w.Pointer(); err != nil {
 		t.Fatalf("Pointer: %v", err)
 	}
 	if _, _, err := w.Focus(); err != nil {
@@ -947,4 +947,87 @@ func idsHex(ids []uint32) []string {
 		out[i] = fmt.Sprintf("0x%x", id)
 	}
 	return out
+}
+
+// ---------------------------------------------------------------- defect 2: Pointer
+
+// TestLivePointerInWindow measures GET /pointer's two facts against the real
+// server (README §8.1): membership, and the client point.
+//
+// BEFORE (measured on :99 with a childless 300×200 window and the pointer
+// warped to root (50,60), i.e. dead inside it):
+//
+//	QueryPointer → same_screen=true child=0x0 root=(50,60)
+//	Pointer()    → in_window=false        // xwindow/readback.go:63's
+//	                                        // `SameScreen && Child != 0`
+//
+// Child names the inferior under the pointer RELATIVE TO the queried window,
+// so a board with no child windows can never have it set. Membership is now
+// containment of the pointer's root point in the client rect, and the client
+// point is a TranslateCoordinates of that root point.
+func TestLivePointerInWindow(t *testing.T) {
+	display := ensureScratchDisplay(t)
+	const ww, wh = 300, 200
+	w := newTestWindow(t, display, xwindow.Config{W: ww, H: wh, X: 120, Y: 60})
+	c := testConn(t, display)
+
+	// Where the server actually put the client area (exact under no WM, but
+	// the test reads it rather than assuming it).
+	geo, err := w.LiveGeometry()
+	if err != nil {
+		t.Fatalf("LiveGeometry: %v", err)
+	}
+	ox, oy := geo.Client.X, geo.Client.Y
+	t.Logf("client rect is %v", geo.Client)
+
+	cases := []struct {
+		name       string
+		root       image.Point // where XTEST warps the pointer (ROOT px)
+		wantClient image.Point // TranslateCoordinates(root→win)
+		wantInside bool
+	}{
+		{"1 px inside the top-left corner", image.Pt(ox, oy), image.Pt(0, 0), true},
+		{"middle of the board", image.Pt(ox+ww/2, oy+wh/2), image.Pt(ww/2, wh/2), true},
+		{"last inside pixel (bottom-right)", image.Pt(ox+ww-1, oy+wh-1), image.Pt(ww-1, wh-1), true},
+		{"one px past the right edge", image.Pt(ox+ww, oy+wh/2), image.Pt(ww, wh/2), false},
+		{"one px above the top edge", image.Pt(ox+ww/2, oy-1), image.Pt(ww/2, -1), false},
+		{"far corner of the screen", image.Pt(1200, 790), image.Pt(1200-ox, 790-oy), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			xtestMotion(t, c, tc.root.X, tc.root.Y)
+			// The round-trip that makes the warp visible to the next request
+			// on THIS connection (XTEST events are processed in queue order).
+			if _, err := xproto.QueryPointer(c, xproto.Window(w.ID())).Reply(); err != nil {
+				t.Fatalf("QueryPointer: %v", err)
+			}
+			st, err := w.Pointer()
+			if err != nil {
+				t.Fatalf("Pointer: %v", err)
+			}
+			if st.Root != tc.root {
+				t.Errorf("root = %v, want %v (the point XTEST warped to)", st.Root, tc.root)
+			}
+			if st.Client != tc.wantClient {
+				t.Errorf("client = %v, want %v (TranslateCoordinates of the root point)", st.Client, tc.wantClient)
+			}
+			if st.InWindow != tc.wantInside {
+				t.Errorf("in_window = %v, want %v for root %v / client %v in a %dx%d client at (%d,%d)",
+					st.InWindow, tc.wantInside, st.Root, st.Client, ww, wh, ox, oy)
+			}
+			// The retired formula, for the record: on a childless window it
+			// answers false for every INSIDE case.
+			q, err := xproto.QueryPointer(c, xproto.Window(w.ID())).Reply()
+			if err != nil {
+				t.Fatalf("QueryPointer (old formula): %v", err)
+			}
+			old := q.SameScreen && q.Child != 0
+			if old != tc.wantInside {
+				t.Logf("old formula (SameScreen && Child != 0) = %v, new containment = %v (child=0x%x)", old, st.InWindow, uint32(q.Child))
+			}
+			if tc.wantInside && q.Child == 0 {
+				t.Logf("measured: child=0x0 while the pointer is INSIDE at root %v — Child is not a membership flag", tc.root)
+			}
+		})
+	}
 }
