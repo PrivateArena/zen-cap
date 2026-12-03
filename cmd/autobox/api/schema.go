@@ -66,12 +66,15 @@ type ViewZone struct {
 }
 
 // EventsResponse is the shape of GET /events and the 200 of GET /events/wait
-// (§4.3): {"events":[...],"first_seq":F,"next_seq":N,"dropped":D}.
+// (§4.3): {"events":[...],"first_seq":F,"next_seq":N,"dropped":D,
+// "cleared_through_seq":C}. dropped counts RING EVICTIONS only; a soft clear
+// (DELETE /events / POST /reset) is expressed by cleared_through_seq.
 type EventsResponse struct {
-	Events   []Event `json:"events"`
-	FirstSeq uint64  `json:"first_seq"`
-	NextSeq  uint64  `json:"next_seq"`
-	Dropped  uint64  `json:"dropped"`
+	Events            []Event `json:"events"`
+	FirstSeq          uint64  `json:"first_seq"`
+	NextSeq           uint64  `json:"next_seq"`
+	Dropped           uint64  `json:"dropped"`
+	ClearedThroughSeq uint64  `json:"cleared_through_seq"`
 }
 
 // HealthEvents wraps board.RingStat (ONE definition rule — the ring owns
@@ -82,8 +85,9 @@ type EventsResponse struct {
 // resetEventCursor) the VISIBLE count is the honest one.
 type HealthEvents struct {
 	board.RingStat
-	Count        int     `json:"count"` // events still visible to GET /events
-	RingUsagePct float64 `json:"ring_usage_pct"`
+	Count             int     `json:"count"` // events still visible to GET /events
+	ClearedThroughSeq uint64  `json:"cleared_through_seq"`
+	RingUsagePct      float64 `json:"ring_usage_pct"`
 }
 
 // CountStat is the `pins` object of Health. §4.3 names the type but not its

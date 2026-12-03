@@ -17,6 +17,20 @@ type routeDef struct {
 	h       http.HandlerFunc
 }
 
+// healthActionDoc is the GET /health catalog entry. Package-level because
+// the GET /actions example response embeds THE SAME doc (the only way the
+// nested params/errors of the example cannot drift from the real entry).
+var healthActionDoc = ActionDoc{
+	Method:  "GET",
+	Path:    "/health",
+	Summary: "liveness, ready flag, counters, held_buttons, self-check ledger. Exempt from the not_ready gate.",
+	Params:  nil,
+	Example: `curl -s http://127.0.0.1:4446/health`,
+	// ExampleResponse is generated from the exampleHealthJSON fixture.
+	ExampleResponse: exampleHealthJSON,
+	Errors:          []string{"405", "504"},
+}
+
 func (s *Server) routes() []routeDef {
 	return []routeDef{
 		{"GET /actions", "none", ActionDoc{
@@ -25,27 +39,19 @@ func (s *Server) routes() []routeDef {
 			Summary:         "self-describing catalog: every route, every param with its bound and default, a concrete example request and response, and the exact error codes (mirrors GET /automation/actions)",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4446/actions`,
-			ExampleResponse: `{"status":"success","count":23,"actions":[{"method":"GET","path":"/health","summary":"liveness, ready flag, counters, held_buttons, self-check ledger","params":[],"example":"curl -s http://127.0.0.1:4446/health","errors":["405"]}]}`,
+			ExampleResponse: exampleActionsResponseJSON(healthActionDoc), // the FIRST of 23 docs; truncated on purpose
 			Errors:          []string{"405"},
 		}, s.handleActions},
 
-		{"GET /health", "Peek", ActionDoc{
-			Method:          "GET",
-			Path:            "/health",
-			Summary:         "liveness, ready flag, counters, held_buttons, self-check ledger. Exempt from the not_ready gate.",
-			Params:          nil,
-			Example:         `curl -s http://127.0.0.1:4446/health`,
-			ExampleResponse: `{"status":"ok","ready":true,"version":"0.1.0","display":":99","win_id":"0x3a00001","http":"127.0.0.1:4446","pid":4242,"uptime_ms":5120,"seq":4,"events":{"count":4,"cap":4096,"first_seq":0,"dropped":0,"ring_usage_pct":0.1},"pins":{"count":2},"modifier_key_events":2,"held_buttons":[],"checks":[]}`,
-			Errors:          []string{"405", "504"},
-		}, s.handleHealth},
+		{"GET /health", "Peek", healthActionDoc, s.handleHealth},
 
 		{"GET /geometry", "Peek", ActionDoc{
 			Method:          "GET",
 			Path:            "/geometry",
-			Summary:         "client+frame rect, root size (live), capture_w, map_state, depth/bpp, focus, obscured-above window ids — re-read for THIS request (§2.3), never cached across a Peek",
+			Summary:         "client+frame rect, root size (live), capture_w (the BOARD's number: spec capture.scope/width, stamped by the sandbox, NOT the presenter's client width), map_state, depth/bpp, focus, obscured-above window ids — re-read for THIS request (§2.3), never cached across a Peek",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4446/geometry`,
-			ExampleResponse: `{"win_id":"0x3a00001","client":[0,0,372,800],"frame":[0,0,372,800],"root_size":[0,0,1280,800],"capture_w":372,"map_state":"viewable","depth":24,"bpp":32,"focus_win":0,"focus_is_ours":false,"obscured_above":[]}`,
+			ExampleResponse: exampleGeometryJSON,
 			Errors:          []string{"405", "503", "504"},
 		}, s.handleGeometry},
 
@@ -60,7 +66,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "pins", In: "body", Type: "array", Bound: "len <= Limits.MaxPins (default 64, flag -max-pins)", Description: "same pin shape as POST /pins"},
 			},
 			Example:         `curl -s -XPOST http://127.0.0.1:4446/board -d '{"background":{"mode":"flat","color":"202020"},"pins":[{"id":"plate","image":"autobox://imgs/shopee_plate_372.png","at":[0,40]}]}'`,
-			ExampleResponse: `{"window":{"width":372,"height":800},"background":{"mode":"flat","color":"202020"},"pins":[{"id":"plate","image":"imgs/shopee_plate_372.png","at":[0,40]}]}`,
+			ExampleResponse: postBoardExampleJSON,
 			Errors:          []string{"400", "405", "413", "415", "503", "504"},
 		}, s.handlePostBoard},
 
@@ -70,7 +76,7 @@ func (s *Server) routes() []routeDef {
 			Summary:         "current scene, JSON, the SAME shape POST /board accepts (uploaded pins come back as sha256:<12>; image_b64 is never echoed back)",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4446/board`,
-			ExampleResponse: `{"window":{"width":372,"height":800},"background":{"mode":"flat","color":"202020"},"pins":[{"id":"plate","image":"imgs/shopee_plate_372.png","at":[0,40],"fit":"engine_scale","visible":true,"zones":[{"id":"claim_btn","rect":[61,220,61,11]}]}]}`,
+			ExampleResponse: getBoardExampleJSON,
 			Errors:          []string{"405", "503", "504"},
 		}, s.handleGetBoard},
 
@@ -89,7 +95,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "zones", In: "body", Type: "array", Bound: "len <= Limits.MaxZonesPerPin (default 256); each rect == [x,y,w,h] SOURCE px (4 numbers)"},
 			},
 			Example:         `curl -s -XPOST http://127.0.0.1:4446/pins -d '{"id":"december_crop","image_b64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","at":[0,40],"scale_ref_w":682,"zones":[{"id":"claim_btn","rect":[0,0,1,1]}]}'`,
-			ExampleResponse: `{"id":"december_crop","image":"sha256:1f9a10181d08","image_origin":"http","natural":[1,1],"scale_ref_w":682,"at":[0,40],"render":[0,0],"fit":"engine_scale","render_scale":0.544574780058651,"engine_scale":0.5454545454545454,"at_engine_scale":false,"engine_scale_in_band":true,"visible":true,"client_rect":[0,40,0,0],"clipped":false,"zones":[{"id":"claim_btn","rect_source":[0,0,1,1],"rect_client":[0,40,0,0],"center_client":[0,40],"center_root":[0,40],"area_source_px":1}]}`,
+			ExampleResponse: postPinExampleJSON,
 			Errors:          []string{"400", "405", "413", "415", "503", "504"},
 		}, s.handlePostPin},
 
@@ -101,7 +107,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "id", In: "path", Type: "string", Required: true, Bound: "^[A-Za-z0-9_.:/-]{1,64}$ (Limits.MaxIDLen, flag -max-id-len); must name an existing pin (else 404 listing known ids)", Description: "the same id POST /pins accepted; GET /board lists them"},
 			},
 			Example:         `curl -s http://127.0.0.1:4446/pins/december_crop`,
-			ExampleResponse: `{"id":"december_crop","image":"imgs/save_december_crop.png","image_origin":"spec","natural":[112,20],"scale_ref_w":682,"at":[0,40],"render":[61,11],"fit":"engine_scale","render_scale":0.5446428571428571,"engine_scale":0.5454545454545454,"at_engine_scale":true,"engine_scale_in_band":true,"visible":true,"client_rect":[0,40,61,11],"clipped":false,"zones":[{"id":"claim_btn","rect_source":[61,220,61,11],"rect_client":[33,261,33,6],"center_client":[49,264],"center_root":[49,264],"area_source_px":671}]}`,
+			ExampleResponse: getPinExampleJSON,
 			Errors:          []string{"400", "404", "405", "503", "504"},
 		}, s.handleGetPin},
 
@@ -128,7 +134,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "zone.note", In: "body", Type: "string", Bound: "free text (optional)", Description: "human note shown in hit-test answers"},
 			},
 			Example:         `curl -s -XPOST http://127.0.0.1:4446/zones -d '{"pin_id":"december_crop","zone":{"id":"claim_btn","rect":[61,4,40,11],"note":"the CLAIM glyph"}}'`,
-			ExampleResponse: `{"id":"claim_btn","rect_source":[61,4,40,11],"rect_client":[33,42,21,6],"center_client":[43,45],"center_root":[43,45],"area_source_px":440}`,
+			ExampleResponse: postZonesExampleJSON,
 			Errors:          []string{"400", "404", "405", "413", "503", "504"},
 		}, s.handlePostZone},
 
@@ -141,7 +147,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "visible", In: "body", Type: "bool", Required: true, Bound: "true|false (null rejected)"},
 			},
 			Example:         `curl -s -XPATCH http://127.0.0.1:4446/pins/december_crop -d '{"visible":false}'`,
-			ExampleResponse: `{"id":"december_crop","image":"imgs/save_december_crop.png","image_origin":"spec","natural":[112,20],"scale_ref_w":682,"at":[0,40],"render":[61,11],"fit":"engine_scale","render_scale":0.5446,"engine_scale":0.5455,"at_engine_scale":true,"engine_scale_in_band":true,"visible":false,"client_rect":[0,40,61,11],"clipped":false}`,
+			ExampleResponse: patchPinExampleJSON,
 			Errors:          []string{"400", "404", "405", "503", "504"},
 		}, s.handlePatchPin},
 
@@ -168,16 +174,16 @@ func (s *Server) routes() []routeDef {
 			Errors:          []string{"405"},
 		}, s.handleListImages},
 
-		{"POST /reset", "Peek", ActionDoc{
+		{"POST /reset", "Peek | Do(pins=all)", ActionDoc{
 			Method:  "POST",
 			Path:    "/reset",
-			Summary: "clear events (and pins with ?pins=all); returns cleared_through_seq. NEVER repaints (Peek). seq is process-monotonic and NOT reset",
+			Summary: "clear events (and pins with ?pins=all); returns cleared_through_seq. Events-only is a Peek and NEVER repaints; ?pins=all is a SCENE mutation routed through Do with MarkAll, so the removed pins' pixels are repainted (no ghosts). seq is process-monotonic and NOT reset",
 			Params: []ParamDoc{
 				{Name: "pins", In: "query", Type: "string", Default: "'' (events only)", Bound: `empty | "all"`},
 			},
 			Example:         `curl -s -XPOST 'http://127.0.0.1:4446/reset?pins=all'`,
 			ExampleResponse: `{"cleared_through_seq":4}`,
-			Errors:          []string{"400", "405", "504"},
+			Errors:          []string{"400", "405", "503", "504"},
 		}, s.handleReset},
 
 		{"DELETE /events", "Peek", ActionDoc{
@@ -200,7 +206,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "limit", In: "query", Type: "int", Default: "100", Bound: "1..500"},
 			},
 			Example:         `curl -s 'http://127.0.0.1:4446/events?since=0&kind=click&limit=10'`,
-			ExampleResponse: `{"events":[{"seq":4,"kind":"click","scope":"client","in_window":true,"in_target":true,"moved":false,"dist_px":0,"drag_threshold_px":3,"mono_ms":12345,"client":[186,220],"root":[186,220],"root_from_event":true,"button":"1","held":[],"checks":[]}],"first_seq":0,"next_seq":5,"dropped":0}`,
+			ExampleResponse: exampleEventsResponseJSON,
 			Errors:          []string{"400", "405", "504"},
 		}, s.handleEvents},
 
@@ -210,14 +216,14 @@ func (s *Server) routes() []routeDef {
 			Summary:         "the newest stored event, or 404 code no_events — 'nothing AT ALL this session', distinct from 408 no_event_yet ('nothing yet') and from an evicted seq (§2.1)",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4446/events/last`,
-			ExampleResponse: `{"seq":4,"kind":"click","scope":"client","in_window":true,"in_target":true,"client":[186,220],"root":[186,220],"root_from_event":true,"button":"1","held":[],"checks":[]}`,
+			ExampleResponse: exampleEventsLastJSON,
 			Errors:          []string{"404", "405", "504"},
 		}, s.handleEventsLast},
 
 		{"GET /events/wait", "Peek parked", ActionDoc{
 			Method:  "GET",
 			Path:    "/events/wait",
-			Summary: "block until >= min matching events with seq >= since exist. Wakes on: a matching event, timeout, the client going away, and POST /shutdown. The sequence-cursor read path (§2.1): seq_before=$(GET /health).seq; run the step; wait?since=$seq_before",
+			Summary: "block until >= min matching events with seq >= since exist. Wakes on: a matching event, timeout, the client going away, and POST /shutdown. The sequence-cursor read path (§2.1): seq_before=$(GET /health).seq; run the step; wait?since=$seq_before. On timeout: 408 {\"status\":\"no_event_yet\",\"last_seq\":N,\"waited_ms\":MS}",
 			Params: []ParamDoc{
 				{Name: "since", In: "query", Type: "uint", Default: "0", Bound: ">= 0"},
 				{Name: "kind", In: "query", Type: "csv", Default: "all kinds", Bound: "press|release|click|double_click|drag|scroll|key|unmatched_press|pin_moved|scope_note"},
@@ -225,7 +231,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "timeout", In: "query", Type: "duration", Default: "10s", Bound: "1ms..5m"},
 			},
 			Example:         `curl -s 'http://127.0.0.1:4446/events/wait?since=4&kind=click,drag&min=1&timeout=3s'`,
-			ExampleResponse: `{"events":[{"seq":4,"kind":"click","client":[186,220],"root":[186,220],"in_target":true,"press_hit":{"found":true,"pin":"plate","zone":"claim_btn","center":[184,221],"offset":[2,-1],"distance_px":2}}],"first_seq":0,"next_seq":5,"dropped":0}  (408 on timeout: {"status":"no_event_yet","last_seq":3,"waited_ms":3000})`,
+			ExampleResponse: exampleEventsWaitJSON,
 			Errors:          []string{"400", "405", "408", "503", "504"},
 		}, s.handleEventsWait},
 
@@ -235,7 +241,7 @@ func (s *Server) routes() []routeDef {
 			Summary:         "XQueryPointer: root px, client px (TranslateCoordinates of that root point), in_window (the pointer is over our client area — containment, NOT QueryPointer's child field, which is 0 for a childless board) — the cursor position the next capture may composite in (FM15)",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4446/pointer`,
-			ExampleResponse: `{"root":[186,220],"client":[186,220],"in_window":true}`,
+			ExampleResponse: examplePointerJSON,
 			Errors:          []string{"405", "503", "504"},
 		}, s.handlePointer},
 
@@ -278,7 +284,7 @@ func (s *Server) routes() []routeDef {
 				{Name: "zone", In: "query", Type: "string", Bound: "must name a zone on some pin (else 404 listing known zones)"},
 			},
 			Example:         `curl -s 'http://127.0.0.1:4446/compare?zone=claim_btn'`,
-			ExampleResponse: `{"status":"identical","identical":true,"max_channel_diff":0,"diff_pixels":0,"rect":[33,42,21,6]}`,
+			ExampleResponse: exampleCompareJSON,
 			Errors:          []string{"400", "404", "405", "503", "504"},
 		}, s.handleCompare},
 

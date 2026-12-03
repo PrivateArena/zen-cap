@@ -437,9 +437,23 @@ func (s *Sandbox) Geometry() board.Geometry {
 	return s.geo
 }
 
+// setGeo stores the owner's geometry copy. capture_w is stamped HERE, at
+// the single choke point every refresh passes through (Prime, every Do/Peek
+// via handleReq, every Map/Configure via refreshGeometry): capture_w is a
+// SANDBOX/board property — the spec's capture.scope/width decides it (§4.1)
+// — and the presenter's LiveGeometry can only ever offer its client width
+// as a default (xwindow/readback.go says the same). Overwriting here is why
+// GET /geometry, READY, /health and the checks divide by ONE number: the
+// board's. (Fix for the screen-scoped capture_w lie: a 372-px board with
+// capture.scope=screen,width=1280 used to answer capture_w 372 from
+// /geometry while READY/pins used 1280 — the fixture reproducing its own
+// FM3.)
 func (s *Sandbox) setGeo(g board.Geometry, err error) {
 	s.mu.Lock()
 	if err == nil {
+		if s.board.CaptureW > 0 {
+			g.CaptureW = s.board.CaptureW
+		}
 		s.geo = g
 		s.geoErr = nil
 	} else {

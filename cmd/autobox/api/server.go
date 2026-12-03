@@ -69,12 +69,12 @@ type Server struct {
 	// ring pointer; the gesture machine mirrors held buttons into it). So a
 	// clear hides events with seq < clearedThrough instead of destroying
 	// them, and hides them from EVERY reader (GET /events, /events/last,
-	// /events/wait, /health), folding the hidden count into `dropped` so the
-	// §2.1 distinction "cleared vs never existed vs evicted" stays a real,
-	// reported number.
+	// /events/wait, /health). The clear is reported by its OWN field,
+	// `cleared_through_seq`; it is never folded into `dropped`, which stays
+	// the ring's real eviction count (review 5a: the fold made
+	// `dropped: 5` contradict a quiet eventsOverflow).
 	mu             sync.Mutex
 	clearedThrough uint64 // events with seq < clearedThrough are hidden
-	clearedDropped uint64 // total events hidden by clears (added to ring dropped)
 }
 
 // New builds the Server. l is the spec.Limits every body/param/image cap is

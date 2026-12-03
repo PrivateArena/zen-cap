@@ -74,6 +74,13 @@ func newFake(w, h int) *fakePresenter {
 			MapState: "viewable",
 			Depth:    24,
 			BPP:      32,
+			// CaptureW mirrors what the REAL presenter does (xwindow
+			// LiveGeometry fills it with the CLIENT WIDTH — see
+			// xwindow/readback.go). The fake must lie the same way, or the
+			// api tests cannot reproduce the screen-scope capture_w bug
+			// (review Fix 1): a zero CaptureW used to be rescued by the
+			// handler's dead `if out.CaptureW == 0` substitution.
+			CaptureW: w,
 		},
 	}
 }
@@ -305,30 +312,54 @@ func newEnv(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration) 
 	return newEnvChecker(t, prime, lim, opTimeout, nil)
 }
 
-// newEnvChecker is newEnv with the row-22 Checker wired, so a test can assert
-// the LEDGER a real board would publish (/health.checks). `checker` == nil
-// keeps the default "no checks" behaviour every other test relies on.
-func newEnvChecker(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration, checker func(sandbox.CheckInput) ([]sandbox.CheckView, error)) *testEnv {
+// envOpts parameterises the harness: board size (the /actions examples are
+// documented against the 372x800 default board and TestActionsPinExample—
+// * tests replay them on a board of exactly that size), the event-ring cap
+// (small caps make eviction testable without 4096 clicks) and the row-22
+// Checker.
+type envOpts struct {
+	prime     bool
+	lim       spec.Limits
+	opTimeout time.Duration
+	ringCap   int // 0 => 64 (the harness default, small enough for usage pct)
+	w, h      int // 0 => testW/testH
+	captureW  int // 0 => the board width (window-scope default)
+	checker   func(sandbox.CheckInput) ([]sandbox.CheckView, error)
+}
+
+func newEnvWith(t *testing.T, o envOpts) *testEnv {
 	t.Helper()
-	f := newFake(testW, testH)
-	b := board.New(testW, testH, testW, board.Background{Mode: "flat", Color: color.RGBA{0x20, 0x20, 0x20, 0xff}, Seed: 1})
-	b.Ring = board.NewEventRing(64) // small cap so ring_usage_pct is observable
-	if lim == (spec.Limits{}) {
-		lim = spec.DefaultLimits()
-	} else {
-		lim = lim.WithDefaults()
+	if o.w == 0 {
+		o.w = testW
 	}
-	if opTimeout == 0 {
-		opTimeout = 2 * time.Second
+	if o.h == 0 {
+		o.h = testH
+	}
+	if o.captureW == 0 {
+		o.captureW = o.w
+	}
+	if o.ringCap == 0 {
+		o.ringCap = 64
+	}
+	f := newFake(o.w, o.h)
+	b := board.New(o.w, o.h, o.captureW, board.Background{Mode: "flat", Color: color.RGBA{0x20, 0x20, 0x20, 0xff}, Seed: 1})
+	b.Ring = board.NewEventRing(o.ringCap)
+	if o.lim == (spec.Limits{}) {
+		o.lim = spec.DefaultLimits()
+	} else {
+		o.lim = o.lim.WithDefaults()
+	}
+	if o.opTimeout == 0 {
+		o.opTimeout = 2 * time.Second
 	}
 	out := &safeBuf{}
 	cfg := sandbox.Config{
 		SkipPrime: true,
 		Quiet:     true,
-		RingCap:   64,
-		OpTimeout: opTimeout,
+		RingCap:   o.ringCap,
+		OpTimeout: o.opTimeout,
 		Out:       out,
-		Checker:   checker,
+		Checker:   o.checker,
 	}
 	sb, err := sandbox.New(cfg, b, f)
 	if err != nil {
@@ -343,8 +374,8 @@ func newEnvChecker(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Dur
 		UploadDir:  t.TempDir(),
 		Cancel:     cancel,
 		Log:        slog.New(slog.DiscardHandler),
-	}, lim)
-	if prime {
+	}, o.lim)
+	if o.prime {
 		if err := sb.Prime(); err != nil {
 			t.Fatalf("Prime: %v", err)
 		}
@@ -356,6 +387,13 @@ func newEnvChecker(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Dur
 	env := &testEnv{t: t, fake: f, sb: sb, api: s, srv: srv, out: out, cancel: cancel, runErr: runErr, runReturned: runReturned}
 	t.Cleanup(env.close)
 	return env
+}
+
+// newEnvChecker is newEnv with the row-22 Checker wired, so a test can assert
+// the LEDGER a real board would publish (/health.checks). `checker` == nil
+// keeps the default "no checks" behaviour every other test relies on.
+func newEnvChecker(t *testing.T, prime bool, lim spec.Limits, opTimeout time.Duration, checker func(sandbox.CheckInput) ([]sandbox.CheckView, error)) *testEnv {
+	return newEnvWith(t, envOpts{prime: prime, lim: lim, opTimeout: opTimeout, checker: checker})
 }
 
 func (e *testEnv) close() {

@@ -201,39 +201,48 @@ func colorHex(c color.RGBA) string { return fmt.Sprintf("%02x%02x%02x", c.R, c.G
 
 // ---------------------------------------------------------------- event cursor
 
-func (s *Server) cleared() (uint64, uint64) { // clearedThrough, clearedDropped
+func (s *Server) cleared() uint64 { // clearedThrough
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.clearedThrough, s.clearedDropped
+	return s.clearedThrough
 }
 
-func (s *Server) noteClear(seq, hidden uint64) {
+func (s *Server) noteClear(seq uint64) {
 	s.mu.Lock()
 	s.clearedThrough = seq
-	s.clearedDropped += hidden
 	s.mu.Unlock()
 }
 
-// eventStats is the ring health view every reader shares: stats with the
-// cleared events folded out of count/first_seq and into dropped.
+// eventStats is the ring health view every reader shares. THE BOOKKEEPING
+// RULE (§2.1's three-way answer, review 5a): `dropped` counts REAL evictions
+// ONLY — events the ring itself threw away (RingStat.Dropped). Cleared
+// events (DELETE /events / POST /reset) are expressed by their own field,
+// `cleared_through_seq`, never folded into `dropped`: folding made a ring
+// that cleared 5 events report dropped:5 while checks.eventsOverflow (which
+// reads the ring's own dropped, checks/checks.go) stayed quiet — the two
+// answers contradicted each other on one boot. `first_seq` IS still raised
+// to the clear cursor: it is the floor below which NOTHING is retrievable,
+// whichever reason (evicted or cleared) applies.
 type eventStats struct {
-	visible  int
-	cap      int
-	firstSeq uint64
-	nextSeq  uint64 // == ring seq for the cursor semantics (unused here)
-	dropped  uint64
-	usagePct float64
+	visible        int
+	cap            int
+	firstSeq       uint64
+	nextSeq        uint64 // == ring seq for the cursor semantics (unused here)
+	dropped        uint64 // REAL evictions only
+	clearedThrough uint64 // server clear cursor (0 = never cleared)
+	usagePct       float64
 }
 
 func (s *Server) eventStats(ring *board.EventRing) eventStats {
 	st := ring.Stat()
-	cl, clDropped := s.cleared()
+	cl := s.cleared()
 	vis, _ := ring.Since(cl, nil, 0)
 	out := eventStats{
-		visible:  len(vis),
-		cap:      st.Cap,
-		firstSeq: st.FirstSeq,
-		dropped:  st.Dropped + clDropped,
+		visible:        len(vis),
+		cap:            st.Cap,
+		firstSeq:       st.FirstSeq,
+		dropped:        st.Dropped,
+		clearedThrough: cl,
 	}
 	if cl > out.firstSeq {
 		out.firstSeq = cl
@@ -284,9 +293,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			UptimeMS: time.Since(s.started).Milliseconds(),
 			Seq:      c.B.Seq,
 			Events: HealthEvents{
-				RingStat:     stat,
-				Count:        st.visible,
-				RingUsagePct: st.usagePct,
+				RingStat: stat,
+				Count:    st.visible,
+				// dropped stays the RING's own eviction count (st.dropped
+				// above already refuses to fold clears in); "cleared" is the
+				// separate field below, exactly as GET /events reports it.
+				ClearedThroughSeq: st.clearedThrough,
+				RingUsagePct:      st.usagePct,
 			},
 			Pins: CountStat{Count: len(c.B.Pins)},
 			// §4.5's counted-not-ringed modifiers, from the machine via the
@@ -295,6 +308,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			ModifierKeys: s.sb.ModifierKeyEvents(),
 			HeldButtons:  c.B.Ring.HeldButtons(),
 			Checks:       chk,
+		}
+		if st.clearedThrough > out.Events.FirstSeq {
+			// first_seq is the retrieval floor: cleared below it and evicted
+			// below it both read as "gone" (see eventStats' rule).
+			out.Events.FirstSeq = st.clearedThrough
 		}
 		if deg {
 			out.Status = "degraded"
@@ -305,13 +323,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	// first_seq/dropped in the health events object carry the same cleared
-	// folding GET /events reports.
-	cl, clDropped := s.cleared()
-	if cl > out.Events.FirstSeq {
-		out.Events.FirstSeq = cl
-	}
-	out.Events.Dropped += clDropped
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -322,13 +333,15 @@ func (s *Server) handleGeometry(w http.ResponseWriter, r *http.Request) {
 	}
 	var out Geometry
 	err := s.sb.Peek(r.Context(), "geometry", func(c *sandbox.Ctx) error {
+		// capture_w is the BOARD's number, already stamped into Geo.CaptureW
+		// by the sandbox on every refresh (sandbox.setGeo overwrites the
+		// presenter's client-width default with Board.CaptureW — §4.1: the
+		// spec's capture.scope/width decides, the presenter merely reports).
+		// The old substitution here (`if out.CaptureW == 0`) was dead code for
+		// any real presenter — xwindow always fills the field with the client
+		// width — and it is exactly how a screen-scoped board answered
+		// capture_w 372 while READY said 1280 (FM3, produced by the fixture).
 		out = c.Geo
-		if out.CaptureW == 0 {
-			// The board's CaptureW is the truth the engine divides by; a
-			// presenter that does not fill the field (tests, or a
-			// presenter predating it) must not make the answer lie.
-			out.CaptureW = c.B.CaptureW
-		}
 		return nil
 	})
 	if err != nil {
@@ -385,6 +398,26 @@ func (s *Server) handlePostBoard(w http.ResponseWriter, r *http.Request) {
 	if err := s.decode(w, r, &f); err != nil {
 		s.failWith(w, r, err, http.StatusBadRequest)
 		return
+	}
+	// The catalog documents `window` as omittable ("0 = inherit"): default an
+	// omitted/zero window.width/height to the LIVE client size BEFORE
+	// Validate, which requires both > 0. A SUPPLIED size is not touched here
+	// — the Do closure below still refuses a mismatch against the live size.
+	if f.Window.Width == 0 || f.Window.Height == 0 {
+		var lw, lh int
+		if err := s.sb.Peek(r.Context(), "board.size", func(c *sandbox.Ctx) error {
+			lw, lh = c.B.W, c.B.H
+			return nil
+		}); err != nil {
+			s.failWith(w, r, err, http.StatusInternalServerError)
+			return
+		}
+		if f.Window.Width == 0 {
+			f.Window.Width = lw
+		}
+		if f.Window.Height == 0 {
+			f.Window.Height = lh
+		}
 	}
 	if err := f.Validate(s.lim); err != nil {
 		// MaxPins lands here as 413 (classify); everything else is the
@@ -837,23 +870,41 @@ func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request) {
 
 // ---- reset / events ----
 
-// clearEvents is the body of POST /reset (without pins) and DELETE /events.
-// Barrier: Peek — clearing events NEVER repaints (§4.3's table). With
-// pins=all the pins are dropped from the BOARD but not marked dirty: the
-// plan chose Peek so the screen keeps the old pixels until the next paint;
-// the S13 gate asserts the fake's present count does not move.
+// clearEvents is the body of POST /reset and DELETE /events.
+//
+// Barrier, per the plan's §4.3 table, split by what the call MUTATES:
+//
+//   - events-only (DELETE /events, POST /reset without pins): PEEK — a
+//     cursor move must never repaint (the S13 gate asserts the fake's
+//     present count does not move);
+//   - pins=all: DO with Board.MarkAll — dropping pins is a SCENE mutation,
+//     and a Peek left the artwork on screen while the API had already
+//     forgotten the pins (ghost pixels: /compare stayed `identical:true`
+//     over 400 red px, and DELETE /pins/{id} 404ed — the only way to clear
+//     them was a full POST /board). MarkAll (not the pins' union of client
+//     rects) is the chosen simplest-correct mark: the repaint re-renders the
+//     whole client area from the pin-free board, so no ghost can hide in a
+//     rect we failed to compute, and the scene swap costs one full present
+//     either way (POST /board marks the same way).
+//
+// After pins=all, Ctx.Content equals a freshly composited empty board.
 func (s *Server) clearEvents(w http.ResponseWriter, r *http.Request, dropPins bool) {
 	var seq uint64
-	err := s.sb.Peek(r.Context(), "reset", func(c *sandbox.Ctx) error {
+	clear := func(c *sandbox.Ctx) error {
 		seq = c.B.Seq // the seq the NEXT event will get: everything below it is cleared
 		if dropPins {
 			c.B.Pins = nil
+			c.B.MarkAll() // the vacated artwork must repaint (no ghosts)
 		}
-		cl, _ := s.cleared()
-		vis, _ := c.B.Ring.Since(cl, nil, 0)
-		s.noteClear(seq, uint64(len(vis)))
+		s.noteClear(seq)
 		return nil
-	})
+	}
+	var err error
+	if dropPins {
+		err = s.sb.Do(r.Context(), "reset.pins", clear)
+	} else {
+		err = s.sb.Peek(r.Context(), "reset", clear)
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -901,13 +952,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	var out EventsResponse
 	err = s.sb.Peek(r.Context(), "events", func(c *sandbox.Ctx) error {
-		cl, _ := s.cleared()
+		cl := s.cleared()
 		if cl > since {
 			since = cl // cleared events are gone for EVERY reader
 		}
 		evs, next := c.B.Ring.Since(since, kinds, limit)
 		st := s.eventStats(c.B.Ring)
-		out = EventsResponse{Events: evs, FirstSeq: st.firstSeq, NextSeq: next, Dropped: st.dropped}
+		out = EventsResponse{Events: evs, FirstSeq: st.firstSeq, NextSeq: next, Dropped: st.dropped, ClearedThroughSeq: st.clearedThrough}
 		return nil
 	})
 	if err != nil {
@@ -920,7 +971,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEventsLast(w http.ResponseWriter, r *http.Request) {
 	var ev Event
 	err := s.sb.Peek(r.Context(), "events.last", func(c *sandbox.Ctx) error {
-		cl, _ := s.cleared()
+		cl := s.cleared()
 		e, ok := c.B.Ring.Last()
 		if !ok || e.Seq < cl {
 			return newAPIError(http.StatusNotFound, "no_events",
@@ -982,7 +1033,7 @@ func (s *Server) handleEventsWait(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	cursor := since
 	for {
-		if cl, _ := s.cleared(); cl > cursor {
+		if cl := s.cleared(); cl > cursor {
 			cursor = cl
 		}
 		evs, werr := ring.Wait(ctx, cursor, kinds, minCount)
@@ -1012,7 +1063,7 @@ func (s *Server) handleEventsWait(w http.ResponseWriter, r *http.Request) {
 		}
 		// Events cleared while we were parked do not count (§2.1: reset is
 		// a cursor move, not a lie).
-		cl, _ := s.cleared()
+		cl := s.cleared()
 		var vis []Event
 		for _, e := range evs {
 			if e.Seq >= cl {
@@ -1022,7 +1073,7 @@ func (s *Server) handleEventsWait(w http.ResponseWriter, r *http.Request) {
 		if len(vis) >= minCount {
 			st := s.eventStats(ring)
 			next := evs[len(evs)-1].Seq + 1
-			writeJSON(w, http.StatusOK, EventsResponse{Events: vis, FirstSeq: st.firstSeq, NextSeq: next, Dropped: st.dropped})
+			writeJSON(w, http.StatusOK, EventsResponse{Events: vis, FirstSeq: st.firstSeq, NextSeq: next, Dropped: st.dropped, ClearedThroughSeq: st.clearedThrough})
 			return
 		}
 		if len(evs) > 0 {

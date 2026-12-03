@@ -167,8 +167,12 @@ func (w *Window) LiveGeometry() (board.Geometry, error) {
 	}
 
 	// CaptureW is a decision of the sandbox/spec (the width the engine divides
-	// by scale_ref), not of X; with no other information the client width is
-	// the honest default and row 19 overwrites it.
+	// by scale_ref, §4.1), NOT of X — this package cannot know it. The client
+	// width is only the honest DEFAULT, and filling it here is correct ONLY
+	// because the sandbox overwrites the field with Board.CaptureW on EVERY
+	// geometry refresh (sandbox.setGeo: Prime, Do, Peek, Map/Configure).
+	// Consumers must never treat this value as authoritative for a
+	// screen-scoped board (capture.scope: screen declares a different width).
 	g.CaptureW = g.Client.W
 
 	// Obscured above the FULL client rect (row 22's obscuredAbove check

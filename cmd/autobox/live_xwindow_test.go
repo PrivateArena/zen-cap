@@ -212,11 +212,12 @@ func TestLiveWindowMapState(t *testing.T) {
 
 	// RootSize must equal the LIVE GetGeometry(root) on an independent
 	// connection — the value a cached Setup() could never contradict.
-	// NOTE(root-resize untested): the plan's FM12 claim is that RootSize
-	// follows a root RESIZE even when our window gets no ConfigureNotify.
-	// Xvfb cannot resize its root from inside a test, so this asserts the
-	// live-read plumbing (equal to a fresh GetGeometry reply), not the
-	// resize transition itself.
+	// The RESIZE transition itself is attempted by
+	// TestLiveRootResizeFollowsLiveConnection (live_review_test.go): it
+	// proves per-connection live reads on two private Xvibs and only claims
+	// the full follow-live-resize proof if the server honours RandR
+	// SetScreenSize (measured: plain Xvfb refuses — the gap is recorded in
+	// README §8.18, not papered over).
 	c := testConn(t, display)
 	rg, err := xproto.GetGeometry(c, xproto.Drawable(w.Root())).Reply()
 	if err != nil {

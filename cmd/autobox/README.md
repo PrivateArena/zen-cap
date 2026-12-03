@@ -160,10 +160,16 @@ stays meaningful.
 
 `POST /reset` (and `DELETE /events`) return `{"cleared_through_seq":N}` and answer 408-with-
 `last_seq = N-1` afterwards: the clear is a **cursor move**, not an eviction — the events stay in the
-ring, hidden from every reader (`api/server.go:66-77`), and their count is folded into `dropped` so
-"cleared" is still a reported number rather than a vanishing one. A reset also cannot retroactively
-catch a press the server had not yet delivered, which is exactly why `/events/wait?since=` is the
-primary read path.
+ring, hidden from every reader (`api/server.go:66-80`). "Cleared" is expressed by its OWN field:
+`GET /events` and `/health.events` both carry `cleared_through_seq`, while `dropped` counts **real
+evictions only** — the same number `checks.eventsOverflow` reads, so the ledger and the endpoints
+can never disagree (review 5a: the old fold made a 5-event clear report `dropped:5` with a quiet
+`eventsOverflow`). A reset also cannot retroactively catch a press the server had not yet delivered,
+which is exactly why `/events/wait?since=` is the primary read path.
+`POST /reset?pins=all` additionally clears the SCENE **and paints the cleared pixels away** (it runs
+through `Do` with `MarkAll`; the events-only case stays a `Peek` and never repaints — review Fix 2,
+`TestResetPinsAllRepaintsGhosts`). With `?pins=all` the reply's `cleared_through_seq` still means the
+event cursor; the pin removal is the same operation `DELETE /pins/{id}` performs, for every pin.
 
 ## 6. The scale rule (read this before cutting a template)
 
@@ -173,7 +179,17 @@ Three widths, one invariant:
 |---|---|---|
 | `natural_w` | width of the decoded image **file** | `image.DecodeConfig` (`spec.ProbeAndDecode`) |
 | `scale_ref_w` | the width of the capture in which this image's pixels are natural — **the number you put in the step's `scale_ref`** | the spec's `scale_ref_w` (defaults to `natural_w`), echoed by `GET /pins/{id}` as `scale_ref_w` |
-| `capture_w` | the width of the frame zen-cap will actually capture | `GET /geometry.capture_w` (= client width for a window-scoped run) |
+| `capture_w` | the width of the frame zen-cap will actually capture | **the spec: `capture.scope`/`width` — the SANDBOX decides.** `window` scope ⇒ the client width; `screen` scope ⇒ `capture.width`. `GET /geometry.capture_w` only REPORTS the board's number (the presenter's client width is a default the owner overwrites on every refresh, `sandbox/sandbox.go` `setGeo`); it is the number an agent divides by, so it is declared, never measured |
+
+**Source of truth (review Fix 1).** `capture_w` is a BOARD property declared by the spec (or by
+`-capture-scope/-capture-width`), not an X fact. `xwindow.LiveGeometry` fills `Geometry.CaptureW`
+with the client width as a documented default and the sandbox **overwrites** it with
+`Board.CaptureW` on every refresh (`sandbox.setGeo`: Prime, `Do`, `Peek`, Map/Configure), so
+`GET /geometry`, READY/`-ready-file`, `GET /board`'s `capture` and every `engine_scale` divide by
+ONE number. A screen-scoped board (`capture: {scope: screen, width: 1280}` in a 372-px client)
+answers `capture_w: 1280` everywhere — pinned by `TestGeometryCaptureWScreenScope` (`api`) and
+`TestCaptureWStampedFromBoardEveryRefresh` (`sandbox`). Pre-fix `/geometry` answered the client
+width there: the exact FM3 failure mode, produced by the fixture itself.
 
 The engine computes `f = capture_w / scale_ref_w` and resamples the template by `f`
 (`pkg/automation/actions.go:1301` `templateScale`, band-checked at `:1291-1292`). The fixture is
@@ -184,7 +200,7 @@ render_w = round( natural_w * capture_w / scale_ref_w )      // the rule
 on-screen scale = render_w / natural_w == capture_w / scale_ref_w == engine f
 ```
 
-Implemented in exact integers by `board.RecommendedRenderW` (`cmd/autobox/board/geometry.go:137`),
+Implemented in exact integers by `board.RecommendedRenderW` (`cmd/autobox/board/geometry.go:154`),
 pinned by `TestRecommendedRenderW_PlanCases` (`board/geometry_test.go:11`) for the two numbers that
 matter and by `TestMirror560SpecRendersTheMirrorWidth` (`assets/specs_test.go:173`) for the mirror
 case: `RecommendedRenderW(112,372,682) == 61`, `RecommendedRenderW(372,372,372) == 372`,
@@ -277,9 +293,9 @@ Generated from `api/routes.go` (23 routes — the same table `GET /actions` serv
 | `PATCH /pins/{id}` | **Do** | `{visible:bool}` — hide/show without losing zones (an invisible pin is excluded from painting **and** every hit-test, `board/hittest.go:41`, pinned by `TestHitTestInvisiblePinExcluded`) | 400 404 405 503 504 |
 | `POST /images` | — (fs) | `{name,image_b64}` → store under `--upload-dir` so a frame *sequence* is uploaded once and pinned by name | 400 405 413 415 |
 | `GET /images` | — | list `--images-root` + upload-dir sources (**not** the embedded `autobox://` names — see §8.13) | 405 |
-| `POST /reset` | Peek | hide events (`?pins=all` also drops pins) → `{"cleared_through_seq":N}`; never repaints, never resets `seq` | 400 405 504 |
+| `POST /reset` | Peek, **Do with `?pins=all`** | hide events (`?pins=all` also drops pins and repaints the vacated pixels) → `{"cleared_through_seq":N}`; never resets `seq` | 400 405 503 504 |
 | `DELETE /events` | Peek | hide events only → `{"cleared_through_seq":N}` | 405 504 |
-| `GET /events` | Peek | `?since=` (INCLUSIVE) `&kind=csv&limit=1..500` → `{events,first_seq,next_seq,dropped}` | 400 405 504 |
+| `GET /events` | Peek | `?since=` (INCLUSIVE) `&kind=csv&limit=1..500` → `{events,first_seq,next_seq,dropped,cleared_through_seq}` (`dropped` = evictions only) | 400 405 504 |
 | `GET /events/last` | Peek | newest event, or 404 `no_events` | 404 405 504 |
 | `GET /events/wait` | Peek, parked | `?since=&kind=&min=1&timeout=10s` (1ms..5m) → 200 or **408 `no_event_yet`**; wakes on a matching event, the timeout, the client leaving, and `POST /shutdown` | 400 405 408 503 504 |
 | `GET /pointer` | Peek | `XQueryPointer`: root px, client px (`TranslateCoordinates` of that root point), `in_window` = the pointer is over our client area (containment, not the `child` flag — see §8.1) | 405 503 504 |
@@ -299,7 +315,7 @@ curl -s http://127.0.0.1:4446/actions | jq '.actions[]|select(.path=="/events/wa
 ```
 
 Error envelope (the parent's shape): `{"status":"error","error":"...","code":"..."}`. Codes by
-class (`api/server.go:117-180` is the classifier): `400 bad_request` (always naming the bound or the
+class (`api/server.go:144-180` is the classifier): `400 bad_request` (always naming the bound or the
 accepted set), `400 image_not_found` / `400 image_not_permitted` (note: **400**, not 404 — the body
 names the schemes tried), `404 pin_not_found` / `zone_not_found` / `no_events`, `405` wrong method
 (Go's `ServeMux`, no envelope), `408 no_event_yet`, `409 overlay_off` (the only 409 the code
@@ -310,7 +326,7 @@ emits), `413 limit_max_pins` / `limit_max_zones_per_pin` / `limit_image_bytes` /
 ## 8. Gotchas
 
 Each one is a way a green run means something other than what you think. Items 1–12 are the twelve
-the plan's row 39 names; 13–17 are behaviours this build has that the plan did not foresee.
+the plan's row 39 names; 13–18 are behaviours (and one measured limitation) this build has that the plan did not foresee.
 
 1. **The cursor is in the capture.** `pkg/av/device.go:73` sets `draw_mouse=1` and `xcbgrab.c:479`
    draws the cursor for window-scoped grabs too, so two identical runs can score differently
@@ -360,7 +376,8 @@ the plan's row 39 names; 13–17 are behaviours this build has that the plan did
    applies the same bound to a spec's `x/y`. Negative coordinates are legal and real (the lab's
    `-350,300` placement), which is why client coords can be negative while root coords are not.
 8. **Ring eviction.** Default cap 4096 (`-max-events`); a 100-character `type` is ~200 key events.
-   Read `first_seq`/`dropped` before concluding "the click never happened" — and remember modifiers
+   Read `first_seq`/`dropped` (and `cleared_through_seq`, which says "cleared", never `dropped`)
+    before concluding "the click never happened" — and remember modifiers
    are counted in `Health.modifier_key_events`, not the ring, precisely so a long `type` cannot evict
    the click you came back for (FM19).
 9. **The fixture's resampler is not the engine's.** `composite.Scale` offers the four
@@ -415,22 +432,32 @@ the plan's row 39 names; 13–17 are behaviours this build has that the plan did
     `imgs/x.png` (scheme stripped), which `POST /board` cannot resolve — re-post `autobox://imgs/...`.
 16. **A `scroll` surfaces ~50 ms after the last wheel release, with no further input.** The wheel
     presses are accumulated (`--scroll-coalesce`, default 50 ms, `board/gesture.go:83`) and the
-    owner arms a timer on `Machine.PendingDeadline` (`sandbox/repaint.go:75`,
-    `sandbox/sandbox.go:910`), so `scroll{ticks:3}` appears on its own: measured 50 ms between
+    owner arms a timer on `Machine.PendingDeadline` (`sandbox/repaint.go:73-76`,
+    `sandbox/sandbox.go:925`), so `scroll{ticks:3}` appears on its own: measured 50 ms between
     `POST /automation/exec` returning and `GET /events/wait?kind=scroll` answering (box.sh e2e leg
     (e) prints the number). Polling `/events` for 30 ms and giving up is a false negative; injecting
     a second input to "flush" it is the behaviour FM22 forbids.
 17. **Hit-test rules, stated.** Overlapping pins resolve by `ZOrder`, ties to the **later-defined**
-    pin; within a pin the **smallest** enclosing zone wins (`board/hittest.go:34-47,76`). A pin with
+    pin; within a pin the **smallest** enclosing zone wins (`board/hittest.go:37-55` `topPinAt`, `board/hittest.go:63-79` `HitTest`, smallest-zone rule at `:75-76`). A pin with
     `visible:false` is excluded from painting and from every hit-test. So on the `shopee_plate`
     board the click resolves to `december_crop/claim_btn` (defined later), even though
     `plate_frame/claim_btn` is the identical client rect.
+18. **`RootSize` is read live per connection; the RESIZE transition is only proven where the
+    server can perform one.** `xwindow.LiveGeometry` re-reads `GetGeometry(root)` on every call —
+    never `Setup()` (plan FM12). What `TestLiveRootResizeFollowsLiveConnection` proves on THIS box:
+    two private Xvibs (1024x768 and 800x600) in one test process, each window reporting **its own**
+    server's root size (no process-global cache, no cross-connection leak). What it **cannot**
+    prove here: the follow-a-live-root-resize transition — plain Xvfb's RandR 1.2 exposes ONE mode
+    and refuses `RRSetScreenSize` (measured: the root never changes size; the test logs the refusal
+    and does not claim more). The mechanism is in place and the test passes unmodified on any
+    server that honours RandR resize; on Xvfb the remaining gap is exactly "a root resize with no
+    ConfigureNotify to our window".
 
 ## 9. Self-checks (`/health.checks`, `Event.checks`)
 
 `checks.Run` produces the ledger (`cmd/autobox/checks/checks.go`); the owner re-reads
 `LiveGeometry` and re-stamps the ledger for **every** op, `Do` or `Peek`
-(`sandbox/sandbox.go:824-832`), plus after every repaint (`sandbox/repaint.go:180`) and every event
+(`sandbox/sandbox.go:845-847`), plus after every repaint (`sandbox/repaint.go:180`) and every event
 append (`sandbox/feedback.go:99`). Two ids are `error`, two are `info`, the other fifteen are
 `warn`:
 
@@ -512,7 +539,7 @@ Measured legs:
 |---|---|---|
 | (a) | paint→server: `/compare` over the whole client area | `identical:true`, `max_channel_diff 0` |
 | (a′) | **engine-visible** pixels: `POST /automation/screenshot {class:Autobox}` PNG byte-equals `GET /board.png`, and its `width/height` equal `/geometry.client` | byte-equal, `372x800` |
-| (b) | the whole claim: script `ok`, `kind:click`, `press_hit.zone == claim_btn`, `abs(offset) <= 2`, `root == client + origin` from independent sources, and the `-report` line matching the historical `verify.sh` pattern | `click 2 at root (309,215) window (309,215) button 1`, `offset (0,0)` |
+| (b) | the whole claim: script `ok`, `kind:click`, `press_hit.zone == claim_btn`, `abs(offset) <= 2`, `root == client + origin` from independent sources, and the `-report` line matching the historical `verify.sh` pattern | `click 1 at root (309,215) window (309,215) button 1`, `offset (0,0)` — the counter is PER SESSION (1-based, this leg's click is the board's first) |
 | (c) | a negative: template absent → `find_image` times out **and** the event count is unchanged | best score 0.2660 vs threshold 0.85, events `3 → 3` |
 | (d) | a drag is a drag: `kind:drag`, real trail, duration, `moved` | `trail=20 duration_ms=291 moved:true` |
 | (e) | a scroll is one event: exactly one `scroll{ticks:3}`, zero `unmatched_press`, surfaced with **no second input** | `50 ms` after the step returned |

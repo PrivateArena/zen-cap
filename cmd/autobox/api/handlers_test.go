@@ -438,21 +438,25 @@ func intSliceEq(a, b []int) bool {
 
 // ---- reset ----
 
-func TestResetClearsThroughSeqWithoutRepaint(t *testing.T) {
+// TestResetEventsOnlyCursorSemantics: the plan's no-repaint rule for the
+// EVENTS case (the pins=all repaint case is TestResetPinsAllRepaintsGhosts
+// in review_test.go — the old single test asserted the GHOST behaviour this
+// review fixed: reset?pins=all used to un-paint nothing).
+func TestResetEventsOnlyCursorSemantics(t *testing.T) {
 	e := newEnv(t, true, spec.Limits{}, 0)
-	e.postPin(t, "gone", []int{0, 0})
+	e.postPin(t, "keep", []int{0, 0})
 	e.injectClick(t, image.Point{X: 1, Y: 1})
 	e.waitEvents(t, "click", 1)
 	before := e.fake.presentCount()
 	var rr struct {
 		ClearedThroughSeq uint64 `json:"cleared_through_seq"`
 	}
-	e.mustStatus2(http.MethodPost, "/reset?pins=all", nil, http.StatusOK, &rr)
+	e.mustStatus2(http.MethodPost, "/reset", nil, http.StatusOK, &rr)
 	if rr.ClearedThroughSeq < 1 {
 		t.Errorf("cleared_through_seq = %d, want >= 1 (one click was emitted)", rr.ClearedThroughSeq)
 	}
 	if got := e.fake.presentCount(); got != before {
-		t.Errorf("POST /reset repainted: present count %d -> %d (Peek must never paint)", before, got)
+		t.Errorf("events-only POST /reset repainted: present count %d -> %d (the events case stays a Peek)", before, got)
 	}
 	// Events are gone for every reader...
 	var er EventsResponse
@@ -460,25 +464,25 @@ func TestResetClearsThroughSeqWithoutRepaint(t *testing.T) {
 	if len(er.Events) != 0 {
 		t.Errorf("events after reset: %+v", er.Events)
 	}
-	if er.Dropped < 1 {
-		t.Errorf("dropped = %d after clearing a visible event, want >= 1", er.Dropped)
+	// ...and the CLEAR is reported by its OWN field, not folded into
+	// dropped (review 5a): no eviction happened, so dropped stays 0.
+	if er.Dropped != 0 {
+		t.Errorf("dropped = %d after a clear with no eviction, want 0", er.Dropped)
+	}
+	if er.ClearedThroughSeq != rr.ClearedThroughSeq {
+		t.Errorf("GET /events cleared_through_seq = %d, want %d", er.ClearedThroughSeq, rr.ClearedThroughSeq)
 	}
 	e.mustStatus(http.MethodGet, "/events/last", nil, http.StatusNotFound)
-	// ...the pin is gone from the SCENE (but the screen keeps its pixels
-	// until the next paint — that is the plan's Peek choice, §4.3)...
-	var scene sceneFor
+	// ...the pin survives an events-only reset and its pixels are untouched.
+	var scene spec.File
 	e.mustStatus2(http.MethodGet, "/board", nil, http.StatusOK, &scene)
-	if len(scene.Pins) != 0 {
-		t.Errorf("pins after reset?pins=all: %+v", scene.Pins)
+	if len(scene.Pins) != 1 {
+		t.Errorf("events-only reset must not touch the scene: %+v", scene.Pins)
 	}
-	// The ghost of the cleared pin stays ON SCREEN (reset is a Peek, §4.3)
-	// but content and window agree on it — the next Do repaints only its own
-	// dirty rows and the write barrier stays honest:
-	e.postPin(t, "fresh", []int{40, 0})
 	var c Compare
 	e.mustStatus2(http.MethodGet, "/compare", nil, http.StatusOK, &c)
 	if !c.Identical {
-		t.Errorf("after reset+repin the board says different: %+v (reset left a ghost the next paint must clear)", c)
+		t.Errorf("after events-only reset the board says different: %+v", c)
 	}
 }
 

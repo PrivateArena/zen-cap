@@ -204,7 +204,8 @@
     ],
     "first_seq": 1,
     "next_seq": 5,
-    "dropped": 2
+    "dropped": 2,
+    "cleared_through_seq": 3
   },
   "geometry": {
     "win_id": "0x3a00001",
@@ -251,6 +252,7 @@
       "first_seq": 1,
       "dropped": 2,
       "count": 4,
+      "cleared_through_seq": 3,
       "ring_usage_pct": 0.0977
     },
     "pins": {

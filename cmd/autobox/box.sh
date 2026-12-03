@@ -754,14 +754,31 @@ session, and they MOVE THE POINTER and STEAL FOCUS while running:
   4. duplicate class       — a decoy reparented under a frame window is still
                              found / still flagged by the duplicateClass check
 The automated path NEVER runs these (AGENTS.md: an agent-driven loop must not
-touch :0). To run them by hand, from the repo root:
-  AUTOBOX_ALLOW_REAL=1 ./box.sh wmcheck           # acknowledges; still runs nothing
-  DISPLAY=:0 go test ./... -run Live               # the live suites, in the real session
+touch :0). DO NOT point the Live suite at the real session:
+  DISPLAY=:0 go test ./... -run Live     # WRONG — every Live test SKIPS on
+                                         # display 0 BY DESIGN (row 34/FM26:
+                                         # requireScratchDisplay refuses :0/:0.0
+                                         # before a single X call). A green run
+                                         # there is 28 SKIPs, not a test.
+To exercise these cases, by hand, on the operator's real session:
+  1. ./box.sh up                          # or run the binary directly:
+     ./out/autobox -display :0 -allow-real-display   # the human opt-in; the
+                                         # binary still refuses :0 without it
+  2. with the REAL window manager: raise/activate the Autobox window (click
+     its taskbar entry / alt-tab to it), then check BY HAND:
+     curl -s http://127.0.0.1:4446/geometry | jq '.client, .frame, .map_state, .focus_is_ours'
+       - client stays root-correct even though ConfigureNotify x/y are
+         parent-relative under the framing WM (FM11);
+       - focus_is_ours flips true only if the WM honoured activation;
+     curl -s http://127.0.0.1:4446/health | jq '.checks'   - duplicateClass /
+       obscuredAbove / focusNotOurs are the ledger's own verdicts under a WM.
+  3. a decoy run (duplicate class, case 4): start a second board with the
+     same WM_CLASS and read the duplicateClass check entry above.
 EOF
     if [ "${AUTOBOX_ALLOW_REAL:-0}" != "1" ]; then
         die "refusing to act: the cases above are WM-dependent — they only mean something on the operator's real session, which this driver never drives (D13). Read them, then re-run with AUTOBOX_ALLOW_REAL=1 to acknowledge (this driver still runs nothing — the Live go tests do, by hand)."
     fi
-    say "AUTOBOX_ALLOW_REAL=1 acknowledged. wmcheck itself runs NOTHING; use the Live suites shown above, by hand, on the real session."
+    say "AUTOBOX_ALLOW_REAL=1 acknowledged. wmcheck itself runs NOTHING; walk the manual steps above (activate the board with the real WM, read GET /geometry and /health by hand, -allow-real-display on the binary). The Live go suite refuses :0 and must NOT be pointed at it."
 }
 
 usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }

@@ -97,7 +97,7 @@ func schemaSamples() map[string]any {
 		PID:          4242,
 		UptimeMS:     5120,
 		Seq:          5,
-		Events:       HealthEvents{RingStat: board.RingStat{Count: 4, Cap: 4096, FirstSeq: 1, Dropped: 2}, Count: 4, RingUsagePct: 0.0977},
+		Events:       HealthEvents{RingStat: board.RingStat{Count: 4, Cap: 4096, FirstSeq: 1, Dropped: 2}, Count: 4, ClearedThroughSeq: 3, RingUsagePct: 0.0977},
 		Pins:         CountStat{Count: 2},
 		ModifierKeys: 0,
 		HeldButtons:  []string{},
@@ -125,10 +125,11 @@ func schemaSamples() map[string]any {
 		Note:           "rect clamped to the client area",
 	}
 	er := EventsResponse{
-		Events:   []Event{ev},
-		FirstSeq: 1,
-		NextSeq:  5,
-		Dropped:  2,
+		Events:            []Event{ev},
+		FirstSeq:          1,
+		NextSeq:           5,
+		Dropped:           2,
+		ClearedThroughSeq: 3,
 	}
 	action := ActionDoc{
 		Method:  "GET",
@@ -246,7 +247,7 @@ func TestSchemaDocumentedKeys(t *testing.T) {
 		"health.http", "health.pid", "health.uptime_ms", "health.seq", "health.events",
 		"health.pins", "health.modifier_key_events", "health.held_buttons", "health.checks",
 		"health.events.count", "health.events.cap", "health.events.first_seq",
-		"health.events.dropped", "health.events.ring_usage_pct",
+		"health.events.dropped", "health.events.cleared_through_seq", "health.events.ring_usage_pct",
 		"health.checks.0.id", "health.checks.0.level", "health.checks.0.msg",
 		"health.checks.0.hint", "health.checks.0.pin",
 		// Geometry (the board alias — §4.3's exact keys)
@@ -257,7 +258,7 @@ func TestSchemaDocumentedKeys(t *testing.T) {
 		"compare.status", "compare.identical", "compare.max_channel_diff", "compare.diff_pixels",
 		"compare.rect", "compare.note",
 		// EventsResponse
-		"events_response.events", "events_response.first_seq", "events_response.next_seq", "events_response.dropped",
+		"events_response.events", "events_response.first_seq", "events_response.next_seq", "events_response.dropped", "events_response.cleared_through_seq",
 		// ActionDoc (§4.3 + the task's example-response addition)
 		"action.method", "action.path", "action.summary", "action.params", "action.example",
 		"action.example_response", "action.errors", "action.params.0.name", "action.params.0.in",

@@ -799,7 +799,7 @@ func checkEventsOverflow(f facts) []Check {
 		Level: LevelError,
 		Msg: fmt.Sprintf("event ring dropped %d evicted events; oldest seq still retrievable is %d — a cursor reading seq < %d now silently reads a hole (FM19)",
 			f.ringDropped, f.ringFirst, f.ringFirst),
-		Hint: "raise --max-events / sandbox.Config.RingCap (board.DefaultRingCap = 4096) or drain GET /events?since= more often; /health.events reports count/cap/first_seq/dropped live",
+		Hint: "raise --max-events / sandbox.Config.RingCap (board.DefaultRingCap = 4096) or drain GET /events?since= more often; /health.events reports count/cap/first_seq/dropped live — dropped is REAL evictions only (a soft clear shows as cleared_through_seq, never here)",
 	}}
 }
 
