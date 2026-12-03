@@ -1,0 +1,434 @@
+{
+  "action": {
+    "method": "GET",
+    "path": "/events/wait",
+    "summary": "block until \u003e= min matching events with seq \u003e= since exist",
+    "params": [
+      {
+        "name": "since",
+        "in": "query",
+        "type": "uint",
+        "bound": "\u003e= 0",
+        "default": "0"
+      },
+      {
+        "name": "kind",
+        "in": "query",
+        "type": "csv",
+        "bound": "press|release|click",
+        "default": "all kinds"
+      }
+    ],
+    "example": "curl -s 'http://127.0.0.1:4445/events/wait?since=4\u0026kind=click\u0026timeout=3s'",
+    "example_response": "{\"events\":[…],\"first_seq\":1,\"next_seq\":5,\"dropped\":0}",
+    "errors": [
+      "400",
+      "405",
+      "408",
+      "503",
+      "504"
+    ]
+  },
+  "compare": {
+    "status": "different",
+    "identical": false,
+    "max_channel_diff": 7,
+    "diff_pixels": 13,
+    "rect": [
+      0,
+      0,
+      372,
+      800
+    ],
+    "note": "rect clamped to the client area"
+  },
+  "error": {
+    "code": "pin_not_found",
+    "error": "pin \"x\" does not exist (known pins: a, b)",
+    "status": "error"
+  },
+  "event": {
+    "seq": 4,
+    "kind": "click",
+    "scope": "client",
+    "in_window": true,
+    "in_target": true,
+    "moved": false,
+    "dist_px": 0,
+    "drag_threshold_px": 3,
+    "mono_ms": 1712345678901,
+    "client": [
+      186,
+      220
+    ],
+    "root": [
+      186,
+      220
+    ],
+    "root_from_event": true,
+    "button": "1",
+    "to_client": [
+      188,
+      222
+    ],
+    "duration_ms": 18,
+    "press_hit": {
+      "found": true,
+      "pin": "plate_frame",
+      "zone": "claim_btn",
+      "center": [
+        184,
+        221
+      ],
+      "offset": [
+        2,
+        -1
+      ],
+      "distance_px": 2
+    },
+    "release_hit": {
+      "found": true,
+      "pin": "plate_frame",
+      "zone": "claim_btn",
+      "center": [
+        184,
+        221
+      ],
+      "offset": [
+        2,
+        -1
+      ],
+      "distance_px": 2
+    },
+    "trail": [
+      {
+        "mono_ms": 1,
+        "client": [
+          1,
+          2
+        ]
+      }
+    ],
+    "gap_from_prev_click_ms": 35,
+    "key": "a",
+    "release_ms": 18,
+    "scroll_ticks": 3,
+    "scroll_dir": "up",
+    "state_mask": 256,
+    "held": [
+      "1"
+    ],
+    "checks": [
+      "pinClipped"
+    ],
+    "note": "MISSED the board"
+  },
+  "events_response": {
+    "events": [
+      {
+        "seq": 4,
+        "kind": "click",
+        "scope": "client",
+        "in_window": true,
+        "in_target": true,
+        "moved": false,
+        "dist_px": 0,
+        "drag_threshold_px": 3,
+        "mono_ms": 1712345678901,
+        "client": [
+          186,
+          220
+        ],
+        "root": [
+          186,
+          220
+        ],
+        "root_from_event": true,
+        "button": "1",
+        "to_client": [
+          188,
+          222
+        ],
+        "duration_ms": 18,
+        "press_hit": {
+          "found": true,
+          "pin": "plate_frame",
+          "zone": "claim_btn",
+          "center": [
+            184,
+            221
+          ],
+          "offset": [
+            2,
+            -1
+          ],
+          "distance_px": 2
+        },
+        "release_hit": {
+          "found": true,
+          "pin": "plate_frame",
+          "zone": "claim_btn",
+          "center": [
+            184,
+            221
+          ],
+          "offset": [
+            2,
+            -1
+          ],
+          "distance_px": 2
+        },
+        "trail": [
+          {
+            "mono_ms": 1,
+            "client": [
+              1,
+              2
+            ]
+          }
+        ],
+        "gap_from_prev_click_ms": 35,
+        "key": "a",
+        "release_ms": 18,
+        "scroll_ticks": 3,
+        "scroll_dir": "up",
+        "state_mask": 256,
+        "held": [
+          "1"
+        ],
+        "checks": [
+          "pinClipped"
+        ],
+        "note": "MISSED the board"
+      }
+    ],
+    "first_seq": 1,
+    "next_seq": 5,
+    "dropped": 2
+  },
+  "geometry": {
+    "win_id": "0x3a00001",
+    "client": [
+      0,
+      0,
+      372,
+      800
+    ],
+    "frame": [
+      0,
+      0,
+      372,
+      800
+    ],
+    "root_size": [
+      0,
+      0,
+      1280,
+      800
+    ],
+    "capture_w": 372,
+    "map_state": "viewable",
+    "depth": 24,
+    "bpp": 32,
+    "focus_win": 0,
+    "focus_is_ours": false,
+    "obscured_above": [
+      29
+    ]
+  },
+  "health": {
+    "status": "ok",
+    "ready": true,
+    "version": "0.1.0",
+    "display": ":99",
+    "win_id": "0x3a00001",
+    "http": "127.0.0.1:4445",
+    "pid": 4242,
+    "uptime_ms": 5120,
+    "seq": 5,
+    "events": {
+      "cap": 4096,
+      "first_seq": 1,
+      "dropped": 2,
+      "count": 4,
+      "ring_usage_pct": 0.0977
+    },
+    "pins": {
+      "count": 2
+    },
+    "modifier_key_events": 0,
+    "held_buttons": [],
+    "checks": [
+      {
+        "id": "pinClipped",
+        "level": "warn",
+        "msg": "pin december_crop is cut by the client rect",
+        "hint": "move it with POST /pins",
+        "pin": "december_crop"
+      }
+    ]
+  },
+  "hit": {
+    "found": true,
+    "pin": "plate_frame",
+    "zone": "claim_btn",
+    "center": [
+      184,
+      221
+    ],
+    "offset": [
+      2,
+      -1
+    ],
+    "distance_px": 2
+  },
+  "no_event_yet": {
+    "status": "no_event_yet",
+    "last_seq": 3,
+    "waited_ms": 3000
+  },
+  "pointer": {
+    "root": [
+      186,
+      220
+    ],
+    "client": [
+      186,
+      220
+    ],
+    "in_window": true
+  },
+  "reset": {
+    "cleared_through_seq": 4
+  },
+  "scene": {
+    "window": {
+      "width": 372,
+      "height": 800
+    },
+    "capture": {
+      "scope": "window"
+    },
+    "background": {
+      "mode": "flat",
+      "color": "202020"
+    },
+    "overlay": {},
+    "pins": [
+      {
+        "id": "december_crop",
+        "image": "imgs/save_december_crop.png",
+        "scale_ref_w": 682,
+        "at": [
+          0,
+          40
+        ],
+        "fit": "engine_scale",
+        "zones": [
+          {
+            "id": "claim_btn",
+            "rect": [
+              61,
+              220,
+              61,
+              11
+            ]
+          }
+        ]
+      }
+    ],
+    "report": {}
+  },
+  "shutdown": {
+    "action": "shutdown",
+    "status": "success"
+  },
+  "timeout_504": {
+    "code": "sandbox_timeout",
+    "error": "sandbox: op \"pin:x\" did not complete in 5s",
+    "last_op": "pin:x",
+    "queued_ops": 1,
+    "status": "error"
+  },
+  "view_pin": {
+    "id": "december_crop",
+    "image": "imgs/save_december_crop.png",
+    "image_origin": "spec",
+    "natural": [
+      112,
+      20
+    ],
+    "scale_ref_w": 682,
+    "at": [
+      0,
+      40
+    ],
+    "render": [
+      61,
+      11
+    ],
+    "fit": "engine_scale",
+    "render_scale": 0.5446428571428571,
+    "engine_scale": 0.5454545454545454,
+    "at_engine_scale": true,
+    "engine_scale_in_band": true,
+    "visible": true,
+    "client_rect": [
+      0,
+      40,
+      61,
+      11
+    ],
+    "clipped": false,
+    "zones": [
+      {
+        "id": "claim_btn",
+        "rect_source": [
+          61,
+          220,
+          61,
+          11
+        ],
+        "rect_client": [
+          33,
+          261,
+          33,
+          6
+        ],
+        "center_client": [
+          49,
+          264
+        ],
+        "center_root": [
+          49,
+          264
+        ],
+        "area_source_px": 671
+      }
+    ]
+  },
+  "view_zone": {
+    "id": "claim_btn",
+    "rect_source": [
+      61,
+      220,
+      61,
+      11
+    ],
+    "rect_client": [
+      33,
+      261,
+      33,
+      6
+    ],
+    "center_client": [
+      49,
+      264
+    ],
+    "center_root": [
+      49,
+      264
+    ],
+    "area_source_px": 671
+  }
+}
