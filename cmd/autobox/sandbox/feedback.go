@@ -356,6 +356,16 @@ func (s *Sandbox) LastChecks() []string { return s.lastChecks }
 // LastChecks).
 func (s *Sandbox) CheckViews() []CheckView { return s.lastCheckView }
 
+// ModifierKeyEvents exposes the gesture machine's modifier-key count —
+// §4.5's "if name is a modifier: modifierCount++; return" counter and
+// Health.modifier_key_events (§4.3). This is the SINGLE accessor row 28
+// asked for so the api can stop reporting a hard 0; board.Machine already
+// counts it (board/gesture.go ModifierCount), the machine is owner-only
+// state (§2.3), so this getter adds no lock and must be called on the owner
+// goroutine — i.e. inside a Do/Peek closure, exactly like LastChecks and
+// CheckViews (handleHealth already runs there).
+func (s *Sandbox) ModifierKeyEvents() uint64 { return s.machine.ModifierCount() }
+
 func parseWinID(s string) uint32 {
 	t := strings.TrimPrefix(strings.TrimSpace(s), "0x")
 	v, err := strconv.ParseUint(t, 16, 32)
