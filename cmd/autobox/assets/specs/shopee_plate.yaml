@@ -1,0 +1,45 @@
+# assets/specs/shopee_plate.yaml — embedded example board (blueprint row 40).
+# Data shape is the §4.2 reference; every image reference is an autobox://
+# embedded asset, so this spec resolves with no filesystem and no repo layout.
+# The specs/ directory at cmd/autobox/specs/ (two_buttons.yaml, mirror_560.yaml)
+# is row 30 / phase S16 — not part of this phase.
+window:
+  name: Autobox              # WM_NAME and WM_CLASS instance
+  class: Autobox             # WM_CLASS class -> what window:{class:Autobox} resolves
+  width: 372                 # client px; == capture_w for a window-scoped run
+  height: 800
+  x: 0
+  y: 0
+  override_redirect: false   # true => a real WM will not list the window in _NET_CLIENT_LIST
+  helper: false              # true => also map a 1x1 InputOnly twin with the same WM_CLASS (SDL trap)
+  always_on_top: false       # ConfigureWindow(StackMode=Above) after every ConfigureNotify
+capture:
+  scope: window              # window | screen : decides which width the engine will see
+  width: 0                   # 0 => window width; set for a screen-scoped run (e.g. 1280)
+background:
+  mode: flat                 # flat | checker | noise | image
+  color: "202020"
+  seed: 1                    # noise only; deterministic
+  image: ""
+overlay:
+  mode: off                  # off | events  (off => on-screen bytes == GET /board.png)
+  grid: 0                    # 0 = no grid; N = N-px grid lines (drawn into the overlay layer only)
+  resample: catmullrom       # catmullrom | bilinear | approx_bilinear | nearest
+pins:
+  - id: plate_frame
+    image: autobox://imgs/shopee_plate_372.png   # EMBEDDED asset: no file needed at run time
+    at: [0, 40]                            # client px, top-left
+    fit: engine_scale                      # engine_scale / capture_width / exact / none
+    # scale_ref_w omitted -> 372 == natural_w
+    zones:
+      - id: claim_btn
+        rect: [61, 220, 61, 11]            # SOURCE px (of the pinned file)
+        note: "the CLAIM glyph of the December save card"
+  - id: december_crop
+    image: autobox://imgs/save_december_crop.png # 112x20, cut from a 682-wide frame
+    scale_ref_w: 682
+    at: [0, 40]
+    fit: engine_scale                      # -> render_w = round(112*372/682) = 61
+report:
+  events_file: out/last_event.txt          # dummytarget -report compatible text line
+  ready_file: out/ready.json               # written only after first Present+Sync
