@@ -254,6 +254,11 @@ func (s *Server) handleActions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ActionsResponse{Status: "success", Count: len(docs), Actions: docs})
 }
 
+// handleHealth is the liveness answer (§4.3 Health). Every owner-only fact —
+// the ring stats, the cached ledger, the gesture machine's modifier count —
+// is read INSIDE the Peek closure, because sandbox.ModifierKeyEvents and
+// CheckViews are documented owner-thread (the machine is owner-only state,
+// §2.3); nothing here may be hoisted out of the closure.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	var out Health
 	err := s.sb.Peek(r.Context(), "health", func(c *sandbox.Ctx) error {
@@ -283,9 +288,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 				Count:        st.visible,
 				RingUsagePct: st.usagePct,
 			},
-			Pins:        CountStat{Count: len(c.B.Pins)},
-			HeldButtons: c.B.Ring.HeldButtons(),
-			Checks:      chk,
+			Pins: CountStat{Count: len(c.B.Pins)},
+			// §4.5's counted-not-ringed modifiers, from the machine via the
+			// sandbox accessor (row 21's ModifierKeyEvents) — the number this
+			// handler used to hard-code as 0.
+			ModifierKeys: s.sb.ModifierKeyEvents(),
+			HeldButtons:  c.B.Ring.HeldButtons(),
+			Checks:       chk,
 		}
 		if deg {
 			out.Status = "degraded"
@@ -535,6 +544,44 @@ func (s *Server) handlePostPin(w http.ResponseWriter, r *http.Request) {
 		v, ok := pinView(c, sp.ID)
 		if !ok {
 			return fmt.Errorf("pin %q upserted but not found in the fresh view", sp.ID)
+		}
+		out = v
+		return nil
+	})
+	if opErr != nil {
+		s.failWith(w, r, opErr, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleGetPin is GET /pins/{id}: the ViewPin of ONE already-pinned pin,
+// read with a Peek so nothing about the scene changes (POST /pins is an
+// upsert — re-POSTing to read a pin back would move it, re-resolve its
+// render and repaint). The answer is EXACTLY the shape POST /pins returns
+// (§4.3 ViewPin: render, engine_scale, at_engine_scale, scale_ref_w,
+// clipped and the zones with center_client/center_root), because it is the
+// same pinView/board.ViewAt path — there is no second, read-only struct.
+//
+// Errors: 400 (the {id} is outside ^[A-Za-z0-9_.:/-]{1,MaxIDLen}$ — checked
+// BEFORE the owner is touched, because a malformed id is the caller's typo,
+// not a scene question), 404 pin_not_found (names the id AND every known
+// id, the DELETE /pins/{id} convention), 503 not_ready, 504 sandbox_timeout.
+func (s *Server) handleGetPin(w http.ResponseWriter, r *http.Request) {
+	if e := s.readyErr(); e != nil {
+		s.fail(w, r, e)
+		return
+	}
+	id := r.PathValue("id")
+	if err := checkPinID(id, s.lim.MaxIDLen); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var out ViewPin
+	opErr := s.sb.Peek(r.Context(), "pin.get:"+id, func(c *sandbox.Ctx) error {
+		v, ok := pinView(c, id)
+		if !ok {
+			return pinNotFound(id, c.B)
 		}
 		out = v
 		return nil

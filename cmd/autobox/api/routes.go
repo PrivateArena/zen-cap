@@ -25,7 +25,7 @@ func (s *Server) routes() []routeDef {
 			Summary:         "self-describing catalog: every route, every param with its bound and default, a concrete example request and response, and the exact error codes (mirrors GET /automation/actions)",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4445/actions`,
-			ExampleResponse: `{"status":"success","count":22,"actions":[{"method":"GET","path":"/health","summary":"liveness, ready flag, counters, held_buttons, self-check ledger","params":[],"example":"curl -s http://127.0.0.1:4445/health","errors":["405"]}]}`,
+			ExampleResponse: `{"status":"success","count":23,"actions":[{"method":"GET","path":"/health","summary":"liveness, ready flag, counters, held_buttons, self-check ledger","params":[],"example":"curl -s http://127.0.0.1:4445/health","errors":["405"]}]}`,
 			Errors:          []string{"405"},
 		}, s.handleActions},
 
@@ -35,7 +35,7 @@ func (s *Server) routes() []routeDef {
 			Summary:         "liveness, ready flag, counters, held_buttons, self-check ledger. Exempt from the not_ready gate.",
 			Params:          nil,
 			Example:         `curl -s http://127.0.0.1:4445/health`,
-			ExampleResponse: `{"status":"ok","ready":true,"version":"0.1.0","display":":99","win_id":"0x3a00001","http":"127.0.0.1:4445","pid":4242,"uptime_ms":5120,"seq":4,"events":{"count":4,"cap":4096,"first_seq":0,"dropped":0,"ring_usage_pct":0.1},"pins":{"count":2},"modifier_key_events":0,"held_buttons":[],"checks":[]}`,
+			ExampleResponse: `{"status":"ok","ready":true,"version":"0.1.0","display":":99","win_id":"0x3a00001","http":"127.0.0.1:4445","pid":4242,"uptime_ms":5120,"seq":4,"events":{"count":4,"cap":4096,"first_seq":0,"dropped":0,"ring_usage_pct":0.1},"pins":{"count":2},"modifier_key_events":2,"held_buttons":[],"checks":[]}`,
 			Errors:          []string{"405", "504"},
 		}, s.handleHealth},
 
@@ -92,6 +92,18 @@ func (s *Server) routes() []routeDef {
 			ExampleResponse: `{"id":"december_crop","image":"sha256:1f9a10181d08","image_origin":"http","natural":[1,1],"scale_ref_w":682,"at":[0,40],"render":[0,0],"fit":"engine_scale","render_scale":0.544574780058651,"engine_scale":0.5454545454545454,"at_engine_scale":false,"engine_scale_in_band":true,"visible":true,"client_rect":[0,40,0,0],"clipped":false,"zones":[{"id":"claim_btn","rect_source":[0,0,1,1],"rect_client":[0,40,0,0],"center_client":[0,40],"center_root":[0,40],"area_source_px":1}]}`,
 			Errors:          []string{"400", "405", "413", "415", "503", "504"},
 		}, s.handlePostPin},
+
+		{"GET /pins/{id}", "Peek", ActionDoc{
+			Method:  "GET",
+			Path:    "/pins/{id}",
+			Summary: "read ONE pinned pin as the exact ViewPin POST /pins returns (render, engine_scale, at_engine_scale, scale_ref_w, clipped, zones with center_client/center_root) — a Peek: no repaint, no upsert side effect, so a scale audit costs nothing",
+			Params: []ParamDoc{
+				{Name: "id", In: "path", Type: "string", Required: true, Bound: "^[A-Za-z0-9_.:/-]{1,64}$ (Limits.MaxIDLen, flag -max-id-len); must name an existing pin (else 404 listing known ids)", Description: "the same id POST /pins accepted; GET /board lists them"},
+			},
+			Example:         `curl -s http://127.0.0.1:4445/pins/december_crop`,
+			ExampleResponse: `{"id":"december_crop","image":"imgs/save_december_crop.png","image_origin":"spec","natural":[112,20],"scale_ref_w":682,"at":[0,40],"render":[61,11],"fit":"engine_scale","render_scale":0.5446428571428571,"engine_scale":0.5454545454545454,"at_engine_scale":true,"engine_scale_in_band":true,"visible":true,"client_rect":[0,40,61,11],"clipped":false,"zones":[{"id":"claim_btn","rect_source":[61,220,61,11],"rect_client":[33,261,33,6],"center_client":[49,264],"center_root":[49,264],"area_source_px":671}]}`,
+			Errors:          []string{"400", "404", "405", "503", "504"},
+		}, s.handleGetPin},
 
 		{"DELETE /pins/{id}", "Do", ActionDoc{
 			Method:  "DELETE",

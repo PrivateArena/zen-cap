@@ -680,7 +680,7 @@ func TestEmbeddedShopeeSpecValidatesAndCarriesTheScaleRule(t *testing.T) {
 		t.Errorf("plate render_w = %d, want 372", pp.RenderW)
 	}
 	// the zone from the spec survived the hop as a source-px board.Zone
-	if len(pp.Zones) != 1 || pp.Zones[0].ID != "claim_btn" || pp.Zones[0].Rect != (board.Rect{X: 61, Y: 220, W: 61, H: 11}) {
+	if len(pp.Zones) != 1 || pp.Zones[0].ID != "claim_btn" || pp.Zones[0].Rect != (board.Rect{X: 309, Y: 175, W: 61, H: 11}) {
 		t.Errorf("claim_btn zone did not survive ToPinOpts: %+v", pp.Zones)
 	}
 }

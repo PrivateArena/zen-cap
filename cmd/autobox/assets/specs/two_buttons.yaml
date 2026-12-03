@@ -1,0 +1,92 @@
+# assets/specs/two_buttons.yaml — blueprint row 30 (plan §4.2 shape, D12
+# embedded assets). It reproduces the OLD xvfb-lab geometry EXACTLY, so the
+# historical numbers in .scratch/xvfb-lab/README.md stay checkable:
+#
+#   "save.png → window 300x200+120+520, image at client (60,100) → centre = root (236,630)"
+#
+# Two sprites stand in for the lab's two target windows, each at the CLIENT
+# position the lab used for it (the lab: save.png at client (60,100) in
+# 300x200+120+520, play_button.png at client (100,40) in 300x180+800+560). One
+# 300x200 board can hold both, and the arithmetic the lab pinned is per-sprite;
+# only the ROOT points of the second one differ, because there is one window here.
+#
+# WHY fit: none + scale: 1 AND NOT engine_scale (§4.1's trap, spelled out):
+# the lab's centre only comes out if the 112x20 sprite is painted 1:1.
+#
+#   crop at client (60,100), render 112x20  ->  centre (60+112/2, 100+20/2) = (116,110)
+#   window at root (120,520)                ->  centre root (116+120, 110+520) = (236,630)  == lab
+#
+# With fit: engine_scale the render width is round(natural_w*capture_w/scale_ref_w)
+# = round(112*300/112) = **300 px** (scale_ref_w defaults to natural_w = 112,
+# capture_w is the 300-px client; the height follows the same rule,
+# round(20*300/112) = 54): the sprite would be blown up to the whole window
+# width, its centre at client (60+150, 100+27) = (210,127) / root (330,647) —
+# the lab's number, destroyed. That is exactly the silent wrong-scale class
+# §4.1 exists to prevent, which is why this board pins the scale EXPLICITLY.
+#
+# scale_ref_w is therefore declared as **300**, not 682: §4.1's definition is
+# "the width of the capture in which this image's pixels have their natural
+# size", and on THIS board that capture is the 300-px client the sprite is
+# painted 1:1 into. Then the engine's f = capture_w/scale_ref_w = 300/300 = 1,
+# which equals the painted render/natural = 112/112 = 1, so the crop reports
+# at_engine_scale: true and checks.pinNotAtEngineScale (error) stays silent.
+#
+# WHAT A zen-cap SCRIPT MUST DO AGAINST THIS BOARD: capture.scope is `window`,
+# so the frame the engine grabs is 300 px wide (GET /geometry .capture_w) and
+# f = capture_w/scale_ref. The script must therefore NOT pass scale_ref at all
+# (no scale_ref -> no resample -> f = 1, the size the artwork is painted at).
+# If a number is passed it is 300. Copying `scale_ref: 682` from
+# shopee_plate.yaml would make the engine search round(112*300/682) = 49 px
+# while the screen shows 112 px — a guaranteed miss that reads as "the matcher
+# is broken" (§4.1/FM3).
+window:
+  name: Autobox              # WM_NAME and WM_CLASS instance
+  class: Autobox             # WM_CLASS class -> what window:{class:Autobox} resolves
+  width: 300                 # the lab window, to the px: 300x200+120+520
+  height: 200
+  x: 120
+  y: 520
+  override_redirect: false
+  helper: false
+  always_on_top: false
+capture:
+  scope: window              # capture_w == 300 == the client width (see the header note)
+  width: 0
+background:
+  # NOT flat "202020", on purpose. .scratch/xvfb-lab/README.md finding 1 is
+  # this exact scene: play_button.png, ABSENT from the screen, scored 0.914
+  # against a flat #202020 panel (the default threshold is 0.90) while the real
+  # glyph scored 1.000 — a flat template is within colour distance of a flat
+  # panel, so a flat backdrop under flat artwork manufactures hits. A checker
+  # (16-px cells, "202020" as the dark tone) leaves no flat field to match, so a
+  # hit means the ARTWORK was seen. The lab's own windows were flat panels:
+  # that is the bug the lab found, and this board must not re-create it.
+  mode: checker
+  color: "202020"
+  seed: 1
+overlay:
+  mode: off                  # off => on-screen bytes == GET /board.png (§2.2)
+  grid: 0
+  resample: catmullrom
+pins:
+  - id: december_button      # the lab's save.png target
+    image: autobox://imgs/save_december_crop.png   # 112x20, EMBEDDED (D12)
+    at: [60, 100]            # the lab's client position, to the px
+    fit: none                # painted at the file's own size, NOT resampled
+    scale: 1.0               # render 112x20 == natural (see the header)
+    scale_ref_w: 300         # pixels are natural in a 300-wide capture => f = 1
+    zones:
+      - id: december_btn
+        rect: [0, 0, 112, 20]        # SOURCE px: the whole sprite is the button
+        note: "centre == client (116,110) == root (236,630): the lab's expected click point"
+  - id: play_button          # the lab's OTHER window's target (54x45)
+    image: autobox://imgs/play_button.png
+    at: [100, 40]            # the client position the lab used for this sprite;
+                             # clear of december_button (y 100..120), inside the board
+    fit: none
+    scale: 1.0               # render 54x45 == natural
+    scale_ref_w: 300
+    zones:
+      - id: play_btn
+        rect: [0, 0, 54, 45]         # SOURCE px
+        note: "centre == client (127,62) == root (247,582); the lab's client centre, its root (927,622) belonged to a window at +800+560"

@@ -1,0 +1,102 @@
+# assets/specs/mirror_560.yaml — blueprint row 30: the 560x1120 scrcpy-mirror
+# shape from AGENTS.md ("a YAML script starts a 560x1120 screen", because on a
+# 1024x768 virtual screen scrcpy shrinks to fit the HEIGHT, and a mirror
+# narrower than ~326 px loses the plate text outright — "Keep the mirror big
+# enough to read"). The window IS the mirror, so a window-scoped run has
+# capture_w == 560 and every render below is resolved against 560.
+#
+# THE ARITHMETIC (§4.1's rule, render_w = round(natural_w*capture_w/scale_ref_w),
+# evaluated by board.RecommendedRenderW in exact integers — asserted headless by
+# TestMirror560SpecRendersTheMirrorWidth / TestTwoButtonsSpecReproducesTheLabGeometry
+# in cmd/autobox/assets/specs_test.go):
+#
+#   phone_screen  natural 372x767, scale_ref_w defaults to 372 (the file IS the
+#                 capture) -> render_w = round(372*560/372) = 560  (mirror width,
+#                 filled exactly) ; render_h = round(767*560/372) = 1155
+#                 engine f = 560/372 = 1.505  (inside the 0.4..2.5 plausibleScale band)
+#
+#   december_crop natural 112x20, scale_ref_w 682 (cut from a 682-wide frame)
+#                 -> render_w = round(112*560/682) = **92**  (112*560 = 62720,
+#                    62720/682 = 91 remainder 658, and 658 >= 682-658=24, so it
+#                    rounds UP to 92)
+#                 -> render_h = round(20*560/682) = 16       (11200/682 = 16 r 288,
+#                    288 < 682-288=394, so it rounds DOWN to 16)
+#                 engine f = 560/682 = 0.821 — PASS 682 AS THE STEP's scale_ref.
+#
+# WHERE THE ARTWORK IS (measured with zen-cap's OWN matcher, not with a
+# hand-made scan): the 112x20 crop resampled by 372/682 to 61x11 best-matches the
+# 372-wide plate at top-left (309,175) — score 0.9060, correlation 0.9281, the
+# same numbers pkg/automation/doc_numbers_test.go quotes for this pair.
+# FindImageScaled reports the template's TOP-LEFT, so:
+#   zone rect (plate source px) = [309,175,61,11]   <- the button
+#   crop pin at (client px)     = MapRect(309,175) by 560/372 = (465,263)
+# and a script that wants the button CENTRE clicks found + (render_w/2, render_h/2)
+# = found + (46,8) here — see the note at the bottom about the engine's
+# top-left convention.
+#
+# THE PLATE CLIPS — AND THAT IS A WARN, NOT AN ERROR: render_h 1155 in a
+# 1120-px client hangs 35 px off the bottom ("~34 px" is the same number before
+# the round: 767*560/372 = 1154.6, and RecommendedRenderW rounds half away from
+# zero). checks emits
+# `pinClipped` at level **warn** (cmd/autobox/checks/checks.go checkPinClipped)
+# because the cut strip is plate artwork with no zone in it — the ledger says
+# which part is never painted, and `-check` still exits 0. Only a zone centre
+# pointing at a clipped-out pixel would be a real problem (FM7), and none does:
+# the banner zone ends at client y = 271.
+#
+# The board is also TALLER than xvfb.sh's nominal 1280x800 screen, so `-check`
+# (and /health on :99) additionally report `boardOffscreen` (warn, missing_h
+# 320): the engine would capture black for the part below y=800 (AGENTS.md
+# "Coordinates and grabbability"). Run it on a tall screen to see the whole
+# mirror:  BOX_RES=1280x1280x24 ./xvfb.sh up
+window:
+  name: Autobox
+  class: Autobox
+  width: 560                 # the scrcpy mirror's client width == capture_w
+  height: 1120
+  x: 0
+  y: 0
+  override_redirect: false
+  helper: false
+  always_on_top: false
+capture:
+  scope: window              # window-scoped run => capture_w = 560
+  width: 0
+background:
+  # `noise`, not a flat panel: the plate covers every pixel of this board, so
+  # the mode is never visible while the plate is pinned — but a hidden or
+  # moved pin must not leave a flat #202020 field for a flat template to match
+  # (.scratch/xvfb-lab/README.md finding 1). Seed 1 keeps it deterministic.
+  mode: noise
+  color: "202020"
+  seed: 1
+overlay:
+  mode: off
+  grid: 0
+  resample: catmullrom
+pins:
+  - id: phone_screen
+    image: autobox://imgs/shopee_plate_372.png     # 372x767 whole-frame capture
+    at: [0, 0]
+    fit: engine_scale        # no scale_ref_w -> 372 == natural_w -> render 560x1155
+    zones:
+      - id: same_banner_372px
+        rect: [309, 175, 61, 11]     # SOURCE px of THIS pinned file (the 372 plate)
+        note: "the December save banner in the plate's own px; the crop pin below declares the SAME button in crop px"
+  - id: december_crop
+    image: autobox://imgs/save_december_crop.png   # 112x20, cut from a 682-wide frame
+    scale_ref_w: 682         # PASS THIS AS THE STEP's scale_ref (f = 560/682 = 0.821)
+    at: [465, 263]           # MapRect of plate px (309,175) by 560/372 (see header)
+    fit: engine_scale        # -> render 92x16 = round(112*560/682) x round(20*560/682)
+    zones:
+      - id: claim_btn
+        rect: [0, 0, 112, 20]        # SOURCE px: the whole crop is the button
+        note: "the same banner as phone_screen/same_banner_372px, declared in crop px; hit-test resolves to this pin (defined later, equal area — §4.6 tie rule)"
+# NOTE on zone ids vs shopee_plate.yaml: BOTH specs declare a zone called
+# claim_btn on the december_crop pin, which IS the button (the whole 112x20
+# sprite). The plate pins carry the same button in plate px under
+# same_banner_372px / claim_btn. The rect is measured, not guessed — see the
+# header for the matcher numbers.
+#
+# No `report:` block: this example board is driven over HTTP (§4.3) and
+# -check must pass from /tmp with nothing on disk (D12).

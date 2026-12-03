@@ -80,6 +80,8 @@ func TestBadParams400(t *testing.T) {
 		{http.MethodPost, "/pins", map[string]any{"id": "ok", "image": "x.png", "image_b64": staticPNG8, "at": []int{0, 0}}, "exactly one"},
 		{http.MethodPost, "/zones", map[string]any{"pin_id": "p1", "zone": map[string]any{"id": "z", "rect": []int{0, 1, 2}}}, "exactly 4"},
 		{http.MethodPatch, "/pins/p1", map[string]any{}, "visible"},
+		{http.MethodGet, "/pins/bad!id", nil, "^[A-Za-z0-9_.:/-]+$"},
+		{http.MethodGet, "/pins/" + strings.Repeat("l", 65), nil, "over Limits.MaxIDLen"},
 	}
 	for _, c := range cases {
 		var rd io.Reader
@@ -116,6 +118,7 @@ func TestUnknownPin404(t *testing.T) {
 	for _, c := range []struct{ method, path string }{
 		{http.MethodDelete, "/pins/ghost"},
 		{http.MethodPatch, "/pins/ghost"},
+		{http.MethodGet, "/pins/ghost"},
 	} {
 		resp, raw := e.do(c.method, c.path, nil)
 		if c.method == http.MethodPatch {
@@ -544,6 +547,146 @@ func TestHealthCounters(t *testing.T) {
 	}
 }
 
+// TestHealthModifierKeyEvents — §4.5 counts a modifier press instead of
+// ringing it, and Health.modifier_key_events (§4.3) is the ONLY place that
+// count is observable. Before P10 the handler answered a hard 0; this test
+// pushes real RawKeyPress raws through sb.Raw() (the same ingest path
+// xwindow's Pump uses) and reads the number back from /health, which is what
+// proves the accessor is called INSIDE the owner (Peek) and not from a
+// handler goroutine racing the machine.
+func TestHealthModifierKeyEvents(t *testing.T) {
+	e := newEnv(t, true, spec.Limits{}, 0)
+
+	var before Health
+	e.mustStatus2(http.MethodGet, "/health", nil, http.StatusOK, &before)
+	if before.ModifierKeys != 0 {
+		t.Fatalf("fresh board: modifier_key_events = %d, want 0", before.ModifierKeys)
+	}
+
+	// 3 modifier PRESSES (keycode 50 == X's Shift_L, 37 == Control_L) plus
+	// their releases: only the presses count (§4.5).
+	e.injectKey(t, "Shift_L", 50, true)
+	e.injectKey(t, "Control_L", 37, true)
+	e.injectKey(t, "Shift_L", 50, true)
+	// A NON-modifier key: it becomes a `key` event in the ring and must NOT
+	// move the counter — otherwise the number is just "key presses".
+	e.injectKey(t, "a", 38, true)
+
+	after := e.waitModifiers(t, 3)
+	t.Logf("/health.modifier_key_events before=%d after=%d (3 modifier presses + 3 modifier releases + 1 plain 'a' press+release)",
+		before.ModifierKeys, after.ModifierKeys)
+	if after.ModifierKeys != 3 {
+		t.Errorf("modifier_key_events = %d, want 3 (Shift_L, Control_L, Shift_L; releases and the plain key must not count)", after.ModifierKeys)
+	}
+
+	// The other half of §4.5: the modifiers were COUNTED, not ringed, so the
+	// only `key` event in the ring is the plain key.
+	var er EventsResponse
+	e.mustStatus2(http.MethodGet, "/events?since=0&kind=key", nil, http.StatusOK, &er)
+	if len(er.Events) != 1 || er.Events[0].Key != "a" {
+		t.Errorf("ring key events = %d %+v, want exactly one with key=a (modifiers are counted, not ringed)", len(er.Events), er.Events)
+	}
+}
+
+// ---- GET /pins/{id} (P10: read a pinned pin's ViewPin without re-POSTing) ----
+
+// TestGetPinReturnsThePostedViewPin: the answer is the EXACT ViewPin shape
+// POST /pins returns — asserted as byte-equal bodies, because "same shape" is
+// a claim about the JSON, not about a Go type that happens to be reused.
+func TestGetPinReturnsThePostedViewPin(t *testing.T) {
+	e := newEnv(t, true, spec.Limits{}, 0)
+	// A non-zero client origin, so *_client and *_root cannot be the same
+	// number by accident (the tautology AGENTS.md's coordinate section warns
+	// about: root must be client + an INDEPENDENT client origin).
+	e.fake.setClientOrigin(120, 520)
+	body := map[string]any{
+		"id": "december_crop", "image_b64": staticPNG8, "at": []int{6, 8},
+		// fit none paints the 8x8 file 1:1, and scale_ref_w == capture_w
+		// (testW) makes the engine's f == 1: this pin IS at engine scale.
+		"fit":         "none",
+		"scale_ref_w": testW,
+		"zones":       []map[string]any{{"id": "btn", "rect": []int{0, 0, 8, 8}, "note": "the whole sprite"}},
+	}
+	code, posted := e.doJSON(http.MethodPost, "/pins", body, nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /pins: %d %s", code, posted)
+	}
+
+	code, got := e.doJSON(http.MethodGet, "/pins/december_crop", nil, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /pins/december_crop: %d %s", code, got)
+	}
+	if string(got) != string(posted) {
+		t.Errorf("GET /pins/{id} is not the POST /pins answer:\n POST %s\n GET  %s", posted, got)
+	}
+	var vp ViewPin
+	if err := json.Unmarshal(got, &vp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	// The §4.3 field set the gap was about.
+	if vp.ScaleRefW != testW || vp.Fit != "none" || vp.EngineScale != 1 || !vp.AtEngineScale || !vp.EngineScaleInBand {
+		t.Errorf("scale fields = scale_ref_w %d fit %q engine_scale %v at_engine_scale %v in_band %v",
+			vp.ScaleRefW, vp.Fit, vp.EngineScale, vp.AtEngineScale, vp.EngineScaleInBand)
+	}
+	if vp.Render[0] != 8 || vp.Render[1] != 8 || vp.Clipped || !vp.Visible {
+		t.Errorf("render %v clipped %v visible %v", vp.Render, vp.Clipped, vp.Visible)
+	}
+	if len(vp.Zones) != 1 {
+		t.Fatalf("zones = %v, want the one posted", vp.Zones)
+	}
+	z := vp.Zones[0]
+	// at (6,8) + a zone covering the whole 8x8 sprite => client centre (10,12),
+	// root centre (10+120, 12+520).
+	if z.CenterClient[0] != 10 || z.CenterClient[1] != 12 {
+		t.Errorf("center_client = %v, want [10 12]", z.CenterClient)
+	}
+	if z.CenterRoot[0] != 130 || z.CenterRoot[1] != 532 {
+		t.Errorf("center_root = %v, want [130 532] (center_client + the 120,520 client origin)", z.CenterRoot)
+	}
+	// A GET must not touch the pixels (Peek, not Do).
+	base := e.fake.presentCount()
+	e.mustStatus(http.MethodGet, "/pins/december_crop", nil, http.StatusOK)
+	if e.fake.presentCount() != base {
+		t.Errorf("GET /pins/{id} repainted the board (%d → %d presents): it must be a Peek", base, e.fake.presentCount())
+	}
+	// GET /board is the SCENE shape (what POST /board accepts, §4.3), NOT the
+	// ViewPin shape — that is exactly why this route exists: the scene answer
+	// carries no render/engine_scale/at_engine_scale. Assert only that the
+	// same pin is listed there, so the two answers cannot disagree about IDs.
+	var scene struct {
+		Pins []spec.Pin `json:"pins"`
+	}
+	e.mustStatus2(http.MethodGet, "/board", nil, http.StatusOK, &scene)
+	if len(scene.Pins) != 1 || scene.Pins[0].ID != vp.ID || scene.Pins[0].ScaleRefW != vp.ScaleRefW {
+		t.Errorf("GET /board pins = %+v, want the one pin %q with scale_ref_w %d", scene.Pins, vp.ID, vp.ScaleRefW)
+	}
+}
+
+// TestGetPin404NamesKnownIDs is the DELETE convention on the read path: the
+// message names the id AND every known id.
+func TestGetPin404NamesKnownIDs(t *testing.T) {
+	e := newEnv(t, true, spec.Limits{}, 0)
+	e.postPin(t, "alpha", []int{0, 0})
+	e.postPin(t, "beta", []int{10, 10})
+	resp, raw := e.do(http.MethodGet, "/pins/ghost", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /pins/ghost: %d %s", resp.StatusCode, raw)
+	}
+	var eb struct {
+		Status string `json:"status"`
+		Code   string `json:"code"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &eb); err != nil || eb.Status != "error" || eb.Code != "pin_not_found" {
+		t.Fatalf("GET /pins/ghost: not the pin_not_found envelope: %s", raw)
+	}
+	for _, want := range []string{"ghost", "alpha", "beta"} {
+		if !strings.Contains(eb.Error, want) {
+			t.Errorf("404 %q does not name %q", eb.Error, want)
+		}
+	}
+}
+
 // ---- /actions completeness (D11) ----
 
 func TestActionsCompleteness(t *testing.T) {
@@ -616,6 +759,7 @@ func TestActionsCompleteness(t *testing.T) {
 	//    least once somewhere in the suite — sanity: /actions lists them.
 	want := map[string][]string{
 		"POST /pins":        {"413", "415", "503", "504"},
+		"GET /pins/{id}":    {"400", "404", "503"},
 		"GET /events":       {"400"},
 		"GET /events/wait":  {"408"},
 		"GET /frame.png":    {"409"},

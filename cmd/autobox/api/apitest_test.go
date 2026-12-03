@@ -210,6 +210,16 @@ func (f *fakePresenter) setPointer(p image.Point, inWin bool) {
 	f.ptr, f.inWindow = p, inWin
 }
 
+// setClientOrigin moves the fake window's root-relative client origin, so a
+// test can tell *_client from *_root apart instead of asserting on two
+// identical numbers (the owner re-reads LiveGeometry per op, §2.3).
+func (f *fakePresenter) setClientOrigin(x, y int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.geo.Client.X, f.geo.Client.Y = x, y
+	f.geo.Frame.X, f.geo.Frame.Y = x, y
+}
+
 // presentCount is the reset-no-repaint gate's counter.
 func (f *fakePresenter) presentCount() int { return f.countCalls("present") }
 
@@ -470,6 +480,44 @@ func (e *testEnv) injectRelease(t *testing.T, client image.Point) {
 	t.Helper()
 	root := image.Point{X: client.X + e.fake.geo.Client.X, Y: client.Y + e.fake.geo.Client.Y}
 	e.sb.Raw() <- board.Raw{Kind: board.RawRelease, Scope: "client", Detail: 1, Client: client, Root: root, T: time.Now().Add(12 * time.Millisecond)}
+}
+
+// injectKey pushes one key press (and, when releaseMS > 0, its release)
+// through sb.Raw() with the keysym NAME the Pump would have decoded
+// (xwindow.KeyMap.Name -> board.Raw.Key, §4.5). A modifier name is COUNTED by
+// the machine and never ringed; a plain name becomes a `key` event.
+func (e *testEnv) injectKey(t *testing.T, name string, keycode uint8, withRelease bool) {
+	t.Helper()
+	p := image.Point{X: 4, Y: 4}
+	root := image.Point{X: p.X + e.fake.geo.Client.X, Y: p.Y + e.fake.geo.Client.Y}
+	now := time.Now()
+	e.sb.Raw() <- board.Raw{Kind: board.RawKeyPress, Scope: "client", Detail: keycode, Key: name, Client: p, Root: root, T: now}
+	if !withRelease {
+		return
+	}
+	select {
+	case e.sb.Raw() <- board.Raw{Kind: board.RawKeyRelease, Scope: "client", Detail: keycode, Key: name, Client: p, Root: root, T: now.Add(9 * time.Millisecond)}:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("key release %q: the raw channel is stuck", name)
+	}
+}
+
+// waitModifiers polls GET /health until modifier_key_events reaches want (the
+// agent-side cursor pattern: the raw is queued asynchronously, so the count is
+// polled, not assumed).
+func (e *testEnv) waitModifiers(t *testing.T, want uint64) Health {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var h Health
+	for time.Now().Before(deadline) {
+		e.mustStatus2(http.MethodGet, "/health", nil, http.StatusOK, &h)
+		if h.ModifierKeys >= want {
+			return h
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("modifier_key_events never reached %d (last %d); stdout:\n%s", want, h.ModifierKeys, e.out.String())
+	return h
 }
 
 // waitEvents polls the events endpoint until at least want matching events

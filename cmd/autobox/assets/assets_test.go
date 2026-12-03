@@ -10,8 +10,10 @@ import (
 	_ "image/png"
 )
 
-// Row-40 manifest: the three re-imported PNGs, one synthetic sprite, and the
-// embedded example spec must all be present under their embedded names.
+// Row-40/row-30 manifest: the three re-imported PNGs, one synthetic sprite, and
+// the three embedded example specs must all be present under their embedded
+// names (a spec renamed or dropped fails here, not in a `-check` that cannot
+// find its own scene).
 func TestNamesContainsManifest(t *testing.T) {
 	want := []string{
 		"imgs/shopee_plate_372.png",
@@ -19,6 +21,8 @@ func TestNamesContainsManifest(t *testing.T) {
 		"imgs/play_button.png",
 		"imgs/grid_sprite.png",
 		"specs/shopee_plate.yaml",
+		"specs/two_buttons.yaml",
+		"specs/mirror_560.yaml",
 	}
 	names := Names()
 	got := map[string]bool{}
@@ -105,11 +109,11 @@ func TestEmbeddedSpecIsReadableYAML(t *testing.T) {
 		t.Fatal("embedded spec is empty")
 	}
 	for _, want := range []string{
-		"shopee_plate_372.png",    // the autobox:// image reference
-		"save_december_crop.png",  // the crop pin
-		"scale_ref_w: 682",        // the ×0.545 declaration
-		"class: Autobox",          // what zen-cap's window:{class:…} resolves
-		"rect: [61, 220, 61, 11]", // the claim_btn zone in SOURCE px
+		"shopee_plate_372.png",     // the autobox:// image reference
+		"save_december_crop.png",   // the crop pin
+		"scale_ref_w: 682",         // the ×0.545 declaration
+		"class: Autobox",           // what zen-cap's window:{class:…} resolves
+		"rect: [309, 175, 61, 11]", // the claim_btn zone in SOURCE px (measured)
 	} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("embedded spec does not mention %q", want)
