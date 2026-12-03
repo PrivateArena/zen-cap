@@ -537,14 +537,26 @@ leg_b() { # the find_and_click script lands on the zone CENTRE, root==client+ori
     local geo_ok; geo_ok=$(curl -s "$BOX_API/geometry" | jq --argjson e "$ev" \
         '($e.client[0] + .client[0] == $e.root[0]) and ($e.client[1] + .client[1] == $e.root[1])')
     # the report line the historical verify.sh:141 matcher greps (the counter is
-    # the sandbox's own 1-based click count, so it is not pinned here)
+    # the sandbox's own 1-based click count, so it is not pinned here). The
+    # WINDOW point is DERIVED, never hardcoded here: `click x:-1 y:-1` lands on
+    # the engine's found point, which IS the match CENTRE
+    # (pkg/automation/finder.go:408 `X: cx+nW/2, Y: cy+nH/2`), i.e. the centre of
+    # the zone the fixture declares — exactly what GET /pins/{id} publishes as
+    # zones[].center_client. On the shopee_plate board that is (309,215), the
+    # number assets/specs_test.go (TestShopeePlateZoneIsWhereTheCropMatches)
+    # pins to zen-cap's own matcher; read it live so this grep cannot rot.
+    local want_win; want_win=$(curl -s "$BOX_API/pins/december_crop" \
+        | jq -r '.zones[] | select(.id=="claim_btn") | .center_client | @csv')
+    if ! echo "$want_win" | grep -Eq '^[0-9]+,[0-9]+$'; then
+        e2e_fail "leg (b)  GET /pins/december_crop returned no claim_btn center_client (got '$want_win') — cannot check the report line"; return
+    fi
     local report_ok=0
-    grep -Eq '^click [0-9]+ at root \([0-9]+,[0-9]+\) window \(339,220\) button 1$' "$OUT/last_event.txt" 2>/dev/null && report_ok=1
+    grep -Eq "^click [0-9]+ at root \([0-9]+,[0-9]+\) window \($want_win\) button 1\$" "$OUT/last_event.txt" 2>/dev/null && report_ok=1
     if [ "$step_ok" = "true" ] && [ "$zone" = "claim_btn" ] && [ "$offmax" -le 2 ] \
         && [ "$geo_ok" = "true" ] && [ "$report_ok" = "1" ]; then
-        e2e_pass "leg (b)  script ok, kind:click zone=$zone |offset|<=$offmax, root==client+origin, report line matches verify.sh pattern: $(cat "$OUT/last_event.txt" 2>/dev/null)"
+        e2e_pass "leg (b)  script ok, kind:click zone=$zone |offset|<=$offmax, root==client+origin, report line matches verify.sh pattern on window ($want_win) [center_client]: $(cat "$OUT/last_event.txt" 2>/dev/null)"
     else
-        e2e_fail "leg (b)  step_ok=$step_ok zone=$zone max|offset|=$offmax root==client+origin:$geo_ok report:$report_ok — event: $(echo "$ev" | jq -c '{client,root,press_hit}')"
+        e2e_fail "leg (b)  step_ok=$step_ok zone=$zone max|offset|=$offmax root==client+origin:$geo_ok report:$report_ok (want window ($want_win) in $OUT/last_event.txt) — event: $(echo "$ev" | jq -c '{client,root,press_hit}')"
     fi
 }
 
@@ -601,28 +613,32 @@ leg_d() { # drag: kind:drag, a real trail, duration, moved
     fi
 }
 
-leg_e() { # scroll amount 3 -> exactly one scroll{ticks:3}, zero unmatched
+leg_e() { # scroll amount 3 -> exactly one scroll{ticks:3}, zero unmatched, NO second input
     local before_seq; before_seq=$(e2e_seq)
     local steps='[{"action":"scroll","direction":"down","amount":3,"x":100,"y":400}]'
     curl -s -X POST "$BOX_ZENCAP_API/automation/exec" \
         -d "$(jq -n --arg c "$BOX_WINDOW_CLASS" --argjson s "$steps" '{class:$c, steps:$s}')" \
         >"$OUT/e2e_scroll.json"
-    sleep 0.3   # let every coalesced release settle (50 ms window) and pass
-    # The machine flushes a quiet scroll accumulator in Feed's PRE-FLUSH, i.e.
-    # when the NEXT raw arrives after the gap (and nextWake only arms a timer
-    # while a button is held) — so the final group needs one more input event
-    # to surface. A harmless click flushes it.
-    curl -s -X POST "$BOX_ZENCAP_API/automation/exec" \
-        -d "$(jq -n --arg c "$BOX_WINDOW_CLASS" '{class:$c, steps:[{action:"click",x:100,y:500,button:"left"}]}')" \
-        >"$OUT/e2e_scroll_flush.json"
-    sleep 0.2
-    local n_ticks unmatched
-    n_ticks=$(curl -s "$BOX_API/events?since=$before_seq&kind=scroll" | jq '[.events[] | select(.scroll_ticks == 3)] | length')
-    unmatched=$(curl -s "$BOX_API/events?since=$before_seq&kind=unmatched_press" | jq '.events | length')
-    if [ "$n_ticks" = "1" ] && [ "$unmatched" = "0" ]; then
-        e2e_pass "leg (e)  one scroll{ticks:3}, zero unmatched_press"
+    # NO flush click, NO settle-and-sleep: §4.5 says a derived event keeps its
+    # raw siblings and arrives on its OWN — the owner arms its select timer on
+    # Machine.PendingDeadline (sandbox.nextWake), so the quiet scroll accumulator
+    # expires --scroll-coalesce after the LAST wheel release and nothing else.
+    # The old leg injected a second click to force the flush, which is exactly
+    # the "the fixture needs another input to report the first" behaviour FM22
+    # forbids. Ask /events/wait and MEASURE the arrival instead of sleeping.
+    local t_send; t_send=$(date +%s%3N)
+    local res; res=$(curl -s "$BOX_API/events/wait?since=$before_seq&kind=scroll&timeout=1s")
+    local t_arr; t_arr=$(date +%s%3N)
+    local delay=$(( t_arr - t_send ))
+    local evs; evs=$(echo "$res" | jq '.events // []')
+    local n_all n_ticks
+    n_all=$(echo "$evs" | jq 'length')
+    n_ticks=$(echo "$evs" | jq '[.[] | select(.scroll_ticks == 3)] | length')
+    local unmatched; unmatched=$(curl -s "$BOX_API/events?since=$before_seq&kind=unmatched_press" | jq '.events | length')
+    if [ "$n_ticks" = "1" ] && [ "$n_all" = "1" ] && [ "$unmatched" = "0" ]; then
+        e2e_pass "leg (e)  one scroll{ticks:3}, zero unmatched_press, surfaced ${delay} ms after the step returned with NO second input (--scroll-coalesce 50ms)"
     else
-        e2e_fail "leg (e)  scroll(ticks=3)=$n_ticks (need 1), unmatched=$unmatched (need 0)"
+        e2e_fail "leg (e)  scroll(ticks=3)=$n_ticks of $n_all scroll event(s) (need exactly 1), unmatched=$unmatched (need 0), waited ${delay} ms — $(echo "$evs" | jq -c 'map({seq,kind,scroll_ticks})') (408 = never emitted: $(echo "$res" | jq -c 'del(.events)' 2>/dev/null))"
     fi
 }
 

@@ -305,7 +305,6 @@ type Sandbox struct {
 	lastEvent     *board.Event  // newest emitted event; owner-only
 	overlayEvts   []board.Event // recent events the overlay draws (ring buffer, owner-only)
 	clicks        uint64        // -report counter (dummytarget's 1-based `click %d`)
-	lastPressWall time.Time     // wall clock of the last non-scroll press (Machine.Tick timer)
 	fatalErr      error         // owner-only: a dead Sync round-trip (FM24) — Run returns it
 
 	out     *bufio.Writer
@@ -314,7 +313,7 @@ type Sandbox struct {
 	suppr   map[string]bool // messages already suppressed after 8 prints
 	logFile *os.File        // EventsLog, opened lazily on first event
 
-	mu      sync.Mutex // guards: queued, lastOp, primed, readyAt, geo, stopped, lastPress writes
+	mu      sync.Mutex // guards: queued, lastOp, primed, readyAt, geo, stopped
 	queued  int
 	lastOp  string
 	primed  bool
@@ -681,7 +680,8 @@ func (s *Sandbox) Prime() error {
 //     matcher, while a Do delayed by one batch is merely late);
 //  2. then serve up to MaxRequestsPerWakeup queued ops;
 //  3. else block in select on {raw, reqs, ctx.Done, the Machine.Tick
-//     deadline (unmatched-press expiry, FM21), presenter-death}.
+//     deadline (nextWake -> Machine.PendingDeadline: unmatched press, quiet
+//     scroll accumulator, unanswered key), presenter-death}.
 //
 // It returns on: ctx cancellation (ctx.Err()), a closed raw channel (Pump
 // finished on its own — returns nil), a presenter error delivered through
@@ -889,17 +889,30 @@ func (s *Sandbox) newCtx() *Ctx {
 	}
 }
 
-// nextWake is the select deadline for Machine.Tick (FM21's unmatched-press
-// expiry, §3 step 3): "last non-scroll press + UnmatchedAfter", 0 when no
-// button is held. Machine.Tick enforces its own deadline internally, so this
-// estimate may only wake Run EARLY, never late (a press that replaces a
-// pending one resets the machine's clock, not ours — and we re-take the
-// press time on every press raw, so the estimate equals the machine's).
+// nextWake is the select deadline for Machine.Tick (§3 step 3: "time.After
+// (unmatched_press deadline)"), and it is the MACHINE that answers: the
+// expiry of a held press, of a quiet scroll accumulator and of an unanswered
+// key press are three different clocks, and only the machine knows them
+// (Machine.PendingDeadline). 0 means "nothing is pending, block forever".
+//
+// The old version asked HeldButtons() and timed off a wall-clock copy of the
+// last NON-scroll press, so a wheel burst (its release has already un-held
+// button 4-7 by the time Run reaches the select) and a key whose release never
+// came armed no timer at all — their derived events then sat in the machine
+// until the NEXT raw event arrived (the bug box.sh leg (e) used to paper over
+// with a flush click).
+//
+// Tick's own tests use strict `>`, so a deadline that has JUST passed is not
+// yet expirable: re-arm at 1 ms. That cannot spin — every wake runs Tick, and
+// Tick CLEARS whatever it expires (pending=nil, scroll=nil, the key dropped),
+// so at most one extra 1 ms wake per pending item, then PendingDeadline
+// returns ok=false and Run blocks with no timer at all.
 func (s *Sandbox) nextWake() time.Duration {
-	if len(s.machine.HeldButtons()) == 0 {
+	dl, ok := s.machine.PendingDeadline(time.Now())
+	if !ok {
 		return 0
 	}
-	d := s.machine.Cfg.UnmatchedAfter - time.Since(s.lastPressWall)
+	d := time.Until(dl)
 	if d <= 0 {
 		return time.Millisecond
 	}

@@ -894,3 +894,185 @@ func TestPrimeReadiesAndWritesFiles(t *testing.T) {
 		t.Fatalf("second Prime = %v, want ErrNotPrimed", err)
 	}
 }
+
+// ---------------------------------------------------------------- FM22 / §4.5 wake-up timer
+
+func ringCount(t *testing.T, sb *Sandbox) int {
+	t.Helper()
+	all, _ := sb.board.Ring.Since(0, nil, 0)
+	return len(all)
+}
+
+// TestScrollSurfacesWithoutTrailingRaw is the §4.5 promise the old nextWake
+// broke: 3x(press4,release4) and NOTHING ELSE — no trailing raw event, no op
+// through the queue, and no Tick call by this test — must produce exactly one
+// scroll{ticks:3}. A wheel release leaves NOTHING held (press4 holds it, the
+// release unholds it), so the previous "arm a timer only while a button is
+// held" answer armed nothing and the group surfaced only when the NEXT input
+// arrived (box.sh leg (e) used to
+// inject a flush click to hide that). The arrival is additionally timed: a
+// regression to "never emitted" or "emitted only on the next event" fails.
+func TestScrollSurfacesWithoutTrailingRaw(t *testing.T) {
+	f := newFake(200, 100)
+	sb, out := sandboxFor(t, f, Config{SkipPrime: true})
+	coalesce := sb.machine.Cfg.ScrollCoalesce // the plan's --scroll-coalesce 50ms
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- sb.Run(ctx) }()
+
+	p := image.Pt(60, 70)
+	for i := 0; i < 3; i++ {
+		sb.Raw() <- board.Raw{Kind: board.RawPress, Scope: "client", Detail: 4, Client: p, Root: p, T: time.Now()}
+		sb.Raw() <- board.Raw{Kind: board.RawRelease, Scope: "client", Detail: 4, Client: p, Root: p, T: time.Now()}
+	}
+	// The last line that touches sb.Raw(). Everything below is observation.
+	lastRelease := time.Now()
+
+	wctx, wcancel := context.WithTimeout(ctx, 1*time.Second)
+	defer wcancel()
+	// Wait returns the INSTANT the event lands, so `delay` is the flush latency.
+	evs, err := sb.board.Ring.Wait(wctx, 0, board.KindSet{"scroll": {}}, 1)
+	if err != nil {
+		t.Fatalf("no scroll event with no further input sent: %v\nstdout:\n%s", err, outText(out))
+	}
+	delay := time.Since(lastRelease)
+	if len(evs) != 1 {
+		t.Fatalf("scroll events = %d, want 1", len(evs))
+	}
+	s := evs[0]
+	if s.ScrollTicks != 3 {
+		t.Errorf("scroll_ticks = %d, want 3", s.ScrollTicks)
+	}
+	if s.ScrollDir != "up" {
+		t.Errorf("scroll_dir = %q, want up (button 4)", s.ScrollDir)
+	}
+	t.Logf("scroll{ticks:%d dir:%s} arrived %v after the last wheel release (coalesce %v)",
+		s.ScrollTicks, s.ScrollDir, delay, coalesce)
+	if limit := coalesce + 50*time.Millisecond; delay > limit {
+		t.Fatalf("scroll arrived %v after the last release, want <= %v — the owner did not arm its select timer on Machine.PendingDeadline", delay, limit)
+	}
+
+	// No trailing raw, no second flush: the scroll stays the LAST event and
+	// the ring holds exactly its six raw siblings plus itself.
+	time.Sleep(coalesce + 100*time.Millisecond)
+	all, _ := sb.board.Ring.Since(0, nil, 0)
+	if len(all) != 7 {
+		t.Fatalf("ring holds %d events after a 6-raw wheel burst, want 7 (6 raw siblings + 1 scroll): %+v",
+			len(all), kindsOf(all))
+	}
+	if all[len(all)-1].Kind != "scroll" {
+		t.Errorf("last event is %q, want scroll (something arrived after the burst)", all[len(all)-1].Kind)
+	}
+	for _, e := range all {
+		if e.Kind == "unmatched_press" || (e.Kind == "release" && e.Note == "unmatched") {
+			t.Errorf("FM22: wheel burst produced %s %+v", e.Kind, e.Note)
+		}
+	}
+	cancel()
+	<-runDone
+}
+
+func kindsOf(evs []board.Event) []string {
+	out := make([]string, 0, len(evs))
+	for _, e := range evs {
+		out = append(out, e.Kind)
+	}
+	return out
+}
+
+// TestNextWakeArmsFromTheMachine is the boundary half of the same fix, run
+// with NO Run goroutine (the test is the owner, so touching the machine is
+// race-free): the deadline comes from the machine, an expired deadline re-arms
+// at 1 ms (Machine.Tick's test is strict >), and ONE Tick consumes it — after
+// which nextWake returns 0 and Run blocks with no timer at all. That is the
+// bounded-spin proof: the 1 ms path can never re-arm itself.
+func TestNextWakeArmsFromTheMachine(t *testing.T) {
+	wheel := func(at time.Time) board.Raw {
+		return board.Raw{Kind: board.RawPress, Scope: "client", Detail: 4,
+			Client: image.Pt(10, 10), Root: image.Pt(10, 10), T: at}
+	}
+	t.Run("idle arms nothing", func(t *testing.T) {
+		f := newFake(200, 100)
+		sb, _ := sandboxFor(t, f, Config{SkipPrime: true})
+		if d := sb.nextWake(); d != 0 {
+			t.Fatalf("idle nextWake = %v, want 0 (Run must block with no timer)", d)
+		}
+	})
+	t.Run("a wheel burst arms it although nothing is held at the select", func(t *testing.T) {
+		f := newFake(200, 100)
+		sb, _ := sandboxFor(t, f, Config{SkipPrime: true})
+		now := time.Now()
+		sb.handleInput(wheel(now))
+		sb.handleInput(board.Raw{Kind: board.RawRelease, Scope: "client", Detail: 4,
+			Client: image.Pt(10, 10), Root: image.Pt(10, 10), T: now.Add(time.Millisecond)})
+		// The state Run's select actually sees: press4 held the wheel, the
+		// release unheld it, and the accumulator is the only thing left — the
+		// exact case where the old HeldButtons()-based nextWake answered 0.
+		if held := sb.machine.HeldButtons(); len(held) != 0 {
+			t.Fatalf("test premise changed: wheel still held after its release: %v", held)
+		}
+		// tLast is the RELEASE stamp (now+1ms), so the deadline sits at most
+		// ScrollCoalesce+1ms ahead of this instant.
+		d := sb.nextWake()
+		if d <= 0 || d > 51*time.Millisecond {
+			t.Fatalf("nextWake after a wheel burst = %v, want (0, 51ms]", d)
+		}
+		// One ms short of the deadline Tick still has nothing to say, so the
+		// re-arm is a real wait and not a spin.
+		sb.tickEmit(time.Now())
+		if d := sb.nextWake(); d <= 0 {
+			t.Fatalf("a live accumulator must keep arming a timer, got %v", d)
+		}
+	})
+	t.Run("an expired deadline wakes once then stops", func(t *testing.T) {
+		f := newFake(200, 100)
+		sb, _ := sandboxFor(t, f, Config{SkipPrime: true})
+		old := time.Now().Add(-2 * time.Second)
+		sb.handleInput(wheel(old))
+		sb.handleInput(board.Raw{Kind: board.RawRelease, Scope: "client", Detail: 4,
+			Client: image.Pt(10, 10), Root: image.Pt(10, 10), T: old.Add(time.Millisecond)})
+		if d := sb.nextWake(); d != time.Millisecond {
+			t.Fatalf("nextWake past the deadline = %v, want the 1ms re-arm", d)
+		}
+		sb.tickEmit(time.Now()) // the wake that 1 ms bought
+		if d := sb.nextWake(); d != 0 {
+			t.Fatalf("nextWake after the flush = %v, want 0 — anything else re-arms every ms", d)
+		}
+	})
+	t.Run("an expired held press wakes once then stops", func(t *testing.T) {
+		f := newFake(200, 100)
+		sb, _ := sandboxFor(t, f, Config{SkipPrime: true})
+		sb.handleInput(board.Raw{Kind: board.RawPress, Scope: "client", Detail: 1,
+			Client: image.Pt(10, 10), Root: image.Pt(10, 10), T: time.Now().Add(-time.Second)})
+		if d := sb.nextWake(); d != time.Millisecond {
+			t.Fatalf("nextWake past UnmatchedAfter = %v, want the 1ms re-arm", d)
+		}
+		before := ringCount(t, sb)
+		sb.tickEmit(time.Now())
+		if got := ringCount(t, sb); got != before+1 {
+			t.Fatalf("the expiry emitted %d events, want exactly the unmatched_press", got-before)
+		}
+		if d := sb.nextWake(); d != 0 {
+			t.Fatalf("nextWake after the unmatched_press = %v, want 0 (FM21's held button is not a timer)", d)
+		}
+		sb.tickEmit(time.Now()) // and a second wake stays silent
+		if got := ringCount(t, sb); got != before+1 {
+			t.Fatalf("second Tick emitted again: %d events", got-before)
+		}
+	})
+	t.Run("an unanswered key press arms it", func(t *testing.T) {
+		f := newFake(200, 100)
+		sb, _ := sandboxFor(t, f, Config{SkipPrime: true})
+		sb.handleInput(board.Raw{Kind: board.RawKeyPress, Scope: "client", Detail: 38,
+			Key: "a", T: time.Now()})
+		if d := sb.nextWake(); d <= 0 || d > 750*time.Millisecond {
+			t.Fatalf("nextWake after a key press = %v, want (0, 750ms]", d)
+		}
+		sb.handleInput(board.Raw{Kind: board.RawKeyRelease, Scope: "client", Detail: 38,
+			Key: "a", T: time.Now()})
+		if d := sb.nextWake(); d != 0 {
+			t.Fatalf("nextWake after the release = %v, want 0", d)
+		}
+	})
+}

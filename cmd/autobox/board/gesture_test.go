@@ -443,3 +443,120 @@ func TestGestureStructureEventsIgnored(t *testing.T) {
 		}
 	}
 }
+
+// TestPendingDeadline pins Machine.PendingDeadline — the instant the owner
+// arms its select timer on (sandbox.nextWake). Each case states the rule the
+// sandbox depends on: the deadline is the EARLIEST moment Tick(now) would
+// change its answer, on the machine's own event clock.
+func TestPendingDeadline(t *testing.T) {
+	t.Run("nothing pending -> ok=false", func(t *testing.T) {
+		m := newTestMachine(t, GestureCfg{})
+		if _, ok := m.PendingDeadline(gBase); ok {
+			t.Fatal("empty machine reported a pending deadline")
+		}
+		// A completed click leaves nothing behind either (both clocks cleared).
+		feedG(t, m, press(1, pt(10, 10), gBase), hitAll)
+		feedG(t, m, release(1, pt(10, 10), gBase.Add(ms(5))), hitAll)
+		if _, ok := m.PendingDeadline(gBase); ok {
+			t.Fatal("deadline still pending after the release")
+		}
+	})
+
+	t.Run("held press -> t0+UnmatchedAfter", func(t *testing.T) {
+		m := newTestMachine(t, GestureCfg{}) // UnmatchedAfter 750ms
+		feedG(t, m, press(1, pt(10, 10), gBase), hitAll)
+		dl, ok := m.PendingDeadline(gBase)
+		if !ok {
+			t.Fatal("a held press must arm a deadline")
+		}
+		if want := gBase.Add(750 * time.Millisecond); !dl.Equal(want) {
+			t.Fatalf("deadline = %v, want %v (press t0 + UnmatchedAfter)", dl, want)
+		}
+		// A press that REPLACES a pending one moves the clock to the new t0
+		// (onPress overwrites m.pending — the deadline must follow, or Run
+		// wakes early forever).
+		feedG(t, m, press(2, pt(10, 10), gBase.Add(ms(100))), hitAll)
+		dl2, _ := m.PendingDeadline(gBase)
+		if want := gBase.Add(850 * time.Millisecond); !dl2.Equal(want) {
+			t.Fatalf("after the replacing press: %v, want %v", dl2, want)
+		}
+		// It is a DEADLINE, not a countdown: the same press still reports the
+		// same (now past) instant when asked late.
+		dl3, _ := m.PendingDeadline(gBase.Add(time.Second))
+		if !dl3.Equal(dl2) {
+			t.Fatalf("deadline moved with now: %v, want %v", dl3, dl2)
+		}
+	})
+
+	t.Run("coalescing scroll -> tLast+ScrollCoalesce, moving with every tick", func(t *testing.T) {
+		m := newTestMachine(t, GestureCfg{}) // ScrollCoalesce 50ms
+		feedG(t, m, press(4, pt(60, 70), gBase), hitAll)
+		dl, ok := m.PendingDeadline(gBase)
+		if !ok {
+			t.Fatal("a wheel press must arm a deadline on its own")
+		}
+		if want := gBase.Add(50 * time.Millisecond); !dl.Equal(want) {
+			t.Fatalf("deadline = %v, want %v (tLast + ScrollCoalesce)", dl, want)
+		}
+		// The release re-stamps tLast, and every further tick pushes the
+		// deadline out again — that is what makes the burst ONE group.
+		want := gBase.Add(52 * time.Millisecond)
+		feedG(t, m, release(4, pt(60, 70), gBase.Add(ms(2))), hitAll)
+		if got, _ := m.PendingDeadline(gBase); !got.Equal(want) {
+			t.Fatalf("after the release: %v, want %v", got, want)
+		}
+		feedG(t, m, press(4, pt(60, 70), gBase.Add(ms(5))), hitAll) // tLast -> +5ms
+		want = gBase.Add(55 * time.Millisecond)
+		if got, _ := m.PendingDeadline(gBase); !got.Equal(want) {
+			t.Fatalf("after the second press: %v, want %v", got, want)
+		}
+		// And the deadline is exactly when Tick starts emitting: 1 ms before
+		// it nothing, at/after it the scroll (Tick's test is strict >).
+		if evs := m.Tick(want.Add(-1)); len(evs) != 0 {
+			t.Fatalf("Tick before the deadline emitted %d events", len(evs))
+		}
+		evs := m.Tick(want.Add(1))
+		if len(evs) != 1 || evs[0].Kind != "scroll" {
+			t.Fatalf("Tick at the deadline = %+v, want the scroll", evs)
+		}
+		if _, ok := m.PendingDeadline(want); ok {
+			t.Fatal("the flushed accumulator still reports a deadline")
+		}
+	})
+
+	t.Run("unanswered key press -> t0+UnmatchedAfter", func(t *testing.T) {
+		m := newTestMachine(t, GestureCfg{})
+		feedG(t, m, keyEv(RawKeyPress, 38, "a", gBase), hitNone)
+		dl, ok := m.PendingDeadline(gBase)
+		if !ok {
+			t.Fatal("a key press with no release must arm a deadline")
+		}
+		if want := gBase.Add(750 * time.Millisecond); !dl.Equal(want) {
+			t.Fatalf("deadline = %v, want %v", dl, want)
+		}
+		feedG(t, m, keyEv(RawKeyRelease, 38, "a", gBase.Add(ms(9))), hitNone)
+		if _, ok := m.PendingDeadline(gBase); ok {
+			t.Fatal("the folded key left a deadline behind")
+		}
+	})
+
+	t.Run("both pending -> the earliest", func(t *testing.T) {
+		m := newTestMachine(t, GestureCfg{})
+		feedG(t, m, press(1, pt(10, 10), gBase), hitAll)              // +750ms
+		feedG(t, m, press(4, pt(60, 70), gBase.Add(ms(100))), hitAll) // +50ms -> 150ms
+		dl, ok := m.PendingDeadline(gBase)
+		if !ok {
+			t.Fatal("two pending items, no deadline")
+		}
+		if want := gBase.Add(150 * time.Millisecond); !dl.Equal(want) {
+			t.Fatalf("deadline = %v, want the earliest %v", dl, want)
+		}
+		// Expiring the scroll must NOT lose the press deadline: the next
+		// earliest takes over (the owner re-arms through the same function).
+		m.Tick(gBase.Add(151 * time.Millisecond))
+		dl2, ok := m.PendingDeadline(gBase)
+		if !ok || !dl2.Equal(gBase.Add(750*time.Millisecond)) {
+			t.Fatalf("after the scroll flushed: %v ok=%v, want press deadline %v", dl2, ok, gBase.Add(750*time.Millisecond))
+		}
+	})
+}

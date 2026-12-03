@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"image"
 	"strconv"
-	"time"
 
 	"autobox/board"
 	"autobox/composite"
@@ -70,17 +69,14 @@ func (s *Sandbox) handleRaw(r board.Raw) {
 // ONLY when the overlay is on — marks the overlay rect (row 20: "input
 // events go through the gesture machine and NEVER repaint the content
 // (overlay-on marks only the overlay rect)").
+//
+// No timer bookkeeping happens here any more: the wake-up deadline for the
+// time-derived events (unmatched_press, a quiet scroll accumulator, an
+// unanswered key) comes from Machine.PendingDeadline via nextWake, so the
+// machine itself is the single source of truth for its own expiries.
 func (s *Sandbox) handleInput(r board.Raw) {
-	if r.Kind == board.RawPress && !isScrollButton(r.Detail) {
-		// FM21 timer bookkeeping: the Machine replaces its pending press on
-		// every press, so the newest press time bounds the unmatched-press
-		// deadline (see nextWake).
-		s.lastPressWall = time.Now()
-	}
 	s.emitEvents(s.machine.Feed(r, s.board.HitTest))
 }
-
-func isScrollButton(b uint8) bool { return b >= 4 && b <= 7 }
 
 // refreshGeometry re-reads LiveGeometry (FM12: never cached anything, the
 // root size in particular). Called on Map/Configure, at the top of every op

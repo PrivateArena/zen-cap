@@ -292,6 +292,56 @@ func (m *Machine) Tick(now time.Time) []Event {
 	return out
 }
 
+// PendingDeadline returns the earliest absolute instant at which Tick(now)
+// would change its answer — i.e. the moment the OLDEST pending item expires:
+//
+//   - a held press whose release has not come:      pending.t0 + UnmatchedAfter
+//   - a non-empty scroll accumulator:               scroll.tLast + ScrollCoalesce
+//   - a key press whose release has not come:       pendingKeys[0].t0 + UnmatchedAfter
+//
+// ok false (nothing pending) echoes `now` back: the instant carries no
+// meaning in that case, so a caller that forgets the flag gets "wake now",
+// which is never a lost event. The deadline itself is returned EXACTLY as
+// computed, even when it already lies in the past: the caller (the sandbox
+// owner, which arms its select timer on this) decides how soon to wake.
+//
+// WHY this exists: Tick is the ONLY place derived events expire, and the
+// derived event is the fixture's answer. If the owner does not arm a timer on
+// this deadline, nothing wakes it — and the event stays invisible until some
+// UNRELATED raw event arrives to trip Feed's pre-flush. That is §4.5's
+// promise broken (a `scroll{ticks:3}` that only appears when the next step
+// runs) and FM22's spirit (a wheel burst must report itself, not borrow
+// another input). The scroll accumulator is the sharp case: a wheel press
+// holds its button only until its own release, so by the time the burst is
+// quiet and Run reaches the select, NOTHING is held — any deadline derived
+// from "is a button held?" misses the group entirely.
+//
+// now is the caller's clock (the owner passes time.Now()); the machine's own
+// deadlines are stamped from Raw.T, which the owner fills from that same
+// clock, so the returned deadline is on now's clock and directly comparable
+// with it. pendingKeys is kept in arrival order, so index 0 is the oldest.
+func (m *Machine) PendingDeadline(now time.Time) (time.Time, bool) {
+	var dl time.Time
+	consider := func(t time.Time) {
+		if dl.IsZero() || t.Before(dl) {
+			dl = t
+		}
+	}
+	if m.pending != nil {
+		consider(m.pending.t0.Add(m.Cfg.UnmatchedAfter))
+	}
+	if m.scroll != nil {
+		consider(m.scroll.tLast.Add(m.Cfg.ScrollCoalesce))
+	}
+	if len(m.pendingKeys) > 0 {
+		consider(m.pendingKeys[0].t0.Add(m.Cfg.UnmatchedAfter))
+	}
+	if dl.IsZero() {
+		return now, false
+	}
+	return dl, true
+}
+
 // --- §4.5 handlers -------------------------------------------------------
 
 func (m *Machine) onPress(r Raw, hit func(image.Point) Hit) []Event {

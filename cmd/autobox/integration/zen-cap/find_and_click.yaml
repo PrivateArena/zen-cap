@@ -9,22 +9,25 @@
 # WHY THE STEP LOOKS LIKE THIS — three measured facts, each a trap for a
 # future "simplification" (verify against the code, not against old plans):
 #
-#   1. The engine's found point is the template's CENTRE, not its top-left.
+#   1. The engine's found point is the match CENTRE, not its top-left.
 #      pkg/automation/finder.go:408 builds the match as
 #      `MatchDetail{X: cx + nW/2, Y: cy + nH/2}` and every caller stores that
-#      via ctx.setFound(...). MEASURED on the live board: the step below
-#      reports x:339 y:220 — exactly the claim_btn zone CENTRE of the client
-#      rect (309,215,61,11). (The plan text and the task brief call the found
-#      point the top-left and prescribe offset_x:30/offset_y:5; that would
-#      DOUBLE-count the half-template and click (369,225) — measured, and the
-#      board reports press_hit.offset (30,5), failing S18 leg (b)'s
-#      abs(offset)<=2. So the offsets MUST stay absent/zero. If the engine's
-#      anchor ever moves to the corner, the fix is offset_x:30 offset_y:5 —
-#      and leg (b) will say so.)
+#      via ctx.setFound(...), so `click x:-1 y:-1` (and `then: click`) lands
+#      ON THE CENTRE. MEASURED on this board: the step below lands on client
+#      (309,215) — exactly the claim_btn zone CENTRE of the client rect
+#      (279,210,61,11), because the zone is declared at the measured TOP-LEFT
+#      of the match and a rect's centre is where a centre-anchored click lands
+#      for free. (The plan text and the task brief call the found point the
+#      top-left and prescribe offset_x:30/offset_y:5 — that ADDS a half-template
+#      that was never missing: from the true centre (309,215) it lands on
+#      (339,220), the rect's last pixel row/column, and the board reports
+#      press_hit.offset (30,5), failing S18 leg (b)'s abs(offset)<=2. So the
+#      offsets MUST stay absent/zero. If the engine's anchor ever moves to the
+#      corner, the fix is offset_x:30 offset_y:5 — and leg (b) will say so.)
 #   2. `then: click` is kept (not a nested `click x:-1 y:-1`) because it is
 #      the plan's mandated form and because the `then:` path
 #      (pkg/automation/actions.go:972-974) is where offsets WOULD apply; with
-#      the centre anchor both forms land on (339,220), so this script pins the
+#      the centre anchor both forms land on (309,215), so this script pins the
 #      plan's form.
 #   3. The plan names `if_found` for this step, but the engine's if_found
 #      handler (pkg/automation/engine.go:236-412) implements only the branch
@@ -35,14 +38,15 @@
 #      exactly that).
 #
 # THE NUMBERS (measured with zen-cap's own matcher, pinned by
-# cmd/autobox/assets/specs_test.go — TestShopeePlateZoneRectIsWhereTheCropMatches):
+# cmd/autobox/assets/specs_test.go — TestShopeePlateZoneIsWhereTheCropMatches):
 #   * on the 372-px shopee_plate board, the 112x20 crop resampled by
-#     372/682 = 0.545 (-> 61x11) matches the plate's own artwork whose SOURCE
-#     rect is [309,175,61,11] — the plan quotes the match position as
-#     (309,175) score 0.9060 corr 0.9281 (at 1:1: 0.3862, the §4.1 miss);
+#     372/682 = 0.5455 (-> 61x11) matches the plate's own artwork: the reported
+#     match position is (309,175) score 0.9060 corr 0.9281 — and because
+#     MatchDetail.X/Y is the match CENTRE, the 61x11 SOURCE rect that centres
+#     there is [279,170,61,11] (at 1:1: (315,175) score 0.3862, the §4.1 miss);
 #   * the plate is pinned at client [0,40] 1:1, so the zone's client rect is
-#     (309,215,61,11) and its centre — where the centre-anchored engine
-#     lands — is (339,220). The window sits at root (0,0) on :99, so root ==
+#     (279,210,61,11) and its CENTRE — where the centre-anchored engine
+#     lands — is (309,215). The window sits at root (0,0) on :99, so root ==
 #     client there; leg (b) still checks root == client + client_origin with
 #     the origin from GET /geometry (an independent source, FM10).
 #
@@ -62,6 +66,6 @@ steps:
     similarity: 0.85      # between the plate's 0.91 claimable score and the 0.70 claimed score
     timeout: 2s           # search budget (find_image's field is `timeout`; if_found's is wait_timeout)
     then: click           # the plan's form; offset_x/offset_y deliberately ABSENT — the found
-    button: left          # point is already the zone CENTRE (339,220), see header fact 1
+    button: left          # point is already the zone CENTRE (309,215), see header fact 1
   - action: log
-    message: "claim zone centre clicked (client 339,220 on the 372-px shopee_plate board)"
+    message: "claim zone centre clicked (client 309,215 on the 372-px shopee_plate board)"

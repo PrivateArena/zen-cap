@@ -31,18 +31,23 @@ built zen-cap binary; without it, e2e prints the reason and exits 0. The e2e is
 
 The step is `find_image` + `then: click` with NO offsets:
 
-* the engine's found point is the template's **centre** —
-  `pkg/automation/finder.go:408` returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}`,
-  and the live board confirms it: the step finds the crop at client
-  **(339,220)**, which is exactly the `claim_btn` zone centre of the rect
-  (309,215,61,11). The plan/task brief call the found point the top-left and
-  prescribe `offset_x: 30`/`offset_y: 5`; measured, that lands at (369,225) and
-  the board reports `press_hit.offset (30,5)` — a double-counted half-template.
-  The offsets therefore stay absent (leg (b) asserts |offset| <= 2);
+* the engine's found point is the match **centre** —
+  `pkg/automation/finder.go:408` returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}`
+  and `setFound` stores it, so `click x:-1 y:-1` clicks THAT. The live board
+  confirms it: the step lands on client **(309,215)**, which is exactly the
+  `claim_btn` zone centre of the rect (279,210,61,11) — a zone declared at the
+  measured top-left therefore has its centre on the click point for free, and
+  **no `offset_x`/`offset_y` is needed**. The plan/task brief call the found
+  point the top-left and prescribe `offset_x: 30`/`offset_y: 5`; measured, that
+  pushes the click from the centre (309,215) to (339,220) — the rect's last
+  column and row — and the board reports `press_hit.offset (30,5)`, a
+  half-template counted twice. The offsets therefore stay absent
+  (leg (b) asserts |offset| <= 2);
 * `if_found` would NOT work with `then:` — the engine's `if_found` handler
   (pkg/automation/engine.go) implements only `steps`/`else` and silently
   ignores `then`/`offset_x`/`offset_y`. Only `find_image`/`find_text`/
   `wait_until` act on `then`;
 * `scale_ref: 682` is the frame width the crop was cut at: the engine resamples
-  the 112-px crop by `372/682 = 0.545` to 61 px — measured score 0.9060 vs 0.3862
-  at 1:1 (the §4.1 miss the plan is built around).
+  the 112-px crop by `372/682 = 0.5455` to 61 px — measured score 0.9060 vs 0.3862
+  at 1:1 (the §4.1 miss the plan is built around), the match centred on
+  plate-source (309,175) in a 61x11 rect whose top-left is (279,170).

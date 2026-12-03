@@ -288,13 +288,18 @@ func assertClipped(t *testing.T, b *board.Board, want map[string]int) {
 //	scale=0.5455 BEST pos=(309,175) score=0.9060 corr=0.9281
 //	scale=1.0000 BEST pos=(315,175) score=0.3862 corr=0.1840   (the §4.1 "1:1 miss")
 //
-// d.X/d.Y is the template's TOP-LEFT in capture px, so a script that clicks the
-// found point clicks (309,215) on this board (the plate is pinned at [0,40] at
-// 1:1); clicking the BUTTON CENTRE needs offset_x/offset_y of +(render_w/2,
-// render_h/2) = (30,5) — which is what integration/zen-cap/find_and_click.yaml
-// does. The zone rect is therefore the measured match rect itself, and the two
-// pins that carry it must agree to the pixel, because hit-test resolves the
-// click against BOTH of them (§4.6).
+// d.X/d.Y IS the match CENTRE in capture px — pkg/automation/finder.go:408
+// returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}` — so the 61x11 rect this
+// match covers starts at (309-30, 175-5) = (279,170), and setFound/`click
+// x:-1 y:-1` click the CENTRE. The plate is pinned at [0,40] at 1:1, so the
+// declared rect becomes client (279,210,61,11) and the click lands on its
+// centre, client (309,215), FOR FREE: no offset_x/offset_y is wanted (adding
+// the +(render_w/2, render_h/2) = (30,5) the older notes asked for would push
+// the click to (339,220), the rect's last column and row, and the board would
+// report press_hit.offset (30,5)). The zone rect is therefore the measured
+// match rect itself — top-left anchored, centre honoured — and the two pins
+// that carry it must agree to the pixel, because hit-test resolves the click
+// against BOTH of them (§4.6).
 func TestShopeePlateZoneIsWhereTheCropMatches(t *testing.T) {
 	b, captureW, _ := buildPins(t, "shopee_plate.yaml")
 	plate := pinOf(t, b, "plate_frame")
