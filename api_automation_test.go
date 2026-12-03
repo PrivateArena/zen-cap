@@ -418,6 +418,9 @@ func TestEveryEngineCodeHasAnHTTPStatus(t *testing.T) {
 		automation.CodeXError:        {http.StatusInternalServerError, codeXError},
 		automation.CodeDanglingGoto:  {http.StatusBadRequest, codeDanglingGoto},
 		automation.CodeBadRequest:    {http.StatusBadRequest, codeBadRequest},
+		// The cross-process pointer lock's busy answer must join the in-process
+		// gate's: one wire code for "someone else has the pointer".
+		automation.CodePointerBusy: {http.StatusTooManyRequests, codeBusy},
 	}
 	for _, code := range automation.RunCodes() {
 		got := runErrorToAPI(&automation.RunError{Code: code, Cause: fmt.Errorf("boom")})

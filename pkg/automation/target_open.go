@@ -49,6 +49,15 @@ type TargetSpec struct {
 	// than clicks on the wrong window.
 	AllowUnresolved bool
 
+	// WindowPolicy decides whether a by-title/class miss may fall back to a
+	// minimized (unmapped) window. The zero value is MappedOnly — the safe
+	// answer. TargetSpecFromScript pre-sets AllowMinimized (the script's own
+	// wish: a YAML script restores windows), but the TRANSPORT overrides it:
+	// openRunTarget writes RunOptions.WindowPolicy here, and every HTTP path
+	// passes MappedOnly while the CLI/picker pass AllowMinimized. A caller
+	// that builds a TargetSpec by hand gets the strict rule unless it opts in.
+	WindowPolicy WindowPolicy
+
 	// Logf receives the resolution chatter. RunScript passes the script logger;
 	// the HTTP passes a collector that ends up in the response's `log`.
 	Logf func(format string, args ...interface{})
@@ -62,12 +71,20 @@ func (s TargetSpec) logf(format string, args ...interface{}) {
 	}
 }
 
-// TargetSpecFromScript maps a Script onto a TargetSpec.
+// TargetSpecFromScript maps a Script onto a TargetSpec. The WindowPolicy it
+// pre-sets is the script's own wish; openRunTarget replaces it with the
+// transport's policy from RunOptions.
 func TargetSpecFromScript(script Script, cfg *config.Config) TargetSpec {
-	spec := TargetSpec{Window: script.Window, Config: cfg, AllowUnresolved: true}
+	spec := TargetSpec{Window: script.Window, Config: cfg, AllowUnresolved: true, WindowPolicy: AllowMinimized}
 
 	if script.Target != nil {
-		spec.Backend = script.Target.Type
+		// CANONICAL backend: the alias spellings ("local", "android", "ios",
+		// "scrcpy", "xvfb", "virtualdisplay") are mapped through
+		// target.NormalizeType ONCE, here, so everything downstream — the
+		// `spec.Backend == "x11"` window-resolution gate below, the pointer-lock
+		// key, target.New — may assume a canonical name. An unknown type stays
+		// verbatim so target.New reports the word the user typed.
+		spec.Backend = backendOf(script)
 		spec.Display = script.Target.Display
 		spec.Scale = script.Target.Scale
 		spec.Host = script.Target.Host
@@ -83,31 +100,74 @@ func TargetSpecFromScript(script Script, cfg *config.Config) TargetSpec {
 	return spec
 }
 
+// errCannotConnect marks a resolution failure that was an unreachable display,
+// not a selector that matched nothing: OpenTarget reports them with different
+// run codes (a CodeXError tells the agent to fix the display, a
+// CodeWindowMissing tells it to re-enumerate windows), so the seam below has
+// to keep the two apart.
+var errCannotConnect = errors.New("cannot connect to display to resolve window")
+
+// resolveSpecWindow is the one place a by-title/class spec meets the X server.
+// A var so a test can pin WHICH POLICY a transport asks for — the whole point
+// of the WindowPolicy type — and fake a desktop whose only match is minimized,
+// without an X display. It reports whether the winner came from the unmapped
+// (minimized) pass.
+var resolveSpecWindow = func(display string, sel *WindowTarget, policy WindowPolicy) (WindowInfo, bool, error) {
+	xu, err := connectDisplay(display)
+	if err != nil {
+		return WindowInfo{}, false, fmt.Errorf("%w: %v", errCannotConnect, err)
+	}
+	defer xu.Conn().Close()
+	return resolveWindowSel(xu, sel, 0, policy)
+}
+
+// SetWindowResolutionForTest runs f with OpenTarget's resolve seam replaced by
+// fn, then restores it. Exported so the HTTP-layer tests (package main) can
+// pin that a strict round asks the resolver for MappedOnly — the same rule the
+// exec front door applies — without an X display. Production code must never
+// call it.
+func SetWindowResolutionForTest(fn func(display string, sel *WindowTarget, policy WindowPolicy) (WindowInfo, bool, error), f func()) {
+	old := resolveSpecWindow
+	resolveSpecWindow = fn
+	defer func() { resolveSpecWindow = old }()
+	f()
+}
+
 // OpenTarget connects to the requested backend and returns the live target plus
 // the window id it ended up scoped to. The caller owns Close().
 func OpenTarget(spec TargetSpec) (target.Target, uint32, error) {
 	// Resolve a by-title/class window selector before connecting: the id has to
 	// go into target.New, not be looked up again later.
+	// spec.Backend is canonical by the time it gets here (TargetSpecFromScript
+	// normalises, and the HTTP layer writes the canonical type back into the
+	// merged target), so this comparison may name "x11" literally — an alias
+	// like "local" cannot skip the window resolution its canonical form needs.
 	if spec.WindowID == 0 && spec.Window != nil && (spec.Backend == "" || spec.Backend == "x11") {
-		xu, connErr := connectDisplay(spec.Display)
-		switch {
-		case connErr != nil && !spec.AllowUnresolved:
-			return nil, 0, newRunError(CodeXError, "cannot connect to display to resolve window: %v", connErr)
-		case connErr != nil:
-			// Historical behaviour: an unreachable X server does not stop a YAML
-			// script, it just loses its window scoping.
-			spec.logf("[Automation] Warning: cannot resolve window: %v. Running in absolute screen space.", connErr)
-		default:
-			id, err := ResolveWindow(xu, spec.Window)
-			xu.Conn().Close()
-			if err != nil {
-				if !spec.AllowUnresolved {
-					return nil, 0, newRunError(CodeWindowMissing, "no window matching title=%q class=%q", spec.Window.Title, spec.Window.Class)
+		info, minimized, err := resolveSpecWindow(spec.Display, spec.Window, spec.WindowPolicy)
+		if err != nil {
+			if !spec.AllowUnresolved {
+				// A dead/unreachable display and an enumeration that failed are the
+				// same answer to an agent: the DISPLAY is broken (X error), not the
+				// selector. Only a completed enumeration that matched nothing may be
+				// reported as window_missing — telling an agent to re-enumerate
+				// windows when the connection is gone is bad advice.
+				if errors.Is(err, errCannotConnect) || errors.Is(err, ErrWindowEnumeration) {
+					return nil, 0, newRunError(CodeXError, "%v", err)
 				}
-				spec.logf("[Automation] Warning: %v. Running in absolute screen space.", err)
+				return nil, 0, newRunError(CodeWindowMissing, "no window matching title=%q class=%q", spec.Window.Title, spec.Window.Class)
+			}
+			spec.logf("[Automation] Warning: %v. Running in absolute screen space.", err)
+		} else {
+			spec.WindowID = info.ID
+			// The run must not silently scope itself to a window nobody can see:
+			// an unmapped window's geometry is where it *used* to be, so a
+			// minimized binding is only honest when the log says so. This is the
+			// one line that reports a resolved window (HTTP `log` and the CLI
+			// terminal both carry it), so the policy outcome lives here.
+			if minimized {
+				spec.logf("[Automation] Target window resolved: WID=%d (minimized)", info.ID)
 			} else {
-				spec.WindowID = id
-				spec.logf("[Automation] Target window resolved: WID=%d", id)
+				spec.logf("[Automation] Target window resolved: WID=%d", info.ID)
 			}
 		}
 	}

@@ -254,6 +254,23 @@ func TestReportRoundTellsTheTruth(t *testing.T) {
 			},
 		},
 		{
+			// The trace is capped (maxTrackedResults, run.go): when it was hit, the
+			// count is a floor, and printing it as a total is how a long round gets
+			// misdiagnosed as a short one. The cases above pin the flip side: an
+			// untruncated round must not claim truncation.
+			what:  "finished --loop round whose trace was truncated",
+			round: 1,
+			loop:  true,
+			res: &automation.RunResult{
+				Steps:          make([]automation.StepResult, 3),
+				StepsTruncated: true,
+			},
+			want: []string{
+				`[automation-run] round 1: "Bot" finished in 1s (3 steps, trace truncated)`,
+				`[automation-run] restarting in 5s (Ctrl+C to stop)`,
+			},
+		},
+		{
 			what:  "finished one-shot round",
 			round: 1,
 			loop:  false,
@@ -275,11 +292,12 @@ func TestReportRoundTellsTheTruth(t *testing.T) {
 	}
 }
 
-// TestAutomationRunStopActionEndsTheLoop pins the defect "action: stop cannot end a loop":
-// a script whose last step says "done for today" must take the bot out of --loop, not
-// be restarted forever (measured before the fix: 50/50 rounds reported res.Stopped and
-// the loop kept going). RunRepeated reports a stopped round as a success and restarts,
-// so the CLI ends it from the caller's side by closing its own Stop.
+// TestAutomationRunStopActionEndsTheLoop pins the defect "action: stop cannot end a
+// loop": a script whose last step says "done for today" must take the bot out of
+// --loop, not be restarted forever (measured before the fix: 50/50 rounds reported
+// res.Stopped and the loop kept going). RunRepeated owns the end: runOnce turns a
+// stopped round into errStopRequested (repeat.go:225-226) and RunRepeated returns nil
+// on it (repeat.go:140), so the CLI no longer closes Stop from its report callback.
 func TestAutomationRunStopActionEndsTheLoop(t *testing.T) {
 	script := writeCLIScript(t, `
 name: Shift Done
@@ -310,5 +328,48 @@ steps:
 		// The recording target caps what it keeps, so the goroutine this leaves behind
 		// cannot grow: it is a capped counter, not a 45 GB allocation.
 		t.Fatal("a --loop run whose script ends with `action: stop` never returned: the stopped round restarted forever")
+	}
+}
+
+// TestAutomationRunLoopStopsOnInstantFailures pins the CLI half of the runaway guard:
+// `automation-run --loop` on a script that fails instantly (no window to wait for,
+// no template to find) used to spin forever — the guard moved into RunRepeated, so
+// the loop must now end by itself, return ErrRunaway, and show the operator WHY on
+// the terminal, not only in the exit-status line cli.go prints afterwards.
+func TestAutomationRunLoopStopsOnInstantFailures(t *testing.T) {
+	script := writeCLIScript(t, `
+name: Wall Bot
+steps:
+  - action: wait_until
+    wait_for: image
+    image: no-such-template.png
+    timeout: 50ms
+`)
+	useMockTarget(t)
+
+	type outcome struct {
+		out string
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		// The buffer swap lives inside the goroutine's call, so the 30 s fuse below
+		// cannot leave runOut pointed at a dead test's buffer.
+		out, err := runAutomationCLI(t, script, "--loop", "--between", "1ms")
+		done <- outcome{out, err}
+	}()
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("--loop on a wall still spins: the runaway guard did not reach the CLI")
+	}
+	if !errors.Is(got.err, automation.ErrRunaway) {
+		t.Fatalf("the guarded loop returned %v, want an ErrRunaway (output:\n%s)", got.err, got.out)
+	}
+	for _, frag := range []string{"loop stopped", "failed within"} {
+		if !strings.Contains(got.out, frag) {
+			t.Errorf("the terminal must show the guard's reason (%q missing from output):\n%s", frag, got.out)
+		}
 	}
 }

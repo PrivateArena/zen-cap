@@ -87,6 +87,78 @@ type ExecContext struct {
 	// clickActivated latches the raise+activate of a run, so a batch of clicks
 	// into the same window does not re-activate (and re-settle) per click.
 	clickActivated bool
+
+	// Backend names the resolved target type ("adb", "wda", …) for error
+	// messages. The engine decides X-only-ness from the live target (x11ctx),
+	// never from this string — it exists so a refusal can tell an agent *which*
+	// backend it asked for. Empty falls back to the target's Go type name.
+	Backend string
+
+	// The cross-process pointer lock of THIS run, as the leaf-action path needs
+	// it (display_lock.go). RunSteps fills them; a hand-built ExecContext (unit
+	// tests, the picker's internals) leaves them zero, which means "no lock":
+	// pointerKey == "" is the no-lock policy answer, and pointerHeld is the one
+	// *DisplayLock this run already owns (never re-open the file — flock
+	// conflicts across fds even inside one process).
+	pointerKey  string
+	pointerWait time.Duration
+	pointerDone <-chan struct{}
+	pointerHeld *DisplayLock
+}
+
+// backendName names the backend in a refusal message. Prefer the resolved
+// Backend string; a hand-built ExecContext (unit tests, the picker) falls back
+// to the concrete target type so the error still names something.
+func (ctx *ExecContext) backendName() string {
+	if ctx.Backend != "" {
+		return ctx.Backend
+	}
+	return fmt.Sprintf("%T", ctx.Target)
+}
+
+// x11OnlyActions are the actions whose meaning requires an X window or X focus:
+// they are refused (at request validation *and* at execution) on a backend that
+// has no X display. wait_until is only in the family for its window/window_gone
+// conditions — the image/text/pixel conditions capture through the Target
+// interface and work on every backend.
+var x11OnlyActions = map[string]bool{
+	"window":       true,
+	"window_state": true,
+	"if_window":    true,
+}
+
+// needsXWindows reports whether a single step requires an X window.
+func needsXWindows(s Step) bool {
+	switch lower := strings.ToLower(s.Action); {
+	case x11OnlyActions[lower]:
+		return true
+	case lower == "wait_until":
+		switch strings.ToLower(s.WaitFor) {
+		case "window", "window_gone":
+			return true
+		}
+	}
+	return false
+}
+
+// FirstX11OnlyStep walks a step list — including the nested bodies of loop,
+// if_found, if_pixel and if_window — and returns the first step that requires an
+// X window. Callers use it to refuse a request whose backend has no X display
+// *before* anything runs: silently answering `if_window` "no such window" on an
+// adb target is the failure mode this prevents.
+func FirstX11OnlyStep(steps []Step) (Step, bool) {
+	for _, s := range steps {
+		if needsXWindows(s) {
+			return s, true
+		}
+		if n, ok := FirstX11OnlyStep(s.Steps); ok {
+			return n, true
+		}
+		if n, ok := FirstX11OnlyStep(s.Else); ok {
+			return n, true
+		}
+	}
+	return Step{}, false
 }
 
 // logf is the only logging path in the engine. Logger is optional — a caller
@@ -175,6 +247,12 @@ func (ctx *ExecContext) x11ctx() *target.X11Target {
 // than control flow. It is the single source of the action vocabulary: the HTTP
 // action catalog (catalog.go) is built from these keys, so a new action is
 // documented the moment it exists and cannot drift (catalog_test.go enforces it).
+//
+// Every action in this table is a LEAF: ExecuteStep takes the cross-process
+// pointer lock around it and releases it again when the action returns. Control
+// flow (`loop`, `call`, `if_*`) is NOT in the table and takes no lock — its body
+// re-enters this path, so each iteration yields the pointer, which is what makes
+// `forever: true` safe. The one exception is `wait`: see noPointerLockActions.
 var leafActions = map[string]func(Step, *ExecContext) error{
 	"click":        runClick,
 	"move":         runMove,
@@ -226,7 +304,34 @@ func ExecuteStep(step Step, ctx *ExecContext) error {
 	if !ok {
 		return fmt.Errorf("unknown action: %s", step.Action)
 	}
+
+	// LEAF ACTION: this is the point where one action's input and pixels happen,
+	// so this is where the cross-process pointer lock is taken — for the duration
+	// of this one action, dropped on the way out (display_lock.go). Control-flow
+	// steps never get here; `wait` is exempted below.
+	if noPointerLockActions[strings.ToLower(step.Action)] {
+		return fn(step, ctx)
+	}
+	release, lockErr := ctx.withPointerLock()
+	if lockErr != nil {
+		// The pointer belongs to someone else. That fails THIS action (a busy
+		// answer, not a hang: withPointerLock already respected the configured
+		// wait), and executeStepList ends the round on it rather than queueing
+		// every remaining step against the same busy display.
+		return lockErr
+	}
+	defer release()
 	return fn(step, ctx)
+}
+
+// noPointerLockActions are leaf actions that must NOT hold the pointer lock.
+// `wait` is the one that matters: its whole body is a sleep, and a bot that
+// sleeps between clicks is the shape of every real script — taking the lock
+// across the sleep would recreate, one step at a time, the very defect the
+// per-leaf acquisition removes. It injects nothing and reads nothing, so there
+// is no race to protect.
+var noPointerLockActions = map[string]bool{
+	"wait": true,
 }
 
 const defaultClickGap = 40 * time.Millisecond
@@ -689,7 +794,9 @@ func runFile(step Step, ctx *ExecContext) error {
 func runWindow(step Step, ctx *ExecContext) error {
 	x11 := ctx.x11ctx()
 	if x11 == nil {
-		return fmt.Errorf("window action requires an x11 or vfb target")
+		// Names the action and the backend so an agent gets a machine-usable
+		// refusal, never a no-op that operated on some other display's window.
+		return fmt.Errorf("window action needs an x11 or vfb backend; this run targets %q", ctx.backendName())
 	}
 	xu := x11.XUtil()
 
@@ -1251,7 +1358,7 @@ func waitUntilWindow(step Step, ctx *ExecContext, cond string, timeout time.Dura
 	}
 	x11 := ctx.x11ctx()
 	if x11 == nil {
-		return fmt.Errorf("wait_until %q requires an x11 or vfb target", cond)
+		return fmt.Errorf("wait_until %q needs an x11 or vfb backend; this run targets %q", cond, ctx.backendName())
 	}
 	xu := x11.XUtil()
 
@@ -1423,7 +1530,7 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 func runWindowState(step Step, ctx *ExecContext) error {
 	x11 := ctx.x11ctx()
 	if x11 == nil {
-		return fmt.Errorf("window_state requires an x11 or vfb target")
+		return fmt.Errorf("window_state needs an x11 or vfb backend; this run targets %q", ctx.backendName())
 	}
 	xu := x11.XUtil()
 

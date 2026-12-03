@@ -142,6 +142,24 @@ func ListStoredScripts(dir string) ([]ScriptSummary, error) {
 	return out, nil
 }
 
+// FilterValidScripts is the one definition of "which stored scripts would run": it
+// keeps the scripts whose Valid agrees with wantValid (true = only runnable,
+// false = only the broken ones, which is the debugging question "which script did I
+// just break"). It lives next to ListStoredScripts, not in a caller, because both
+// `automation-list -valid` and `GET /automation/scripts ?valid=` answer the same
+// question — a predicate typed twice is a predicate that drifts.
+//
+// The result is never nil, so a filtered-to-empty listing marshals as `[]`, not null.
+func FilterValidScripts(scripts []ScriptSummary, wantValid bool) []ScriptSummary {
+	kept := make([]ScriptSummary, 0, len(scripts))
+	for _, s := range scripts {
+		if s.Valid == wantValid {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
+
 // FlattenSteps expands a step list so the children of every control-flow step are at
 // the top level: used for honest step counts (a loop with three children is four
 // steps of work), never for execution.

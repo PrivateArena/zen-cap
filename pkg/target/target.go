@@ -6,6 +6,7 @@ package target
 import (
 	"fmt"
 	"image"
+	"strings"
 )
 
 // Target is the single interface every backend must satisfy.
@@ -96,11 +97,77 @@ type Config struct {
 	Scale float64 `yaml:"scale,omitempty" json:"scale,omitempty"`
 }
 
+// backendTypes is the single table mapping every accepted spelling of a backend
+// onto the canonical type New builds. The HTTP API validates a request's
+// `target.type` against the same table (api_automation.go), so the wire format
+// and the constructor cannot drift into accepting different words. The aliases
+// exist because an agent types the *device* name ("android", "ios"), not the
+// protocol ("adb", "wda").
+var backendTypes = map[string]string{
+	"":               "x11",
+	"x11":            "x11",
+	"local":          "x11",
+	"vnc":            "vnc",
+	"adb":            "adb",
+	"android":        "adb",
+	"scrcpy":         "adb",
+	"wda":            "wda",
+	"ios":            "wda",
+	"vfb":            "vfb",
+	"virtualdisplay": "vfb",
+	"xvfb":           "vfb",
+}
+
+// canonicalTypeOrder is the display order for error messages: canonical names
+// first (what to type), then the aliases (what will be understood).
+var (
+	canonicalTypeOrder = []string{"x11", "vnc", "adb", "wda", "vfb"}
+	aliasTypeOrder     = []string{"android", "ios", "scrcpy", "virtualdisplay", "local", "xvfb"}
+)
+
+// CanonicalTypes returns the canonical backend names, in the order an error
+// message should list them.
+func CanonicalTypes() []string { return append([]string{}, canonicalTypeOrder...) }
+
+// AliasedTypes returns the non-canonical spellings NormalizeType accepts.
+func AliasedTypes() []string { return append([]string{}, aliasTypeOrder...) }
+
+// NormalizeType maps any accepted spelling (case-insensitive) onto the
+// canonical type name. An unknown type is an error naming the accepted list,
+// so a caller can surface it verbatim as its 400 message.
+func NormalizeType(s string) (string, error) {
+	canon, ok := backendTypes[strings.ToLower(strings.TrimSpace(s))]
+	if !ok {
+		return "", fmt.Errorf("target: unknown type %q (accepted: %s; aliases: %s)",
+			s, strings.Join(canonicalTypeOrder, ", "), strings.Join(aliasTypeOrder, ", "))
+	}
+	return canon, nil
+}
+
+// HasXWindows reports whether a canonical backend type exposes an X display whose
+// windows can be enumerated and managed. "x11" obviously does; "vfb" is a private
+// Xvfb screen (the engine's x11ctx() unwraps VFBTarget.X11()), so window actions
+// work there too. vnc/adb/wda have no X windows at all — their screen is a
+// framebuffer or a device stream, and the window actions would be no-ops or,
+// worse, act on the operator's *other* display.
+func HasXWindows(canonicalType string) bool {
+	switch canonicalType {
+	case "x11", "vfb":
+		return true
+	}
+	return false
+}
+
 // New constructs a Target from cfg. windowID is X11-specific: it constrains
 // capture and click offsets to that window. Ignored for non-x11 types.
 func New(cfg Config, windowID uint32) (Target, error) {
-	switch cfg.Type {
-	case "", "x11":
+	canon, err := NormalizeType(cfg.Type)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Type = canon
+	switch canon {
+	case "x11":
 		return NewX11Target(cfg, windowID)
 	case "vnc":
 		return NewVNCTarget(cfg)

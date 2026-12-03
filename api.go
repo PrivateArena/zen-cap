@@ -413,17 +413,33 @@ func resolveAndActivateWindow(xu *xgbutil.XUtil, display string, pid int, class 
 		pid = spawnedPID
 	}
 
-	// Matching itself belongs to automation.FindWindow, so that /screenshot, an
-	// HTTP run and a YAML `window:` selector cannot name three different windows
-	// for the same string (this function used to walk the raw window list and take
-	// the first substring match, which on a display without a window manager can be
-	// a toolkit's InputOnly helper window). This function keeps only what is
-	// specific to it: launching, waiting for the app to map, and raising.
+	// Matching itself belongs to automation.FindWindow — MappedOnly, deliberately:
+	// this path may still RAISE AND FOCUS what it finds, but activation cannot be
+	// trusted to map a minimized window. RaiseAndFocus (window_ops.go) asks the WM
+	// via _NET_ACTIVE_WINDOW and falls back to SetInputFocus — which only moves
+	// focus, never maps — and nothing here verifies the window became viewable
+	// (activateAndRaiseWindow just waits activateSettleDelay). So binding a
+	// minimized match could still leave a run clicking its stale geometry; a miss
+	// is the honest answer. That is why the same function is shared with the HTTP
+	// run, so /screenshot, an HTTP run and a YAML `window:` selector cannot name
+	// three different windows for the same string (this function used to walk the
+	// raw window list and take the first substring match, which on a display
+	// without a window manager can be a toolkit's InputOnly helper window). This
+	// function keeps only what is specific to it: launching, waiting for the app to
+	// map, and raising.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if info, err := automation.FindWindow(xu, class, title, pid); err == nil {
+		info, err := automation.FindWindow(xu, class, title, pid)
+		if err == nil {
 			_ = activateAndRaiseWindow(xu, info.ID)
 			return info.ID, nil
+		}
+		// A failed ENUMERATION (dead connection, X I/O error) is not a miss:
+		// polling a broken connection for the whole 5 s window answered "window
+		// not found" while the truth was "the X server is gone". Surface it now;
+		// the caller's retry (and the HTTP 404) must not pretend otherwise.
+		if errors.Is(err, automation.ErrWindowEnumeration) {
+			return 0, err
 		}
 		if time.Now().After(deadline) {
 			break

@@ -42,7 +42,8 @@ Three more keys govern the API, all optional:
 {
   "deny_api_input": false,               // true = refuse any request that would synthesise a click or keypress
   "api_max_run_duration_seconds": 60,    // hard ceiling of one /automation/exec run
-  "api_max_inline_bytes": 8388608        // cap of a base64 image returned inline (8 MiB)
+  "api_max_inline_bytes": 8388608,       // cap of a base64 image returned inline (8 MiB)
+  "api_pointer_lock_wait_seconds": 30    // how long a run queues for the per-display pointer lock (see "The pointer lock")
 }
 ```
 
@@ -165,6 +166,81 @@ requests are serialised: a second run waits for the first to finish, and if its 
 timeout expires first it is answered `429 busy_timeout`. Reads
 (`/automation/windows`, `/window`, `/state`, `/actions`, `/screenshot`) never wait.
 
+### The pointer lock (cross-process)
+
+The gate above is one daemon's in-process queue. The **pointer lock** is the real
+cross-process one: a per-display `flock(2)` on a lock file, taken by *every* path
+that injects — HTTP `exec`, a background run, the CLI `automation-run` (one-shot
+and `--loop`), and the picker — so a CLI bot and an HTTP run on the same X
+display can no longer inject into each other's clicks. Details:
+
+* **Scope.** One lock per display, held across the window *resolution* of a run
+  and, separately, across each single *leaf action* (one click, one `find_image`,
+  one `wait_until`). The HTTP layer takes it *before* the pre-gate window lookup,
+  so focus is no longer stolen while another run holds the pointer. Locking order
+  is fixed: the in-process gate first, the flock second — a resolve-phase lock is
+  dropped *before* a caller queues for the gate and re-taken once the gate is
+  held, and a `--loop` round takes its lock after its gate — so no path ever
+  waits for the gate while owning the flock. A leaf action waiting for the
+  pointer can therefore only be blocked by another *process* (a CLI bot, a second
+  daemon), which never queues on this gate, and the two waits cannot form a
+  cycle. A caller that already holds the lock hands it down
+  (`RunOptions.HeldDisplayLock`) instead of re-acquiring — flock conflicts across
+  open file descriptions even within one process, so re-acquiring would be a
+  self-deadlock.
+* **Per action, not per bot.** A `--loop` / `loop:true` bot holds the lock for
+  one action at a time and yields it in between — including *inside* a round,
+  because `forever: true` is legal on a step and such a round never returns to
+  release a per-round lock. An all-day bot queues for the mouse; it never owns
+  the display for its whole life. Control flow (`loop`, `call`, `if_*`) and a
+  `wait` hold nothing at all, which is what lets a script that sleeps between
+  clicks leave the pointer free for everyone else.
+* **Timeout.** A run queues for `api_pointer_lock_wait_seconds` (default 30) and
+  then answers busy. `0` means *unset* (the plain-int zero cannot tell "absent"
+  from "zero", so 0 gets the default); a **negative** value (`-1`) means *do not
+  queue*: a held pointer is an immediate busy answer. There is no "lock disabled"
+  value — the knob sizes the wait; the lock is skipped only when there is no
+  shared X pointer to serialise (see below).
+* **The answer.** Timeout is the SAME machine-readable code as the in-process
+  gate: HTTP `429 busy_timeout`, and the engine code `pointer_busy` maps to it,
+  so one code means "someone else has the pointer" whichever lock said so. The
+  message names the display, the wait and the lock file; the CLI prints that
+  sentence on the terminal ("another automation holds the pointer on :55; waited
+  30s …"). A starved `--loop` round is a failed round that is *exempt* from the
+  instant-fail runaway guard, exactly like a round whose window is not there yet:
+  waiting for the pointer is the bot behaving correctly, so it retries for as
+  long as the operator lets it, whatever `api_pointer_lock_wait_seconds` says.
+* **Lock file location.** `$XDG_RUNTIME_DIR` when set and non-empty, else
+  `os.TempDir()`; file `zen-cap-pointer-<sanitised-display>.lock` (`:` and `/`
+  replaced, length bounded), mode 0600. The holder writes its pid and the display
+  into the file *after acquiring* (waiters never truncate it), so `cat`-ing the
+  path from a busy message shows who held the pointer last. The kernel drops the
+  lock if the holder dies — that is why flock, not a pid-file convention.
+* **Which runs lock.** x11 (and an explicitly-named `vfb` display): yes — their
+  input is XTEST on that display. `adb`, `wda`, `vnc`: **no** — their input never
+  crosses the host X pointer (adb runs `adb shell input tap` on the device,
+  wda POSTs to the device's HTTP endpoint, vnc sends RFB pointer messages over
+  its socket), so they cannot corrupt an x11 run's clicks. The backend is matched
+  by its **canonical** name: every accepted alias is normalised once at the edge
+  (`local`→x11, `android`/`scrcpy`→adb, `ios`→wda, `xvfb`/`virtualdisplay`→vfb,
+  `pkg/automation` `backendOf`/`TargetSpecFromScript`; the HTTP layer writes the
+  canonical type back into the merged target in `resolve`), so `type: local`
+  locks exactly like `type: x11` — an alias spelling can never opt out of the
+  lock of the display its input moves. Empty display (a
+  headless run): no lock — there is nothing to serialise, and this is what keeps
+  the headless test suite from queueing on a synthetic key.
+* **What is NOT locked.** The read-only HTTP endpoints (`windows`, `state`,
+  `screenshot`) take no lock: reading pixels or the window list does not conflict
+  with whoever owns the mouse. A read-only *step* (`screenshot`, `find_image`,
+  `wait_until`) does, because it is a leaf action and its answer must belong to
+  the same instant as the clicks around it. Control flow does not: `if_found`,
+  `if_pixel` and `if_window` poll their condition (which can take minutes) with
+  no lock at all, so a bot waiting for a mirror to come back is not the thing
+  holding everyone else off the screen.
+* **Residual gap.** A process that is not zen-cap (a human dragging a window,
+  `xdotool`, another automation suite) cannot see the lock and is not covered —
+  the flock orders zen-cap's own injectors against each other, nothing more.
+
 ### `GET /automation/actions` — learn the vocabulary
 
 The machine-readable catalog of every action, its fields, types, enums, defaults and
@@ -210,6 +286,7 @@ interpolation — works over HTTP with no translation layer.
   "class": "firefox",                   // target by WM_CLASS substring
   "title": "GitHub",                    // target by title substring
   "launch": "firefox --new-window",     // start this, then wait for its window
+  "target": { "type": "adb", "serial": "…" }, // optional backend selector; see "Inline target" below
   "script": "Auto Save Shopee",         // OR steps: a stored automation, resolved like the CLI's
   "last_found": {"x":309,"y":176},      // seed "the last match" for a bare click {-1,-1}
   "display": ":0",                      // X display: aimed at launch, capture and search alike
@@ -228,6 +305,84 @@ the asymmetry when you thread a target through requests: responses report
 `window_id`/`id` as JSON **numbers**, while requests accept them as a **string**
 (decimal or `0x…`) — `jq -r '.window_id'` gives you a value you can paste straight
 into `"window_id": "…"`.
+
+#### Inline `target` — naming a non-x11 backend on the wire
+
+`POST /automation/exec` and `POST /automation/run` accept a `target` object: the
+request-level mirror of a YAML `target:` block (`AUTOMATION_API.md` section 2),
+field for field. It lets an agent name the backend — an Android device, an iOS
+device, a VNC server — instead of only a window on the local X display.
+
+```json
+{
+  "target": {
+    "type": "adb",             // x11 | vnc | adb | wda | vfb (aliases: android, ios, scrcpy, virtualdisplay, xvfb, local)
+    "display": ":0",           // x11 only: which X display
+    "scale": 0.5,              // capture scale factor
+    "host": "192.168.1.5",     // vnc
+    "port": 5900,              // vnc
+    "password": "…",           // vnc (sent in clear over the localhost socket)
+    "serial": "emulator-5554", // adb / vfb
+    "wda_host": "localhost:8100", // wda
+    "vfb_display": ":99",      // vfb: the private Xvfb display
+    "vfb_serial": "…",         // vfb: the device scrcpy mirrors
+    "vfb_width": 1024,         // vfb: virtual screen size
+    "vfb_height": 768
+  },
+  "steps": [ … ]
+}
+```
+
+* **Precedence.** The request merges over the stored script's `target:` block *per
+  field*: a field the request sets beats the script; a field the request omits
+  keeps the script's value (the same rule as the CLI's flags over YAML — a script
+  named by `script:` keeps every field the request does not mention). Because the
+  fields are pointers, `"serial": ""` explicitly *clears* the script's serial,
+  while omitting `serial` keeps it. Display resolution: the selector's `display`
+  field first, then `target.display`, then the script's — first one set wins.
+* **Validation happens before any side effect.** An unknown `type` is a 400
+  `bad_request` naming the accepted list; no connection, focus change, or the
+  pointer gate is reached.
+* **Bounds** (refused with 400 before any allocation — the `checkScale` rule
+  applied to JSON **and YAML** input: the same
+  `automation.ValidateTargetBounds` runs here, from `automation.ValidateScript`
+  when `automation-run` / `POST /automation/validate` validate a script, and
+  in front of `target.New` for every run, so a stored `vfb_width: 99999` never
+  reaches Xvfb from either side): `vfb_width` 64..7680 and `vfb_height` 64..4320 px
+  (Xvfb allocates w·h·4 bytes of framebuffer up front; 8K UHD is the ceiling),
+  `scale` finite and in 0.05..4.0 (it resizes every capture of the run; 0 =
+  unset), `port` a TCP port (1..65535), and `display`/`host`/`password`/
+  `serial`/`wda_host`/`vfb_display`/`vfb_serial` at most 256 bytes (these
+  strings reach `adb`/Xvfb argv and socket dials).
+* **Window selectors are x11-only.** `window`, `window_id`, `class`, `title`,
+  `pid` or `launch` alongside a non-x11 `target.type` is a 400: there is no
+  window to select, and silently dropping the selector would let the run click
+  the whole device while the caller believed it was scoped to a window. (A
+  *script's* own `window:` block stays inert-but-accepted on a non-x11
+  backend, as it has always been for YAML runs.)
+* **Actions a non-x11 backend cannot use.** `window`, `window_state`,
+  `if_window`, and `wait_until` with `wait_for: window`/`window_gone` need an X
+  window: refused with a 400 naming the action and the backend when the merged
+  target is `adb`, `wda` or `vnc`, and the engine raises the same named error at
+  execution (`x11` and `vfb` — a real X screen — run them fine). Everything
+  else — `click`, `move`, `hold`, `release`, `drag`, `type`, `key`, `scroll`,
+  `wait`, `screenshot`, `find_image`, `find_text`, `ocr`, `wait_until` with
+  image/text/pixel, `notify`, `log`, `run`, `file`, `clipboard`, `var`, `loop`,
+  `if_found`, `if_pixel`, `goto`, `stop` — works on every backend. `GET
+  /automation/actions` marks the unconditional ones with `"x11_only": true`.
+* **Loops.** `loop: true` on a non-x11 backend needs no window selector: there
+  is no X window for a round to re-resolve, and a looping android bot (mirror
+  drops, device reappears) is a legitimate thing. The pointer gate still
+  serialises every backend against every other — one daemon, one pointer model.
+* **Strictness knobs keep working.** `deny_api_input` still refuses
+  input-injecting batches before anything opens, whatever the backend.
+  `StrictWindow` (set by looping runs) only applies to the x11 window path and
+  is never silently applied to a device backend.
+
+Headless note: a non-x11 request never touches X, so on a machine with no
+display it gets past display resolution and fails (or succeeds) at the
+*backend* — e.g. 500 `x_error` "failed to create automation target: adb:
+initial screencap failed" rather than 503 `no_display`.
 
 #### Response (Success - 200 OK)
 ```json
@@ -294,7 +449,7 @@ part of the answer; even when the target could not be opened at all the body kee
 | 404 | `no_output_dir` | `GET /automation/files` on a daemon whose `output_dir` is missing or unreadable |
 | 400 | `no_automation_dir` | `GET /automation/scripts` on a daemon with no `automation_dir` configured — a missing knob, not a server fault (the old 500 `x_error` read as a crash and invited retries) |
 | 409 | `window_gone` | the window died between requests |
-| 429 | `busy_timeout` | another run held the pointer and this request ran out of time |
+| 429 | `busy_timeout` | another run held the pointer and this request ran out of time — the in-process gate's queue AND the cross-process pointer lock answer with this one code |
 | 413 | `too_large` | an explicit `max_inline_bytes` was exceeded |
 | 503 | `no_display` | the daemon has no usable X connection (e.g. a Wayland session) |
 | 504 | `timeout` | the run hit its deadline or `api_max_run_duration_seconds` |
@@ -478,6 +633,11 @@ the same parser every other endpoint uses), `window:"active"`/`"interactive"`,
 Reinterpreting one of those as a title fragment — which an earlier build did — sends a
 `StrictWindow` bot clicking whatever window contains the text.
 
+These re-resolution rules are X rules. A run whose merged `target.type` is a
+non-x11 backend (see "Inline `target`" above) is exempt: it has no X window for a
+round to find again, so a looping `adb`/`wda`/`vnc` bot needs no selector at all —
+it just retries the device each round.
+
 A round that ends with a top-level `action: stop` is the script's own last word: it ends
 the **loop**, not just the round, and the run finishes as a success. `abort` is the
 other ending — the current step finishes, the round is reported as `aborted`, and no
@@ -581,6 +741,7 @@ it ends on its own — so stop one by id.
 
 ```bash
 curl -s "$BASE/automation/scripts" | jq '.scripts[] | {name, steps, valid, error}'
+curl -s "$BASE/automation/scripts?valid=true" | jq '.count'   # only the ones that would run
 ```
 
 Reads `automation_dir` and validates every YAML, from the *same function* as
@@ -592,6 +753,14 @@ with `valid: false` — that is what the loader does with it (`"… has no steps
 listing never calls runnable a script that cannot run. Names are compared with the
 extension lowercased on both sides, so `Foo.YAML` is listed and resolved under the same
 name.
+
+`?valid=` is the HTTP half of `automation-list -valid`, filtered by the same predicate
+(`automation.FilterValidScripts`): `true` keeps only the runnable scripts, `false` keeps
+only the broken ones ("which script did I just break?"), and an unparseable value is a
+`400 bad_request` rather than a silent return of everything. `count` is the number of
+scripts the response actually carries — post-filter when one was asked for — so a client
+never reads a directory total as a selection size. With no `valid` in the query the
+answer is what it always was: every stored script, broken included.
 
 Every path that reaches this directory from HTTP is read-only: an empty `automation_dir`
 stays empty, and no endpoint writes the example script into it. The example is created by
@@ -823,7 +992,7 @@ names the function both sides call, so a row cannot rot on one side without an e
 | list/describe windows | `zen-cap windows [-json] [-class] [-title]` | `GET /automation/windows`, `/window` | `automation.ListWindows` |
 | describe one window, including a minimized one | — (`zen-cap windows` lists mapped windows; `-all` adds unmapped) | `GET /automation/window?id=` | `automation.DescribeWindow` |
 | discover output files | `ls $output_dir` | `GET /automation/files` | `cfg.OutputDir` |
-| one run at a time on the pointer | nothing (single process) | `inputGate`, 429 `busy_timeout` | `automationAPI.gate` |
+| one run at a time on the pointer | the cross-process pointer lock (`flock`, per display, per resolve and per leaf action) | the lock + `inputGate`, 429 `busy_timeout` | `acquireRunLock` / `withPointerLock` (`pkg/automation/display_lock.go`), `automationAPI.gate` |
 
 Deliberate asymmetries, not debt:
 
@@ -840,25 +1009,64 @@ Deliberate asymmetries, not debt:
   answer states which applied (`timeout_applied`).
 - **`abort` without a body stops in-flight runs and looping background bots**, not the
   single-pass ones (see above): a loop is what "stop everything" must be able to end.
-- **The runaway guard is HTTP-only.** Five consecutive rounds that each fail in under a
-  second end a background `loop:true` run as `failed` (window-not-found rounds are
-  exempt — that is the loop waiting for its mirror). The CLI's `--loop` has `Ctrl+C`
-  and a terminal full of evidence instead; until the guard moves into `RunRepeated`,
-  `automation-run --loop` on a wall spins forever.
+- **The runaway guard lives in `RunRepeated`, not in the HTTP supervisor.** 5
+  consecutive rounds that each fail in under 1s of starting end the loop on both
+  transports: a background `loop:true` run finishes as `failed` with the reason in
+  its log ("Stopping run <id>: …"), and `automation-run --loop` prints the same
+  sentence on the terminal and exits nonzero — a round that fast never reached the
+  display, so the next one would fail the same way. Rounds that fail because the
+  window is not there *yet* (window_not_found / window_gone) are exempt — that is
+  the loop waiting for its mirror — and so are rounds that could not get the
+  pointer (`pointer_busy`): queueing for the mouse is the bot behaving correctly,
+  so a busy display never ends a loop, whatever `api_pointer_lock_wait_seconds`
+  says. Any other fast failure resets on a round that took its time. The numbers
+  are the constants `automation.DefaultInstantFailLimit` and
+  `automation.InstantRoundWindow` (pinned against this page by
+  `TestDocsQuoteTheRunawayGuardNumbers`); a caller can tune the cap through
+  `RepeatOptions.InstantFailLimit` (0 = the default, negative = guard off).
 
 Still open, in rough order of value (each of these is a real behavioural difference,
 not a missing convenience):
 
-1. **A selector that matches nothing.** Over HTTP both transports now refuse: a single run
-   404s before it touches focus, and a looping run fails each round
-   (`StrictWindow`) instead of clicking whatever is under the pointer. The CLI still warns
-   and continues in absolute screen coordinates, which is what YAML scripts have always
-   done and what a human watching a terminal can correct. A bot that needs the strict rule
-   can be started over HTTP, or with a `window:` block it can trust.
-2. **No cross-process pointer lock.** A CLI bot and an HTTP run can inject at the same
-   moment; the gate is in-process only. Until that is a real lock (a per-display `flock`
-   taken inside `RunSteps`), "one pointer" is a convention, and the safest operational rule
-   is: run one front end at a time on a display.
+1. **A selector that matches nothing.** There is now ONE window resolver
+   (`resolveWindowSel` in `pkg/automation`: filtered listing, largest-area best
+   match), and the transports differ only by an explicit `WindowPolicy`, set by
+   the TRANSPORT on `RunOptions.WindowPolicy` / `RepeatOptions.WindowPolicy`
+   (never derived from another flag).
+   **HTTP is `MappedOnly` everywhere** — `POST /automation/exec` and a
+   one-shot `POST /automation/run` resolve through the same read-only door
+   (`TargetSelector.lookup`) and 404 before they touch focus; the *in-run*
+   re-resolution of a loaded script's own `window:` block (`OpenTarget` under
+   `perform`) is asked under `MappedOnly` too, so no HTTP shape can bind a
+   minimized window; and each round of a looping run re-resolves `MappedOnly`
+   and fails the round (`StrictWindow` for the miss, `WindowPolicy` for the
+   minimized axis) instead of clicking whatever is under the pointer. A
+   selector whose only match is a **minimized** (unmapped) window therefore
+   404s / strict-fails / simply never binds
+   over HTTP: an agent is never left clicking the stale root coordinates where
+   that window used to be. **The one remaining, deliberate difference: the
+   CLI/YAML path (`window:` selector, `TargetSpecFromScript` →
+   `OpenTarget`/`ResolveWindow`) runs under `AllowMinimized`** — a script that
+   is about to restore or activate its minimized window must still be able to
+   name it, and a human watching a terminal can correct a wrong binding; when
+   the unmapped pass wins, the run's target log says so
+   (`Target window resolved: WID=… (minimized)`) rather than letting the
+   geometry lie. On a genuine miss the CLI still warns and continues in
+   absolute screen coordinates, which is what YAML scripts have always done.
+   A bot that needs both strict rules — no absolute-space fallback *and* no
+   minimized binding — must be started over HTTP.
+2. **The cross-process pointer lock is in.** A CLI bot and an HTTP run on the same
+   display now serialise for real: every injecting path takes a per-display `flock`
+   (`pkg/automation/display_lock.go`) for the window resolution of a run and again
+   for every single leaf action, so a `--loop` bot — or a `forever: true` step
+   inside one round — queues for the mouse instead of owning the display, and a
+   starved caller gets `429 busy_timeout` / the same sentence on the terminal after
+   `api_pointer_lock_wait_seconds` (default 30; negative = do not queue, and a
+   starved round is exempt from the runaway guard either way). See "The pointer
+   lock" above for the file-location rule and the policy of which backends lock.
+   Residual gaps: readers (`windows`, screenshots) are not locked — reading does not
+   conflict — and non-zen-cap input (a human, `xdotool`) cannot see an advisory
+   flock and is not covered.
 3. **`GET /automation/state` does not list background runs**, so two calls are needed for
    "what is touching my desktop" (`/state` for in-flight tokens, `/runs` for bots).
 4. **The reader behind "take a screenshot" differs**: `zen-cap screenshot` runs the capture

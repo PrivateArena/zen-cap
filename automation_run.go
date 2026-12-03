@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -142,9 +143,10 @@ func handleAutomationRun(args []string) error {
 	}
 
 	abort := make(chan struct{})
-	// stopRun closes abort exactly once. Two parties close it: the signal handler
-	// below, and a round that ended with `action: stop` (see OnResult). A second
-	// close would panic the bot in front of the user, so the close is guarded.
+	// stopRun closes abort exactly once. The signal handler below is the only caller
+	// now — a round that ended with `action: stop` is retired by RunRepeated itself
+	// (repeat.go:140) — but the close stays guarded: two signals arriving back to
+	// back would panic the bot in front of the user if the guard were dropped.
 	var stopOnce sync.Once
 	stopRun := func() { stopOnce.Do(func() { close(abort) }) }
 
@@ -182,28 +184,41 @@ func handleAutomationRun(args []string) error {
 		// next step's real click on the user's desktop — measured in the 2026-12-02
 		// review ("clicks injected=[{42 43 }]"). The CLI is a YAML caller.
 		StopOnError: true,
-		Once:        !*loop,
-		Timeout:     *runTo, // 0 = none, the historical behaviour
-		Between:     *between,
-		Stop:        abort,
-		OnLog:       logf,
+		// The CLI/YAML policy, every round: a script may name the window it is
+		// about to restore, and the terminal shows the "(minimized)" target line.
+		// The HTTP loop passes MappedOnly instead (api_run.go).
+		WindowPolicy: automation.AllowMinimized,
+		Once:         !*loop,
+		Timeout:      *runTo, // 0 = none, the historical behaviour
+		Between:      *between,
+		Stop:         abort,
+		OnLog:        logf,
 		// nil in every real run; see automationRunTargetOverride.
 		TargetOverride: automationRunTargetOverride,
 		OnRoundStart:   func(int) { roundStarted = time.Now() },
 		OnResult: func(round int, res *automation.RunResult, runErr *automation.RunError) {
-			lines, endsLoop := reportRound(round, script.Name, time.Since(roundStarted), res, runErr, *loop, *between)
+			// endsLoop is deliberately dropped here: ending the run is RunRepeated's
+			// job, not the report callback's. A stopped round (`action: stop`) is
+			// converted to errStopRequested by runOnce (repeat.go:225-226) and
+			// RunRepeated returns nil on it (repeat.go:140); an aborted round is here
+			// because the signal handler above already closed Stop, which RunRepeated
+			// checks at repeat.go:135. The caller-side stopRun() that used to live on
+			// this spot duplicated both paths — kept only as a report field so
+			// TestReportRoundTellsTheTruth can pin what each round *means*.
+			lines, _ := reportRound(round, script.Name, time.Since(roundStarted), res, runErr, *loop, *between)
 			for _, line := range lines {
 				fmt.Fprintln(runOut, line)
 			}
-			// `action: stop` ends the loop here, from the caller's side: RunRepeated
-			// reports a stopped round as a success and restarts it (repeat.go owns that
-			// line, and it is being fixed separately), so closing Stop is the only way
-			// to keep a script that says "done for today" from clicking forever.
-			if endsLoop {
-				stopRun()
-			}
 		},
 	})
+	if errors.Is(err, automation.ErrRunaway) {
+		// The round reports above tell the operator about every round EXCEPT why the
+		// restarting stopped: the guard's sentence goes to the terminal here, in the
+		// CLI's own voice, because the last round's line still promised a restart.
+		// (cli.go also prints the returned error with the exit status; this line is
+		// the one that lands in the log the operator is tailing.)
+		fmt.Fprintf(runOut, "[automation-run] loop stopped: %v\n", err)
+	}
 	// The round report above already said everything there is to say about a round.
 	// This error goes back to cli.go, which prints it once with the exit status; adding
 	// our own line here is how one failure became three identical reports.
@@ -240,14 +255,22 @@ func reportRound(round int, name string, elapsed time.Duration, res *automation.
 		}, false
 	case res != nil && res.Stopped:
 		// The script ended itself with `action: stop` — "done for today". It is a
-		// success, and it is the end: no restart line, and the caller stops the loop.
+		// success, and it is the end: no restart line, and RunRepeated ends the loop
+		// on this round (repeat.go:140), so endsLoop is meaning, not a command.
 		return []string{fmt.Sprintf("[automation-run] %s%q stopped after %s (action: stop)", label, name, took)}, true
 	default:
 		steps := 0
 		if res != nil {
 			steps = len(res.Steps)
 		}
-		lines = []string{fmt.Sprintf("[automation-run] %s%q finished in %s (%d steps)", label, name, took, steps)}
+		// The trace is capped (maxTrackedResults, run.go): when it was hit, N is a
+		// floor, not a total, and an operator who reads "(N steps)" as complete is how
+		// a long round gets misdiagnosed as a short one — say which it is.
+		trunc := ""
+		if res != nil && res.StepsTruncated {
+			trunc = ", trace truncated"
+		}
+		lines = []string{fmt.Sprintf("[automation-run] %s%q finished in %s (%d steps%s)", label, name, took, steps, trunc)}
 		if loop {
 			// True here: a finished round of a --loop run really is followed by Between
 			// and another round.

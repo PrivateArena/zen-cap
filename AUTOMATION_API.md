@@ -38,9 +38,9 @@ If a `window` block is provided, Zen-Cap queries window properties via EWMH/ICCC
 
 ## 2. Target Backends
 
-The `target:` block selects the I/O backend used for screenshots and input injection. **Omitting the block defaults to `x11`**, preserving full backward compatibility with existing scripts.
+The `target:` block selects the I/O backend used for screenshots and input injection. **Omitting the block defaults to `x11`**, preserving full backward compatibility with existing scripts. The same object is also accepted at request level — `POST /automation/exec` and `POST /automation/run` take a `target` field that mirrors this block field for field (`ZEN_CAP_SERVER_API.md`, "Inline `target`"); whatever it sets wins over the script per field, and fields it omits keep the script's values.
 
-All backends expose the same action API — `click`, `move`, `hold`, `release`, `drag`, `type`, `key`, `scroll`, `screenshot`, `find_image`, `find_text`, `ocr`, `wait_until`, `window_state`, `if_found`, `if_pixel`, `if_window`, etc. work identically regardless of target.
+Most actions work on every backend — `click`, `move`, `hold`, `release`, `drag`, `type`, `key`, `scroll`, `screenshot`, `find_image`, `find_text`, `ocr`, `wait_until` (with `wait_for: image`/`text`/`pixel`), `if_found`, `if_pixel` and friends address the captured frame, which every backend provides. **The exceptions need an X window and run only on `x11` and `vfb`** (vfb is a real X screen): `window`, `window_state`, `if_window`, and `wait_until` with `wait_for: window`/`window_gone`. On `adb`, `wda` or `vnc` they are refused — at request validation over HTTP, and by the engine at execution — with an error naming the action and the backend; `if_window` in particular never silently answers "no such window" on a device backend.
 
 > `scroll` is a real action (`target.Target.Scroll` plus the `scroll` step). Its
 > counts are wheel *ticks*, not pixels: vertical scroll is X button 4 (up) / 5
@@ -52,8 +52,8 @@ All backends expose the same action API — `click`, `move`, `hold`, `release`, 
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `type` | string | Backend selector: `x11`, `vnc`, `adb`, `wda`, `vfb` |
-| `scale` | float | Coordinate scale factor. Set to `0.5` if your templates were captured at half resolution. Default: `1.0` |
+| `type` | string | Backend selector: `x11`, `vnc`, `adb`, `wda`, `vfb` (aliases accepted everywhere: `android`/`scrcpy` → `adb`, `ios` → `wda`, `virtualdisplay`/`xvfb` → `vfb`, `local` → `x11`) |
+| `scale` | float | Coordinate scale factor. Set to `0.5` if your templates were captured at half resolution. Default: `1.0`. A value outside 0.05..4.0 is refused before the run **on both paths** — a 400 over HTTP, and a validation error from `automation-run` / `POST /automation/validate` for a YAML `target:` block (`vfb_width`/`vfb_height` likewise bounded 64..7680 / 64..4320) |
 
 ---
 
@@ -1012,7 +1012,7 @@ zen-cap automation-list -json                             # same data as GET /au
 |---|---|
 | `--display` | X display to drive (default `$DISPLAY`), overrides `target.display` |
 | `--title` / `--class` | override the script's window selector |
-| `--loop` | restart the script when it ends *or fails*, `--between` apart (default 5 s, floor 100 ms, negative refused) — a disappeared scrcpy window retries instead of ending the bot |
+| `--loop` | restart the script when it ends *or fails*, `--between` apart (default 5 s, floor 100 ms, negative refused) — a disappeared scrcpy window retries instead of ending the bot. Not forever-retry: 5 rounds in a row that each fail in under 1 s end the loop (`automation.RunRepeated`'s runaway guard; window-not-found rounds are exempt, see `ZEN_CAP_SERVER_API.md`) |
 | `--between` | with `--loop`: the pause before a restart (default `5s`, floored at 100 ms, negative refused) |
 | `--timeout` | ceiling for **one round** (`0` = none, the historical behaviour); a round that hits it is reported as `timeout`, not as an abort |
 | `--dry-run` | resolve and validate the script, print what would run, and stop: no display, no input |

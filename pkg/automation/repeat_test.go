@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -445,5 +446,158 @@ func TestRunTokenNamesRoundKind(t *testing.T) {
 	}
 	if len(ids) < 1 || ids[0] != "loop:named#1" {
 		t.Errorf("loop tokens = %v, want the first to be %q", ids, "loop:named#1")
+	}
+}
+
+// --- the runaway guard, inside the loop -------------------------------------------------
+
+// TestInstantRoundGuardWaitsForTheWindowItExistsFor pins the exemption inside the
+// runaway guard: the flagship loop ("wait for the phone mirror all day") fails every
+// round in milliseconds with window_not_found while the phone is away. If that
+// counted, the guard would execute the loop's purpose after DefaultInstantFailLimit
+// misses. (Moved here from api_run_test.go together with nextInstantFails itself:
+// the guard left the HTTP supervisor for the loop both transports share.)
+func TestInstantRoundGuardWaitsForTheWindowItExistsFor(t *testing.T) {
+	windowGone := func(code string) *RunError {
+		return &RunError{Code: code, Message: `no window matching class="scrcpy"`}
+	}
+	// A wall of misses: never stops, never counts up.
+	count := 0
+	for i := 0; i < 10*DefaultInstantFailLimit; i++ {
+		var stop bool
+		count, stop = nextInstantFails(count, windowGone(CodeWindowMissing), time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow)
+		if stop {
+			t.Fatalf("the guard stopped a loop that was waiting for its window (round %d)", i+1)
+		}
+	}
+	if count != 0 {
+		t.Errorf("window_not_found rounds counted: %d", count)
+	}
+	// A different instant failure: counts, and trips at the cap.
+	for i := 1; i < DefaultInstantFailLimit; i++ {
+		var stop bool
+		count, stop = nextInstantFails(count, windowGone(CodeXError), time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow)
+		if stop {
+			t.Fatalf("the guard tripped at %d rounds, want %d", i, DefaultInstantFailLimit)
+		}
+	}
+	if _, stop := nextInstantFails(count, windowGone(CodeStepFailed), time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow); !stop {
+		t.Errorf("the guard did not trip at %d consecutive instant failures", DefaultInstantFailLimit)
+	}
+	// A slow failure and a success both reset: a round that ran tried something.
+	if c, _ := nextInstantFails(3, windowGone(CodeStepFailed), 10*time.Second, DefaultInstantFailLimit, InstantRoundWindow); c != 0 {
+		t.Errorf("a slow failure kept the count: %d", c)
+	}
+	if c, _ := nextInstantFails(3, nil, time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow); c != 0 {
+		t.Errorf("a success kept the count: %d", c)
+	}
+	// A BUSY pointer is a wait, not a broken script: it never counts, and it
+	// RESETS whatever the real failures built up. This is the case an operator
+	// hits by sharing a display — with api_pointer_lock_wait_seconds small (or
+	// -1), every round of a healthy bot answers pointer_busy in milliseconds, and
+	// counting those ended the all-day loop after DefaultInstantFailLimit rounds.
+	if c, _ := nextInstantFails(DefaultInstantFailLimit-1, windowGone(CodePointerBusy), time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow); c != 0 {
+		t.Errorf("a pointer_busy round kept the count of real failures: %d", c)
+	}
+	count = 0
+	for i := 0; i < 10*DefaultInstantFailLimit; i++ {
+		var stop bool
+		count, stop = nextInstantFails(count, windowGone(CodePointerBusy), time.Millisecond, DefaultInstantFailLimit, InstantRoundWindow)
+		if stop {
+			t.Fatalf("the guard stopped a loop that was only waiting for the pointer (round %d)", i+1)
+		}
+	}
+	if count != 0 {
+		t.Errorf("pointer_busy rounds counted: %d", count)
+	}
+}
+
+// TestRunRepeatedEndsTheLoopAfterInstantFailures proves the guard through the loop
+// itself, with the fake-target seam and no display: every round dies in milliseconds
+// (a template that does not exist), so without the guard this is the forever bot
+// spinning against a wall that the CLI used to be. The safety Stop is the test's own
+// fuse: if the guard fails to trip, the loop would otherwise run until the timeout.
+func TestRunRepeatedEndsTheLoopAfterInstantFailures(t *testing.T) {
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	rounds := 0
+	go func() {
+		done <- RunRepeated(RepeatOptions{
+			Script: Script{Name: "wall", Steps: []Step{
+				{Action: "wait_until", WaitFor: "image", Image: "no-such-template.png", Timeout: "50ms"},
+			}},
+			Config:         config.DefaultConfig(),
+			StopOnError:    true,
+			Between:        time.Millisecond, // floored to minBetween; five rounds stay cheap
+			Stop:           stop,
+			TargetOverride: newLoopTarget(),
+			OnRoundStart: func(int) {
+				rounds++
+				if rounds == 4*DefaultInstantFailLimit {
+					close(stop) // the fuse: the guard tripped, or this test ends loud
+				}
+			},
+		})
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("RunRepeated never returned: the guard did not trip and the fuse did not blow")
+	}
+	if !errors.Is(err, ErrRunaway) {
+		t.Fatalf("a loop of %d instant failures ended with %v, want an ErrRunaway", rounds, err)
+	}
+	// The words both transports quote (HTTP's Error field, the CLI's terminal line).
+	if msg := err.Error(); !strings.Contains(msg, "failed within") {
+		t.Errorf("the runaway error must say how it decided: %q", msg)
+	}
+	if rounds != DefaultInstantFailLimit {
+		t.Errorf("rounds = %d, want exactly the cap (%d) and not one more", rounds, DefaultInstantFailLimit)
+	}
+}
+
+// TestRunRepeatedWindowMissingIsExempt drives the exemption through the loop, not
+// just through the counter: a round failing with window_not_found is the loop
+// correctly waiting for its mirror, and 20 of them in a row must not end the bot.
+// The failure is injected via the runRound seam because CodeWindowMissing exists
+// only on the OpenTarget path, which the fake-target seam bypasses (target_open.go).
+func TestRunRepeatedWindowMissingIsExempt(t *testing.T) {
+	old := runRound
+	t.Cleanup(func() { runRound = old })
+	rounds := 0
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	// The seam is installed BEFORE the loop goroutine starts: assigning it after
+	// `go` raced the first round (fails -race) and could let round 1 reach the
+	// real runOnce — a real display — from a test that claims to be headless.
+	// The restore stays deferred (t.Cleanup above): the seam lives until the
+	// round counter is safe to hand back.
+	runRound = func(RepeatOptions, int) error {
+		rounds++
+		if rounds == 4*DefaultInstantFailLimit {
+			close(stop) // well past the cap: only the exemption keeps this alive
+		}
+		return &RunError{Code: CodeWindowMissing, Message: `no window matching class="scrcpy"`}
+	}
+	go func() {
+		done <- RunRepeated(RepeatOptions{
+			Script:  Script{Name: "mirror", Steps: []Step{{Action: "log", Message: "x"}}},
+			Config:  config.DefaultConfig(),
+			Between: time.Millisecond,
+			Stop:    stop,
+		})
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the wait-for-the-window loop never ended after closing Stop")
+	}
+	if err != nil {
+		t.Errorf("a window-not-found loop was guarded: %v", err)
+	}
+	if rounds != 4*DefaultInstantFailLimit {
+		t.Errorf("rounds = %d, want %d: the exempt failure must run until Stop", rounds, 4*DefaultInstantFailLimit)
 	}
 }

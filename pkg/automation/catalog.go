@@ -38,6 +38,11 @@ type ActionSpec struct {
 	Fields       []FieldSpec `json:"fields"`
 	// Returns is an example of the `data` payload, for actions that produce one.
 	Returns json.RawMessage `json:"returns,omitempty"`
+	// X11Only marks an action whose meaning requires an X window: a run whose
+	// target is a non-X backend (adb, wda, vnc) is refused for it, at request
+	// validation and at execution. `wait_until` is deliberately not flagged —
+	// only its window/window_gone conditions need X; see its field docs.
+	X11Only bool `json:"x11_only,omitempty"`
 }
 
 // catalogEntry is the documentation half of an action; the name half comes from
@@ -48,6 +53,7 @@ type catalogEntry struct {
 	fields       []FieldSpec
 	anyOf        [][]string
 	returns      interface{}
+	x11Only      bool
 }
 
 // commonFields are valid on every step.
@@ -151,7 +157,7 @@ var catalogDocs = map[string]catalogEntry{
 	"wait_until": {
 		summary: "Block until a condition holds, instead of the agent polling over HTTP. Bounded by `timeout` and by the run's hard ceiling.",
 		fields: []FieldSpec{
-			field("wait_for", "string", "What to wait for.", "window|window_gone|image|text|pixel", "required"),
+			field("wait_for", "string", "What to wait for. window and window_gone need an x11 or vfb backend; image/text/pixel work on every backend.", "window|window_gone|image|text|pixel", "required"),
 			field("timeout", "string", "Give up after this long.", "default=10s"),
 			field("window", "object", "{title,class} selector, for wait_for window/window_gone. Defaults to the script's own window selector."),
 			field("image", "string", "Template path, for wait_for image."),
@@ -179,6 +185,7 @@ var catalogDocs = map[string]catalogEntry{
 	"window_state": {
 		summary: "Read back what the window manager actually did: geometry, mapped state, _NET_WM_STATE atoms.",
 		fields:  []FieldSpec{field("window", "object", "{title,class} selector; defaults to the run's window.")},
+		x11Only: true,
 		returns: map[string]interface{}{"id": 4194305, "id_hex": "0x400001", "title": "Preview", "geometry": map[string]int{"x": 100, "y": 100, "w": 800, "h": 600}, "state": map[string]interface{}{"fullscreen": true}},
 	},
 	"find_image": {
@@ -229,6 +236,7 @@ var catalogDocs = map[string]catalogEntry{
 	// --- window management ---
 	"window": {
 		summary: "Mutate a window (needs an x11 target). Every mode is read-back verified, so a WM that ignored the request is an error, not a silent success.",
+		x11Only: true,
 		fields: []FieldSpec{
 			field("mode", "string", "What to do.", "activate|close|minimize|maximize|fullscreen|restore|raise|lower|geometry", "required"),
 			field("window", "object", "{title,class} selector; defaults to the run's window."),
@@ -309,6 +317,7 @@ var catalogDocs = map[string]catalogEntry{
 	},
 	"if_window": {
 		summary: "Wait for a window to appear (or, with mode absent, disappear) and branch.",
+		x11Only: true,
 		fields: []FieldSpec{
 			field("window", "object", "{title,class} selector.", "required"),
 			field("mode", "string", "absent inverts the condition.", "absent|not_exists"),
@@ -373,6 +382,7 @@ func Catalog() []ActionSpec {
 			Action:       name,
 			Summary:      doc.summary,
 			InjectsInput: doc.injectsInput,
+			X11Only:      doc.x11Only,
 			Fields:       fields,
 		}
 		if doc.returns != nil {
@@ -510,11 +520,23 @@ func ValidateSteps(steps []Step) error {
 	return validateStepList(steps, false)
 }
 
-// ValidateScript validates a script with the one thing a bare step list cannot
+// ValidateScript validates a script with the two things a bare step list cannot
 // know: the script names a window, so a `wait_until: window` step may leave its
-// own selector out and inherit it. Without this the checker refused at load time
-// what the engine accepts at run time.
+// own selector out and inherit it; and the script carries a `target:` block, so
+// the bounds that must be refused BEFORE any allocation (a 99999 px Xvfb
+// framebuffer, a scale that resamples every capture — AGENTS.md's checkScale
+// rule) are checked here for the YAML path, from the one function both
+// transports already call: `automation-run` and POST /automation/validate call
+// it directly, the stored-script listing runs it per file (scripts.go), and
+// HTTP resolve runs the same ValidateTargetBounds on the merged request target
+// (api_automation.go validateTargetConfig). A YAML `vfb_width: 99999` is
+// therefore refused before Xvfb, from either side.
 func ValidateScript(s Script) error {
+	if s.Target != nil {
+		if err := ValidateTargetBounds(*s.Target); err != nil {
+			return fmt.Errorf("target: %w", err)
+		}
+	}
 	return validateStepList(s.Steps, s.Window != nil)
 }
 

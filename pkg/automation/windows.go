@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -144,6 +145,125 @@ func DescribeWindow(xu *xgbutil.XUtil, id uint32) (WindowInfo, error) {
 	return windowInfoFrom(xu, d), nil
 }
 
+// WindowPolicy says whether a by-title/class selector may bind to a window that
+// is not currently on screen. The two exported resolvers, FindWindow and
+// ResolveWindow, differ ONLY by this value; listing, InputOnly/zero-size
+// exclusion and the largest-area best match all live in resolveWindowSel, so
+// the HTTP and YAML answers for one selector cannot fork again.
+type WindowPolicy int
+
+const (
+	// MappedOnly resolves against viewable windows alone: a selector that
+	// matches nothing is an error, never a minimized window. This is the HTTP
+	// rule — an agent gets a 404 or a strict round failure rather than a click
+	// on the stale geometry of a window it cannot see (X keeps reporting where
+	// a minimized window *used* to be, and root coordinates there now belong
+	// to whatever is on screen).
+	MappedOnly WindowPolicy = iota
+	// AllowMinimized falls back to the unmapped listing when nothing mapped
+	// matches, and reports that the winner came from that pass. This is the
+	// CLI/YAML rule: a script that is about to restore or activate its scrcpy
+	// window has to be able to name it while minimized, and a human watching a
+	// terminal can correct a wrong binding that the target log now states out
+	// loud ("WID=… (minimized)").
+	AllowMinimized
+)
+
+func (p WindowPolicy) String() string {
+	if p == AllowMinimized {
+		return "allow-minimized"
+	}
+	return "mapped-only"
+}
+
+// ErrWindowEnumeration marks a window ENUMERATION that failed — a dead or
+// unreachable X connection — as opposed to an enumeration that succeeded and
+// matched nothing. The distinction is what an agent acts on: "no window
+// matching …" means re-check the selector (not-found, 404/window_missing),
+// while "cannot enumerate windows" means the display itself is broken (an X
+// error) and polling it for another five seconds cannot help. Callers test it
+// with errors.Is; resolveWindowSel wraps the listing error with it.
+var ErrWindowEnumeration = errors.New("cannot enumerate windows")
+
+// The two enumerations the shared resolver consults. Vars so a test can fake a
+// whole desktop — minimized windows included — without an X server; production
+// code must only swap them through SetWindowListingForTest, which restores.
+var (
+	mappedListing   = ListWindows
+	unmappedListing = ListWindowsIncludingUnmapped
+)
+
+// SetWindowListingForTest runs f with the selector's two window enumerations
+// replaced by the given fakes, then restores them. It exists so the HTTP layer
+// (package main) and this package's tests can pin the resolution policy against
+// the SAME fake desktop — the anti-drift guard behind FindWindow/ResolveWindow
+// being thin wrappers.
+func SetWindowListingForTest(mapped, unmapped func(*xgbutil.XUtil) ([]WindowInfo, error), f func()) {
+	pm, pu := mappedListing, unmappedListing
+	mappedListing, unmappedListing = mapped, unmapped
+	defer func() { mappedListing, unmappedListing = pm, pu }()
+	f()
+}
+
+// resolveWindowSel is the one selector implementation in the program: filtered
+// listing (pkg/display removed the InputOnly helpers and zero-size windows from
+// both listings), largest-area best match (selectWindow), one mapped pass, and —
+// only under AllowMinimized — a second pass over the unmapped listing. It
+// reports whether the winner came from that unmapped pass, because a window
+// that is not on screen has no trustworthy geometry, and a caller that hides
+// that fact is telling a geometry lie on the run's behalf.
+func resolveWindowSel(xu *xgbutil.XUtil, sel *WindowTarget, pid int, policy WindowPolicy) (WindowInfo, bool, error) {
+	if xu == nil {
+		return WindowInfo{}, false, fmt.Errorf("X connection is nil")
+	}
+	best, found, err := matchListing(xu, sel, pid, false)
+	if err != nil {
+		// The enumeration failed: do NOT fall through to the unmapped pass or to
+		// the not-found message — a dead connection answering "no window
+		// matching title=… found" sends callers (and api.go's retry loop) polling
+		// a corpse. The ErrWindowEnumeration-wrapped error says so.
+		return WindowInfo{}, false, err
+	}
+	if found {
+		return best, false, nil
+	}
+	if policy == AllowMinimized {
+		best, found, err := matchListing(xu, sel, pid, true)
+		if err != nil {
+			return WindowInfo{}, false, err
+		}
+		if found {
+			return best, true, nil
+		}
+	}
+	class, title := "", ""
+	if sel != nil {
+		class, title = sel.Class, sel.Title
+	}
+	return WindowInfo{}, false, fmt.Errorf("no window matching pid=%d class=%q title=%q", pid, class, title)
+}
+
+// matchListing is one pass of resolveWindowSel: the mapped or the unmapped
+// enumeration, then the shared best-match rule. A FAILING enumeration is an
+// error, not a miss: it comes back wrapped in ErrWindowEnumeration so the
+// policy function — and the transports above it — can tell "the display is
+// broken" from "enumerated, nothing matched". (The old code swallowed the
+// listing error "like the old lookupSelector", which is how a dead X
+// connection was reported as a plain selector miss and retried until the
+// timeout expired.)
+func matchListing(xu *xgbutil.XUtil, sel *WindowTarget, pid int, allowUnmapped bool) (WindowInfo, bool, error) {
+	list := mappedListing
+	if allowUnmapped {
+		list = unmappedListing
+	}
+	windows, err := list(xu)
+	if err != nil {
+		return WindowInfo{}, false, fmt.Errorf("%w: %v", ErrWindowEnumeration, err)
+	}
+	best, ok := selectWindow(windows, sel, pid)
+	return best, ok, nil
+}
+
 // FindWindow picks the best window matching class/title/pid, using the same
 // substring, case-insensitive rule as a YAML `window:` selector, so a script and
 // an HTTP request with the same selector name the same window.
@@ -152,16 +272,14 @@ func DescribeWindow(xu *xgbutil.XUtil, id uint32) (WindowInfo, error) {
 // (Xvfb, or any session without _NET_CLIENT_LIST) walks raw root children in
 // stacking order, and SDL/GTK helper windows come first there. Area also loses to
 // nothing useful — a 1x1 event window can never be the window the user meant.
+//
+// The policy is MappedOnly: every caller of this function answers an agent or
+// takes focus from the user, and neither should silently act on a minimized
+// window's stale geometry. ResolveWindow is the same resolver under
+// AllowMinimized; if you are tempted to add a third behaviour, add a policy.
 func FindWindow(xu *xgbutil.XUtil, class, title string, pid int) (WindowInfo, error) {
-	windows, err := ListWindows(xu)
-	if err != nil {
-		return WindowInfo{}, err
-	}
-	sel := &WindowTarget{Title: title, Class: class}
-	if best, ok := selectWindow(windows, sel, pid); ok {
-		return best, nil
-	}
-	return WindowInfo{}, fmt.Errorf("no window matching pid=%d class=%q title=%q", pid, class, title)
+	info, _, err := resolveWindowSel(xu, &WindowTarget{Title: title, Class: class}, pid, MappedOnly)
+	return info, err
 }
 
 // ListWindowsIncludingUnmapped is ListWindows plus the windows nobody can currently

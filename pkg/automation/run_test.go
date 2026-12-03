@@ -477,7 +477,19 @@ func (e *staticErr) Error() string { return e.s }
 // A run that dies before the engine starts used to log nothing at all, so
 // `lines`/`last_log` were empty for exactly the failures people debug (no
 // display, no window). The reason must be in the log the run keeps.
+//
+// The environment is pinned on purpose (AGENTS.md hermeticity): this run has no
+// TargetOverride, so it reaches the real target path, and pointerLockKey falls
+// back to $DISPLAY for an x11 run — a shell started from the IDE carries
+// DISPLAY=:0, where the run would take the lock of the user's live session,
+// possibly queue behind the live bot for the default 30 s, and fail with
+// pointer_busy instead of the window error this test asserts. "No display" is
+// the condition under test, so the test says so.
 func TestRunStepsLogsWhyItNeverStarted(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	// Belt and braces: even if the policy changes, no test may wait a production
+	// default for a pointer it is not supposed to touch.
+	defer SetPointerLockWaitForTest(100 * time.Millisecond)()
 	var lines []string
 	res, runErr := RunSteps(RunOptions{
 		Script: Script{

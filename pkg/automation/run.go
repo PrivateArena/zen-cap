@@ -31,6 +31,11 @@ const (
 	CodeDanglingGoto  = "dangling_goto"
 	CodeStepFailed    = "step_failed"
 	CodeBadRequest    = "bad_request"
+	// CodePointerBusy reports that another PROCESS holds the cross-display
+	// pointer lock (display_lock.go) and the wait expired. It maps to the SAME
+	// wire code the in-process gate answers (429 busy_timeout), so an agent gets
+	// one machine-readable answer for "someone else has the pointer".
+	CodePointerBusy = "pointer_busy"
 )
 
 // RunCodes lists every RunError.Code the engine can report. The HTTP layer's test
@@ -40,6 +45,7 @@ func RunCodes() []string {
 	return []string{
 		CodeWindowGone, CodeWindowMissing, CodeAborted, CodeTimeout,
 		CodeXError, CodeDanglingGoto, CodeStepFailed, CodeBadRequest,
+		CodePointerBusy,
 	}
 }
 
@@ -283,11 +289,43 @@ type RunOptions struct {
 	// StrictWindow makes a window selector that matches nothing an error instead of a
 	// fall back to absolute screen coordinates. The HTTP API sets it: a stale or typo'd
 	// selector must fail the run rather than click whatever is under the pointer.
+	// It says NOTHING about minimized windows — that is WindowPolicy below; the two
+	// axes are independent (a strict run may bind a minimized window only if its
+	// policy allows it, and the HTTP transports set both fields deliberately).
 	StrictWindow bool
+
+	// WindowPolicy decides whether a by-title/class selector that finds no mapped
+	// match may fall back to a minimized (unmapped) window. It is set by the
+	// TRANSPORT, never derived from another field: every HTTP path (exec, one-shot
+	// run, a looping round) passes MappedOnly, and the CLI/YAML paths (RunScript,
+	// the picker, `automation-run`) pass AllowMinimized. The zero value is
+	// MappedOnly — deliberately the SAFE answer, so a future caller that forgets
+	// this field gets the strict rule and a minimized binding is impossible by
+	// accident, never a surprise leniency.
+	WindowPolicy WindowPolicy
 
 	// TargetOverride short-circuits OpenTarget. Tests use it to run a real
 	// step sequence against a fake target; nothing else should need it.
 	TargetOverride target.Target
+
+	// HeldDisplayLock is a cross-process pointer lock the caller has ALREADY taken
+	// for this run (HTTP perform takes it before the pre-gate window lookup; a
+	// RunRepeated round takes it after its per-round gate). flock conflicts
+	// across open file descriptions — even within one process — so RunSteps must
+	// not re-open what the caller handed down; it uses it for the RESOLVE phase
+	// and releases it once the target exists (Release is idempotent, so the
+	// caller's own deferred Release then does nothing), after which every leaf
+	// action takes the lock again for itself. Nil means "nobody holds one yet":
+	// RunSteps takes (and releases) its own, subject to the policy in
+	// display_lock.go.
+	HeldDisplayLock *DisplayLock
+
+	// pointerLockKeyForTest forces the display the run serialises on even though
+	// TargetOverride would exempt it. Test-only (unexported, and no production
+	// caller may set it): the forever-loop yield test must watch the real
+	// per-leaf lock, and the alternative to the fake target is a live X display,
+	// which a test must never touch (AGENTS.md).
+	pointerLockKeyForTest string
 }
 
 // FoundPoint is a position in the coordinate space of the run's target, used only
@@ -389,6 +427,50 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 		}
 	}
 
+	// Cross-process pointer lock, for the RESOLVE PHASE ONLY. What it has to cover
+	// is the part where a race is possible against another process: the window
+	// lookup/activation the HTTP caller already did, and openRunTarget binding
+	// (and liveness-checking) the window this run addresses. It is released the
+	// moment the target exists — see the hand-over below — NOT held across the
+	// steps: a lock owned for the whole run is the bug that let a `forever: true`
+	// step keep the display for the life of the process, because such a round
+	// never returns and "release at the end of the round" then means "never".
+	// From the first step on, ExecContext.withPointerLock takes and drops the lock
+	// per LEAF action, which is what keeps an all-day bot queuing for the mouse
+	// instead of owning it. A window that moves or dies in between the resolve and
+	// a later action is not a lost assumption: openRunTarget re-checks the live
+	// window (CheckWindowAlive, target_open.go) and every leaf re-takes the
+	// pointer before it injects.
+	//
+	// The two locks are different tools and both stay: the in-process gate
+	// (automationAPI.gate) queues HTTP callers inside ONE daemon; this flock
+	// serialises whole processes — a CLI bot, a second daemon, a live test — on one
+	// display. Skipped by policy when the caller already holds one, when nothing
+	// real is injected, or when there is no shared X pointer (see acquireRunLock /
+	// pointerLockKey).
+	dlock, lockErr := acquireRunLock(opts, token.Done())
+	if lockErr != nil {
+		busyErr := lockBusyRunError(lockErr, token, opts.Timeout)
+		logf("[Automation] Run %s failed before the first step: %v", token.ID, busyErr)
+		res.OK = false
+		res.Log = tracker.logs
+		return res, busyErr
+	}
+	// What the RESOLVE phase runs under: the lock this call took, or the one the
+	// caller handed down (acquireRunLock returns nil in that case — re-opening the
+	// file would block on the caller's own descriptor).
+	resolveLock := dlock
+	if resolveLock == nil {
+		resolveLock = opts.HeldDisplayLock
+	}
+	if resolveLock != nil {
+		// Safety net for the early returns below. DisplayLock.release is a
+		// sync.Once, so this and the explicit hand-over after resolution cannot
+		// double-fire, and a caller who handed the lock down (and defers Release
+		// on it) is likewise unaffected.
+		defer resolveLock.release()
+	}
+
 	tgt, winID, runErr := openRunTarget(opts, token, logf)
 	if runErr != nil {
 		// A run that dies before the engine starts must still say why: this line is
@@ -437,6 +519,7 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 
 	ctx := &ExecContext{
 		runTimeout:     opts.Timeout,
+		Backend:        backendOf(opts.Script),
 		LastFoundX:     sx,
 		LastFoundY:     sy,
 		hasFound:       opts.SeedLastFound != nil,
@@ -451,7 +534,26 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 		tracker:        tracker,
 		stopOnError:    opts.StopOnError,
 		activateClicks: opts.ActivateClicks,
+		// The pointer-lock state of the LEAF actions: which display they queue on
+		// (runLockKey: the same policy as the resolve phase, "" for no lock), how
+		// long each one may wait, and the channel that cancels the wait. While the
+		// resolve lock is still held, pointerHeld IS that lock, and withPointerLock
+		// refuses to open the file a second time for it — flock conflicts across
+		// fds even inside one process, so a double open waits for its own holder.
+		pointerKey:  runLockKey(opts),
+		pointerWait: pointerLockWait(cfg),
+		pointerDone: token.Done(),
+		pointerHeld: resolveLock,
 	}
+
+	// HAND-OVER: the target is resolved, so the coarse lock has done its job. Drop
+	// it here (idempotent: the defer above and a caller's own Release become
+	// no-ops — including a caller-passed HeldDisplayLock, which is a RESOLVE-phase
+	// lock by contract) and let the leaf actions take it one action at a time.
+	// This is the line that keeps a `forever: true` step from owning the display
+	// for the whole life of the process; see display_lock.go.
+	resolveLock.release()
+	ctx.pointerHeld = nil
 
 	ctx.logf("[Automation] Starting run %s: %q (%d steps)", token.ID, opts.Script.Name, len(opts.Script.Steps))
 	runErr = executeRun(ctx, opts.Script.Steps, res, token)
@@ -495,6 +597,26 @@ func RunSteps(opts RunOptions) (*RunResult, *RunError) {
 	return res, runErr
 }
 
+// backendOf names the script's target type; an omitted `target:` block is the
+// default x11 backend (see TargetSpecFromScript).
+//
+// It returns the CANONICAL name: every alias ("local", "android", "scrcpy",
+// "ios", "xvfb", "virtualdisplay") is mapped through target.NormalizeType here,
+// because this function feeds the pointer-lock key (pointerLockKey) and the
+// run's error vocabulary — a comparison that only knew "x11"/"vfb" let an alias
+// spelling escape the lock of the display its input moves. An unknown type is
+// returned verbatim so the caller's message can quote what the user typed;
+// target.New refuses it later either way.
+func backendOf(script Script) string {
+	if script.Target == nil || script.Target.Type == "" {
+		return "x11"
+	}
+	if canon, err := target.NormalizeType(script.Target.Type); err == nil {
+		return canon
+	}
+	return script.Target.Type
+}
+
 // openRunTarget resolves the target for a run: the test seam first, then
 // OpenTarget on the script's own target/window configuration.
 func openRunTarget(opts RunOptions, token *RunToken, logf func(string, ...interface{})) (target.Target, uint32, *RunError) {
@@ -503,6 +625,25 @@ func openRunTarget(opts RunOptions, token *RunToken, logf func(string, ...interf
 	}
 	spec := TargetSpecFromScript(opts.Script, opts.Config)
 	spec.Logf = logf
+	// The LAST line before an allocation: the bounds that AGENTS.md demands
+	// (a 99999 px Xvfb framebuffer, a scale that resamples every capture) are
+	// refused here for EVERY run path — HTTP resolve validated its request
+	// already, the CLI validates via ValidateScript, but the picker (and any
+	// future caller) converges right here, in front of target.New. Same shared
+	// automation.ValidateTargetBounds the HTTP 400 wraps — one implementation,
+	// no drift.
+	if opts.Script.Target != nil {
+		if err := ValidateTargetBounds(*opts.Script.Target); err != nil {
+			return nil, 0, newRunError(CodeBadRequest, "target: %v", err)
+		}
+	}
+	// The POLICY is the transport's decision, carried on RunOptions and never
+	// derived from StrictWindow (deriving it was the bug that let an HTTP exec of
+	// a script bind a minimized window: perform does not set StrictWindow, so the
+	// script's AllowMinimized default survived into a run an agent started).
+	// StrictWindow keeps its own job: a selector that resolves to NOTHING must
+	// fail the run instead of falling back to absolute screen coordinates.
+	spec.WindowPolicy = opts.WindowPolicy
 	if opts.StrictWindow {
 		spec.AllowUnresolved = false
 	}
@@ -548,6 +689,15 @@ func executeRun(ctx *ExecContext, steps []Step, res *RunResult, token *RunToken)
 
 	if isAbortErr(err) {
 		return &RunError{Code: abortCode(token), StepIndex: ctx.lastIndex, Cause: abortCause(token, ctx.runTimeout)}
+	}
+	// A leaf action that could not get the pointer keeps its OWN code. Reporting
+	// it as step_failed would tell the loop's runaway guard (repeat.go) "this
+	// script is broken" when the truth is "someone else is using the mouse", and
+	// an all-day bot would be ended for being polite on a busy display.
+	if busy, ok := asRunError(err); ok && busy.Code == CodePointerBusy {
+		// The cause carries the message ("another automation holds the pointer on
+		// :55; waited 30s …"), so the code is the only thing added here.
+		return &RunError{Code: CodePointerBusy, StepIndex: ctx.lastIndex, Cause: err}
 	}
 	return &RunError{Code: CodeStepFailed, StepIndex: ctx.lastIndex, Cause: err}
 }

@@ -340,6 +340,85 @@ func TestScriptsEndpointAndCLIReadTheSameTable(t *testing.T) {
 	}
 }
 
+// TestScriptsEndpointValidFilter pins `?valid=`, the HTTP half of `automation-list
+// -valid`: the filter rule is shared (automation.FilterValidScripts), `count` reports
+// what the caller is handed (post-filter), a malformed value is refused instead of
+// silently answered with the unfiltered listing, and no `valid` means today's
+// byte-for-byte answer (everything, broken included).
+func TestScriptsEndpointValidFilter(t *testing.T) {
+	dir := t.TempDir()
+	// One script that would run, one that would not (bad YAML, like the parity test
+	// above): the filter is only observable when both kinds exist.
+	if err := os.WriteFile(filepath.Join(dir, "Good.yaml"), []byte("name: Good\nsteps:\n  - action: wait\n    duration: 1ms\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Broken.yaml"), []byte("name: Broken\nnope: [\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.AutomationDir = dir
+	a := newAutomationAPI(cfg)
+
+	get := func(query string) (int, map[string]interface{}) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/automation/scripts"+query, nil)
+		rec := httptest.NewRecorder()
+		a.handleScripts(rec, req)
+		doc := map[string]interface{}{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("GET /automation/scripts%s: not JSON (%d): %q", query, rec.Code, rec.Body.String())
+		}
+		return rec.Code, doc
+	}
+	// names reads the listing back the way a client would: the point is that count,
+	// the list length and the list contents tell one consistent story.
+	names := func(t *testing.T, doc map[string]interface{}) []string {
+		t.Helper()
+		listed, ok := doc["scripts"].([]interface{})
+		if !ok {
+			t.Fatalf("scripts is not a JSON list (null is not an answer): %v", doc["scripts"])
+		}
+		count, _ := doc["count"].(float64)
+		if int(count) != len(listed) {
+			t.Errorf("count = %v but the listing holds %d scripts: count must be the number returned", doc["count"], len(listed))
+		}
+		out := []string{}
+		for _, s := range listed {
+			out = append(out, s.(map[string]interface{})["name"].(string))
+		}
+		return out
+	}
+
+	if code, doc := get("?valid=true"); code != http.StatusOK {
+		t.Errorf("?valid=true = %d, want 200 (%v)", code, doc["error"])
+	} else if got := names(t, doc); len(got) != 1 || got[0] != "Good" {
+		t.Errorf("?valid=true listed %v, want only the script that would run", got)
+	}
+
+	if code, doc := get("?valid=false"); code != http.StatusOK {
+		t.Errorf("?valid=false = %d, want 200 (%v)", code, doc["error"])
+	} else if got := names(t, doc); len(got) != 1 || got[0] != "Broken" {
+		t.Errorf("?valid=false listed %v, want only the broken one (the debugging question)", got)
+	}
+
+	// Absent filter: today's behaviour — both scripts, the broken one still reported.
+	if code, doc := get(""); code != http.StatusOK {
+		t.Errorf("no query = %d, want 200 (%v)", code, doc["error"])
+	} else if got := names(t, doc); len(got) != 2 {
+		t.Errorf("no query listed %v, want both scripts as before", got)
+	}
+
+	// A malformed value is the caller's typo, not a request for the default: it must
+	// be refused in the API's bad-request shape rather than answered with everything.
+	code, doc := get("?valid=maybe")
+	if code != http.StatusBadRequest {
+		t.Errorf("?valid=maybe = %d, want 400", code)
+	}
+	if doc["code"] != codeBadRequest {
+		t.Errorf("?valid=maybe code = %v, want %q", doc["code"], codeBadRequest)
+	}
+}
+
 func TestFilesEndpointClassifiesAndLimits(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"shot.png", "clip.mp4", "notes.txt", "weird.xyz"} {
@@ -1027,8 +1106,8 @@ func TestLoopRunStopsItselfWhenRoundsFailInstantly(t *testing.T) {
 	if view.Status != "failed" {
 		t.Errorf("status = %s, want failed (the supervisor stopped it; nobody aborted it): %s", view.Status, view.Error)
 	}
-	if view.Round < maxInstantRounds {
-		t.Errorf("the run stopped at round %d, want the cap (%d) reached", view.Round, maxInstantRounds)
+	if view.Round < automation.DefaultInstantFailLimit {
+		t.Errorf("the run stopped at round %d, want the cap (%d) reached", view.Round, automation.DefaultInstantFailLimit)
 	}
 	if !strings.Contains(view.Error, "failed within") {
 		t.Errorf("the run must say why it stopped: %q", view.Error)
@@ -1095,46 +1174,6 @@ func TestAbortReachesAQueuedLoopingRun(t *testing.T) {
 	}
 	if v := br.snapshot(0, false); v.Status != "aborted" {
 		t.Errorf("status = %s, want aborted: %s", v.Status, v.Error)
-	}
-}
-
-// TestInstantRoundGuardWaitsForTheWindowItExistsFor pins the exemption inside the
-// runaway guard: the flagship loop ("wait for the phone mirror all day") fails every
-// round in milliseconds with window_not_found while the phone is away. If that
-// counted, the guard would execute the loop's purpose after maxInstantRounds misses.
-func TestInstantRoundGuardWaitsForTheWindowItExistsFor(t *testing.T) {
-	windowGone := func(code string) *automation.RunError {
-		return &automation.RunError{Code: code, Message: "no window matching class=\"scrcpy\""}
-	}
-	// A wall of misses: never stops, never counts up.
-	count := 0
-	for i := 0; i < 10*maxInstantRounds; i++ {
-		var stop bool
-		count, stop = nextInstantFails(count, windowGone(automation.CodeWindowMissing), time.Millisecond)
-		if stop {
-			t.Fatalf("the guard stopped a loop that was waiting for its window (round %d)", i+1)
-		}
-	}
-	if count != 0 {
-		t.Errorf("window_not_found rounds counted: %d", count)
-	}
-	// A different instant failure: counts, and trips at the cap.
-	for i := 1; i < maxInstantRounds; i++ {
-		var stop bool
-		count, stop = nextInstantFails(count, windowGone(automation.CodeXError), time.Millisecond)
-		if stop {
-			t.Fatalf("the guard tripped at %d rounds, want %d", i, maxInstantRounds)
-		}
-	}
-	if _, stop := nextInstantFails(count, windowGone(automation.CodeStepFailed), time.Millisecond); !stop {
-		t.Errorf("the guard did not trip at %d consecutive instant failures", maxInstantRounds)
-	}
-	// A slow failure and a success both reset: a round that ran tried something.
-	if c, _ := nextInstantFails(3, windowGone(automation.CodeStepFailed), 10*time.Second); c != 0 {
-		t.Errorf("a slow failure kept the count: %d", c)
-	}
-	if c, _ := nextInstantFails(3, nil, time.Millisecond); c != 0 {
-		t.Errorf("a success kept the count: %d", c)
 	}
 }
 
@@ -1311,5 +1350,22 @@ func TestScriptsEndpointRefusesUnsetDir(t *testing.T) {
 	}
 	if msg, _ := doc["error"].(string); !strings.Contains(msg, "automation_dir") {
 		t.Errorf("error %q does not name the knob to set", msg)
+	}
+}
+
+// TestDocsQuoteTheRunawayGuardNumbers keeps ZEN_CAP_SERVER_API.md honest about the
+// guard's numbers: the page states them as digits, the code states them as constants,
+// and only one of the two can be edited by accident. Whitespace is collapsed because
+// the sentence wraps in the markdown source.
+func TestDocsQuoteTheRunawayGuardNumbers(t *testing.T) {
+	body, err := os.ReadFile("ZEN_CAP_SERVER_API.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := strings.Join(strings.Fields(string(body)), " ")
+	want := fmt.Sprintf("%d consecutive rounds that each fail in under %s",
+		automation.DefaultInstantFailLimit, automation.InstantRoundWindow)
+	if !strings.Contains(doc, want) {
+		t.Errorf("ZEN_CAP_SERVER_API.md must state the guard as %q (the constants the code uses)", want)
 	}
 }

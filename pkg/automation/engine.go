@@ -44,8 +44,13 @@ func RunScript(script Script, cfg *config.Config, scriptDir string, abortChan ch
 		Config:      cfg,
 		ScriptDir:   scriptDir,
 		StopOnError: true, // a failing step has always aborted a YAML script
-		OnLog:       logger,
-		Token:       token,
+		// The CLI/YAML policy: a script about to restore or activate its
+		// minimized window must be able to name it, and the operator sees the
+		// "(minimized)" target line. The HTTP transports set MappedOnly instead
+		// (api_automation.go perform, repeat.go via RepeatOptions).
+		WindowPolicy: AllowMinimized,
+		OnLog:        logger,
+		Token:        token,
 	})
 	if runErr != nil {
 		return fmt.Errorf("script execution failed: %w", runErr)
@@ -125,6 +130,13 @@ func executeStepList(steps []Step, ctx *ExecContext) error {
 			if isAbortErr(err) {
 				return err
 			}
+			// Neither is a busy pointer, even for a caller that continues past
+			// failures: the display belongs to another automation right now, so
+			// every remaining leaf action would wait (and fail) the same way.
+			// Ending the round here is what lets the looping caller retry later.
+			if pointerBusyErr(err) {
+				return err
+			}
 			if ctx.stopOnError {
 				return err
 			}
@@ -137,53 +149,35 @@ func executeStepList(steps []Step, ctx *ExecContext) error {
 
 // ResolveWindow turns a YAML `window:` selector into a window id.
 //
-// It used to walk the raw window list and return the first substring match, which
-// on a display without a window manager (Xvfb, or any session where
-// _NET_CLIENT_LIST is absent) means "the first root child in stacking order" —
-// and toolkits put their InputOnly helper windows there. SDL does exactly that for
-// scrcpy: a mapped 1x1 window carrying WM_CLASS=scrcpy sorts before the real
-// 500x1030 one, so every capture of "the scrcpy window" hit a window with no
-// pixels. Selection now goes through the same filtered, largest-match rule as an
-// HTTP selector, so a script and an agent asking for the same window get the same
-// one (see FindWindow and selectWindow).
+// It is FindWindow's sibling: one resolver (resolveWindowSel), one difference —
+// the AllowMinimized policy. A YAML script that is about to restore or activate
+// its (currently minimized) window has to be able to name it first, and a
+// human watching the terminal sees the "(minimized)" marker in the target log
+// and can correct a wrong binding; the HTTP paths answer with FindWindow's
+// MappedOnly instead, so an agent never clicks stale geometry it cannot see.
+//
+// The shared rule it leans on: selection goes through the same filtered,
+// largest-match listing as an HTTP selector (pkg/display removed the InputOnly
+// helper windows and zero-size windows from both passes; see FindWindow and
+// selectWindow). The old implementation walked the raw window list and took the
+// first substring match, which on a display without a window manager means "the
+// first root child in stacking order" — where SDL parks its 1x1 WM_CLASS=scrcpy
+// event window before the real 500x1030 one.
+//
+// It is a package-level var so tests can stub resolution; no production caller
+// should reassign it.
 var ResolveWindow = func(xu *xgbutil.XUtil, target *WindowTarget) (uint32, error) {
 	if target == nil {
 		return 0, nil
 	}
-	if xu == nil {
-		return 0, fmt.Errorf("X connection is nil")
-	}
 	if target.Title == "" && target.Class == "" {
 		return 0, fmt.Errorf("no window matching: the selector has neither title nor class")
 	}
-	if id, ok := lookupSelector(xu, target, false); ok {
-		return id, nil
-	}
-	// Nothing visible matched. A minimized window is unmapped, and a script that
-	// is about to restore or activate one still has to name it first.
-	if id, ok := lookupSelector(xu, target, true); ok {
-		return id, nil
-	}
-	return 0, fmt.Errorf("no window matching title=%q class=%q found", target.Title, target.Class)
-}
-
-// lookupSelector is ResolveWindow's one attempt: filtered listing, best match.
-func lookupSelector(xu *xgbutil.XUtil, target *WindowTarget, allowUnmapped bool) (uint32, bool) {
-	var windows []WindowInfo
-	var err error
-	if allowUnmapped {
-		windows, err = ListWindowsIncludingUnmapped(xu)
-	} else {
-		windows, err = ListWindows(xu)
-	}
+	info, _, err := resolveWindowSel(xu, target, 0, AllowMinimized)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
-	best, ok := selectWindow(windows, target, 0)
-	if !ok {
-		return 0, false
-	}
-	return best.ID, true
+	return info.ID, nil
 }
 
 func executeStepWithControl(step Step, ctx *ExecContext) error {
@@ -464,6 +458,13 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		if interpolatedStep.Window == nil {
 			return fmt.Errorf("missing window target in if_window step")
 		}
+		// An X lookup on a backend with no X windows must fail, not answer "no such
+		// window": the old fall-through silently took the NOT-MET branch, so an
+		// adb bot read "the window is gone" forever for a condition that could
+		// never be evaluated at all.
+		if ctx.x11ctx() == nil {
+			return fmt.Errorf("if_window needs an x11 or vfb backend; this run targets %q", ctx.backendName())
+		}
 
 		var waitTimeout time.Duration
 		if interpolatedStep.WaitTimeout != "" {
@@ -551,6 +552,12 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		}
 		return nil
 	default:
+		// The LEAF dispatch: every action that touches input or pixels goes
+		// through ExecuteStep, which takes the cross-process pointer lock for the
+		// duration of that single action (actions.go). Control flow deliberately
+		// does not hold the lock: a `loop`/`call`/`if_*` step re-enters this same
+		// leaf path, so each iteration yields the pointer — which is what keeps a
+		// `forever: true` bot from owning the display.
 		return ExecuteStep(interpolatedStep, ctx)
 	}
 }

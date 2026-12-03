@@ -58,6 +58,10 @@ func TestLoadConfigAPIDefaultsForLegacyFile(t *testing.T) {
 	if cfg.APIMaxInlineBytes != 8388608 {
 		t.Errorf("APIMaxInlineBytes = %d, want 8388608", cfg.APIMaxInlineBytes)
 	}
+	if cfg.APIPointerLockWaitSeconds != DefaultPointerLockWaitSeconds {
+		t.Errorf("APIPointerLockWaitSeconds = %d, want %d (a legacy file must not disable the pointer-lock queue)",
+			cfg.APIPointerLockWaitSeconds, DefaultPointerLockWaitSeconds)
+	}
 }
 
 // TestAPIFieldsRoundTrip guards the wire names: the HTTP docs promise
@@ -79,7 +83,7 @@ func TestAPIFieldsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	for _, key := range []string{"deny_api_input", "api_max_run_duration_seconds", "api_max_inline_bytes"} {
+	for _, key := range []string{"deny_api_input", "api_max_run_duration_seconds", "api_max_inline_bytes", "api_pointer_lock_wait_seconds"} {
 		if !strings.Contains(string(raw), `"`+key+`"`) {
 			t.Errorf("saved config does not contain key %q", key)
 		}
@@ -110,6 +114,43 @@ func TestDefaultConstructorsAgree(t *testing.T) {
 	for _, c := range []*Config{a, b} {
 		if c.APIMaxRunDurationSeconds != 60 || c.APIMaxInlineBytes != 8<<20 || c.DenyAPIInput {
 			t.Errorf("API defaults mismatch: deny=%v run=%d inline=%d", c.DenyAPIInput, c.APIMaxRunDurationSeconds, c.APIMaxInlineBytes)
+		}
+		if c.APIPointerLockWaitSeconds != DefaultPointerLockWaitSeconds {
+			t.Errorf("APIPointerLockWaitSeconds = %d, want %d", c.APIPointerLockWaitSeconds, DefaultPointerLockWaitSeconds)
+		}
+	}
+}
+
+// TestPointerLockWaitFixup: unlike the ceiling knobs (whose `<= 0` fixup is
+// correct because 0 seconds of run time is nonsense), a NEGATIVE
+// api_pointer_lock_wait_seconds is the documented "do not queue" answer and
+// must survive the fixup; 0 is the plain-int "absent" marker and gets the
+// default.
+func TestPointerLockWaitFixup(t *testing.T) {
+	dir := t.TempDir()
+	write := func(v string) string {
+		path := filepath.Join(dir, "config-"+strings.ReplaceAll(v, "-", "m")+".json")
+		raw := `{"api_pointer_lock_wait_seconds": ` + v + `}`
+		if err := os.WriteFile(path, []byte(raw), 0644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return path
+	}
+	for _, c := range []struct {
+		in   string
+		want int
+	}{
+		{"0", DefaultPointerLockWaitSeconds}, // absent-or-zero: the default
+		{"5", 5},                             // explicit wait survives
+		{"-1", -1},                           // "do not queue" survives verbatim
+		{"-9", -9},                           // any negative means the same
+	} {
+		cfg, err := readConfig(write(c.in), dir, false)
+		if err != nil {
+			t.Fatalf("readConfig(%s): %v", c.in, err)
+		}
+		if cfg.APIPointerLockWaitSeconds != c.want {
+			t.Errorf("api_pointer_lock_wait_seconds %s -> %d, want %d", c.in, cfg.APIPointerLockWaitSeconds, c.want)
 		}
 	}
 }

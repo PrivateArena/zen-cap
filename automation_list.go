@@ -64,17 +64,14 @@ func handleAutomationList(args []string) error {
 // shows what is broken, because a script that does not parse is often the reason
 // someone ran the command (scripts.go: "an agent needs to learn about the one script it
 // just broke, not have it silently disappear from the listing").
+//
+// The predicate itself lives in automation.FilterValidScripts, next to the lister, so
+// `GET /automation/scripts ?valid=` filters by the very same rule instead of a copy.
 func selectScripts(scripts []automation.ScriptSummary, validOnly bool) []automation.ScriptSummary {
 	if !validOnly {
 		return scripts
 	}
-	kept := make([]automation.ScriptSummary, 0, len(scripts))
-	for _, s := range scripts {
-		if s.Valid {
-			kept = append(kept, s)
-		}
-	}
-	return kept
+	return automation.FilterValidScripts(scripts, true)
 }
 
 // writeScriptListing prints the table. `all` is the directory's full listing and

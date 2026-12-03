@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"zen-cap/pkg/automation"
 	"zen-cap/pkg/config"
+	"zen-cap/pkg/target"
 )
 
 // The /automation HTTP surface: one write endpoint that takes the engine's own
@@ -251,15 +253,33 @@ type TargetSelector struct {
 // It returns an id, not a target: RunSteps opens (and closes) its own connection,
 // so that the run's lifetime is not entangled with the request's.
 //
-// And it changes nothing on screen. Raising and focusing is a separate step
-// (raise), because focus is a side effect on *someone else's* run: it has to
-// happen inside the input gate, not while another run is clicking.
+// Read-only only for half of its branches. The id-like paths (window_id,
+// "active", a parsable id or a title/class fragment in `window`, and
+// pid/class/title with NoActivate) only look — under the MappedOnly policy,
+// so a minimized-only match is a 404, never a binding to stale geometry (see
+// automation.WindowPolicy). The launch branch and the pid/class/title branch
+// without NoActivate call resolveAndActivateWindow, which RAISES AND FOCUSES
+// the window while resolving: they change what the user sees, before the
+// pointer gate is taken. Raising is otherwise a separate step (raise, under
+// the gate), because focus is a side effect on *someone else's* run; see the
+// note in perform for why the raise below the gate is still needed.
 func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 	adopt := func(id uint32) (uint32, *APIError) {
 		if id == 0 {
 			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "window id 0 is not a window")
 		}
 		return id, nil
+	}
+	// resolveErr translates a resolver failure into the right HTTP answer: a
+	// FAILED enumeration (dead connection, X I/O error) is a 503 x_error — the
+	// selector may be perfect, the display is not — while an enumeration that
+	// completed and matched nothing stays a 404 window_not_found. Without the
+	// distinction an agent was told "no such window" about a corpse.
+	resolveErr := func(err error, format string, args ...interface{}) *APIError {
+		if errors.Is(err, automation.ErrWindowEnumeration) {
+			return newAPIError(http.StatusServiceUnavailable, codeXError, "%v", err)
+		}
+		return newAPIError(http.StatusNotFound, codeWindowNotFound, format, args...)
 	}
 
 	switch {
@@ -287,7 +307,7 @@ func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 		// Not an id: a title or class fragment, matched like a YAML selector would.
 		info, err := automation.FindWindow(xu, t.Window, t.Window, 0)
 		if err != nil {
-			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", err)
+			return 0, resolveErr(err, "%v", err)
 		}
 		return adopt(info.ID)
 
@@ -297,7 +317,7 @@ func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 		// unfindable by pid, while the request already said which window it wants.
 		id, err := resolveAndActivateWindow(xu, t.Display, t.PID, t.Class, t.Title, t.Launch)
 		if err != nil {
-			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "launch %q: %v", t.Launch, err)
+			return 0, resolveErr(err, "launch %q: %v", t.Launch, err)
 		}
 		return id, nil
 
@@ -305,13 +325,13 @@ func (t TargetSelector) lookup(xu *xgbutil.XUtil) (uint32, *APIError) {
 		if t.NoActivate {
 			info, err := automation.FindWindow(xu, t.Class, t.Title, t.PID)
 			if err != nil {
-				return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", err)
+				return 0, resolveErr(err, "%v", err)
 			}
 			return info.ID, nil
 		}
 		id, err := resolveAndActivateWindow(xu, t.Display, t.PID, t.Class, t.Title, "")
 		if err != nil {
-			return 0, newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", err)
+			return 0, resolveErr(err, "%v", err)
 		}
 		return id, nil
 	}
@@ -329,10 +349,147 @@ func (t TargetSelector) raise(xu *xgbutil.XUtil, id uint32) {
 	activateAndRaiseWindow(xu, id)
 }
 
+// hasWindowSelector reports whether the request named a window at all. Every
+// selector in this set is resolved through X — on a backend with no X display
+// there is nothing to resolve, and silently ignoring the selector would let a
+// request believe it was scoped to a window.
+func (t TargetSelector) hasWindowSelector() bool {
+	return t.Window != "" || t.WindowID != "" || t.PID != 0 ||
+		t.Class != "" || t.Title != "" || t.Launch != ""
+}
+
+// TargetRequest is the optional inline backend selector on /automation/exec and
+// /automation/run. It is the request-level mirror of a YAML `target:` block
+// (automation.TargetConfig — same field names, same json tags): whatever it sets
+// wins over the script, exactly as the CLI's flags win over YAML.
+//
+// Every field is a pointer so "absent" differs from "empty": a request that
+// explicitly sends "serial": "" clears the script's serial, while omitting the
+// key keeps it. The type is deliberately NOT automation.TargetConfig: that would
+// let a request carry a field the API does not document or bound.
+type TargetRequest struct {
+	Type       *string  `json:"type,omitempty"`
+	Display    *string  `json:"display,omitempty"`
+	Scale      *float64 `json:"scale,omitempty"`
+	Host       *string  `json:"host,omitempty"`
+	Port       *int     `json:"port,omitempty"`
+	Password   *string  `json:"password,omitempty"`
+	Serial     *string  `json:"serial,omitempty"`
+	WDAHost    *string  `json:"wda_host,omitempty"`
+	VFBDisplay *string  `json:"vfb_display,omitempty"`
+	VFBSerial  *string  `json:"vfb_serial,omitempty"`
+	VFBWidth   *int     `json:"vfb_width,omitempty"`
+	VFBHeight  *int     `json:"vfb_height,omitempty"`
+}
+
+// The bounds on externally-supplied target values. AGENTS.md: any path that
+// sizes an allocation from YAML/JSON input needs a refusal *before* the
+// allocation — `checkScale` in pkg/automation/finder.go is the model, these are
+// its target equivalents.
+//
+// The numbers and the checks are single-sourced in pkg/automation
+// (target_validate.go): the SAME ValidateTargetBounds runs here (via
+// validateTargetConfig, which resolve() calls before any connection or click)
+// and from the script-validation path (automation.ValidateScript, called by
+// `automation-run`, POST /automation/validate and the stored-script listing),
+// so a YAML `vfb_width: 99999` is refused before Xvfb too — the guards are not
+// HTTP-only. These aliases exist so this package's tests can name the bound
+// they assert against; production comparisons must not re-implement the check.
+const (
+	maxTargetStringLen = automation.MaxTargetStringLen
+	minVFBWidth        = automation.MinVFBWidth
+	maxVFBWidth        = automation.MaxVFBWidth
+	minVFBHeight       = automation.MinVFBHeight
+	maxVFBHeight       = automation.MaxVFBHeight
+	minTargetScale     = automation.MinTargetScale
+	maxTargetScale     = automation.MaxTargetScale
+	maxTargetPort      = automation.MaxTargetPort
+)
+
+// validateTargetConfig refuses, before any side effect, a merged target the run
+// would allocate its way into trouble: an unknown type, an implausible virtual
+// display size, a non-finite or absurd scale, an un-dialable port, or a string
+// long enough to matter to an exec argv. The bounds live in
+// automation.ValidateTargetBounds (shared with the YAML path); the type check
+// is worded here because the 400 quotes the type exactly as the request sent
+// it — an alias is valid, an unknown one is listed against the accepted names.
+func validateTargetConfig(tc automation.TargetConfig) *APIError {
+	if _, err := target.NormalizeType(tc.Type); err != nil {
+		return newAPIError(http.StatusBadRequest, codeBadRequest,
+			"target type %q is not one of %s (aliases: %s)",
+			tc.Type, strings.Join(target.CanonicalTypes(), ", "), strings.Join(target.AliasedTypes(), ", "))
+	}
+	if err := automation.ValidateTargetBounds(tc); err != nil {
+		return newAPIError(http.StatusBadRequest, codeBadRequest, "%v", err)
+	}
+	return nil
+}
+
+// applyTargetRequest overlays the request's non-nil fields onto the merged
+// target, one field at a time: the request beats the script per field, and a
+// field the request omits keeps the script's value — the same precedence the
+// CLI flags have over YAML (see the "Command line beats YAML" note in resolve).
+func applyTargetRequest(tc *automation.TargetConfig, req *TargetRequest) {
+	if req == nil {
+		return
+	}
+	if req.Type != nil {
+		tc.Type = *req.Type
+	}
+	if req.Display != nil {
+		tc.Display = *req.Display
+	}
+	if req.Scale != nil {
+		tc.Scale = *req.Scale
+	}
+	if req.Host != nil {
+		tc.Host = *req.Host
+	}
+	if req.Port != nil {
+		tc.Port = *req.Port
+	}
+	if req.Password != nil {
+		tc.Password = *req.Password
+	}
+	if req.Serial != nil {
+		tc.Serial = *req.Serial
+	}
+	if req.WDAHost != nil {
+		tc.WDAHost = *req.WDAHost
+	}
+	if req.VFBDisplay != nil {
+		tc.VFBDisplay = *req.VFBDisplay
+	}
+	if req.VFBSerial != nil {
+		tc.VFBSerial = *req.VFBSerial
+	}
+	if req.VFBWidth != nil {
+		tc.VFBWidth = *req.VFBWidth
+	}
+	if req.VFBHeight != nil {
+		tc.VFBHeight = *req.VFBHeight
+	}
+}
+
+// backendOf resolves the request/script target type to its canonical backend
+// name ("x11", "adb", …); an omitted target is the default x11 backend.
+func backendOf(tc *automation.TargetConfig) string {
+	if tc == nil {
+		return "x11"
+	}
+	if canon, err := target.NormalizeType(tc.Type); err == nil {
+		return canon
+	}
+	return tc.Type
+}
+
 // ExecRequest is the body of POST /automation/exec.
 type ExecRequest struct {
 	TargetSelector
-	Steps []automation.Step `json:"steps"`
+	// Target names the I/O backend (android/ios/vnc/…) instead of an X window.
+	// It mirrors the YAML `target:` block one-for-one; see TargetRequest.
+	Target *TargetRequest    `json:"target,omitempty"`
+	Steps  []automation.Step `json:"steps"`
 	// Script names a stored automation — resolved by exactly the same loader as
 	// `zen-cap automation-run`, and listed by GET /automation/scripts. Either this or
 	// `steps`, never both.
@@ -449,10 +606,21 @@ type runSpec struct {
 	stopOnError bool
 	vars        map[string]interface{}
 	seedFound   *automation.FoundPoint
+	// backend is the canonical target type of the merged target ("x11", "adb", …),
+	// resolved in resolve(). The X plumbing, the window-selector refusal and the
+	// loop guard all consult it — never the raw request string, so an alias
+	// ("android") cannot take a different path from the canonical spelling.
+	backend string
 	// stop, when set, ends the run like Ctrl+C ends the CLI: the current step
 	// finishes, buttons are released, no step is left half-injected.
 	stop <-chan struct{}
 }
+
+// isX11 reports whether the run addresses the local X display — the only
+// backend with an X connection to open and a window to look up before the run.
+// "vfb" deliberately answers false: its display is created by the target
+// itself, so connecting to spec.display up front would probe the wrong server.
+func (s *runSpec) isX11() bool { return s.backend == "" || s.backend == "x11" }
 
 // resolve turns a request into a runnable script: load it if it named a stored
 // automation, check it, apply the input gate policy and the timeout ceiling.
@@ -485,8 +653,10 @@ func (a *automationAPI) resolve(req *ExecRequest, background bool) (*runSpec, *A
 			return nil, newAPIError(http.StatusBadRequest, codeBadRequest, "%v", err)
 		}
 		// Command line beats YAML, as in the CLI: the same script must be runnable
-		// against another display or device without editing the file.
-		if spec.display == "" {
+		// against another display or device without editing the file. An inline
+		// target.display is part of "the command line", so the script's display is
+		// only adopted when the request is silent about display in both places.
+		if spec.display == "" && (req.Target == nil || req.Target.Display == nil) {
 			spec.display = scriptDisplay(script)
 		}
 		if req.Class != "" || req.Title != "" {
@@ -513,6 +683,44 @@ func (a *automationAPI) resolve(req *ExecRequest, background bool) (*runSpec, *A
 		return nil, newAPIError(http.StatusBadRequest, codeBadRequest, "steps is empty; nothing to do")
 	}
 
+	// Merge the backend target: the script's `target:` block first, then the
+	// request's fields over it, per field (request beats script — the same
+	// precedence the CLI flags have over YAML). A request with no `target` key
+	// and a script with no `target:` block land on today's default: plain x11.
+	tc := automation.TargetConfig{Type: "x11"}
+	if spec.script.Target != nil {
+		tc = *spec.script.Target
+	}
+	applyTargetRequest(&tc, req.Target)
+	spec.backend = backendOf(&tc)
+	// The raw spelling, kept only so the user-facing refusals below can quote
+	// what the caller typed ("android") rather than the protocol ("adb").
+	rawType := tc.Type
+
+	// Validate before any side effect: the type must be one target.New accepts,
+	// and the geometry that sizes an allocation (a virtual display, a rescaled
+	// capture) is bounded here rather than at Xvfb — AGENTS.md's checkScale rule.
+	if apiErr := validateTargetConfig(tc); apiErr != nil {
+		return nil, apiErr
+	}
+
+	// CANONICALISE AT THE EDGE: validation proved the type is one
+	// target.NormalizeType knows, so from this line on the merged config carries
+	// only the canonical name ("local"→x11, "android"/"scrcpy"→adb, "ios"→wda,
+	// "xvfb"/"virtualdisplay"→vfb). Everything downstream — spec.script.Target
+	// into RunSteps, the pointer-lock key, OpenTarget's x11 window gate,
+	// HasXWindows — may assume canonical values and compare against them
+	// literally. An unknown type never reaches here (400 above).
+	tc.Type = spec.backend
+
+	// A window selector means X: on a backend with no X display there is nothing
+	// to resolve, and silently ignoring the selector would let a run believe it
+	// was scoped to a window while it clicks the whole device.
+	if !spec.isX11() && req.TargetSelector.hasWindowSelector() {
+		return nil, newAPIError(http.StatusBadRequest, codeBadRequest,
+			"target type %q has no windows: a window selector (window/window_id/class/title/pid/launch) requires the x11 backend — drop it or use type \"x11\"", rawType)
+	}
+
 	// Validation sees the window selector the run will actually have, so a step that
 	// inherits it is not rejected here for missing one.
 	validate := automation.ValidateSteps
@@ -535,6 +743,21 @@ func (a *automationAPI) resolve(req *ExecRequest, background bool) (*runSpec, *A
 		return nil, apiErr
 	}
 
+	// An action that needs an X window against a backend that has none is refused
+	// here, before anything runs — the request knows its steps (inline or from the
+	// script), so the agent gets the named refusal instead of a mid-run step error.
+	// The engine keeps its own guard for what this static scan cannot see.
+	if !target.HasXWindows(spec.backend) {
+		if s, ok := automation.FirstX11OnlyStep(spec.script.Steps); ok {
+			return nil, x11OnlyActionError(s.Action, spec.backend)
+		}
+		for _, fn := range spec.script.Functions {
+			if s, ok := automation.FirstX11OnlyStep(fn); ok {
+				return nil, x11OnlyActionError(s.Action, spec.backend)
+			}
+		}
+	}
+
 	if background && isUnbounded(req.Timeout) {
 		spec.timeout = 0
 	} else {
@@ -544,30 +767,131 @@ func (a *automationAPI) resolve(req *ExecRequest, background bool) (*runSpec, *A
 		}
 		spec.timeout = timeout
 	}
-	if spec.script.Target == nil {
-		spec.script.Target = &automation.TargetConfig{Type: "x11"}
+	if spec.display != "" {
+		tc.Display = spec.display
+	} else {
+		spec.display = tc.Display
 	}
-	spec.script.Target.Display = spec.display
+	spec.script.Target = &tc
 	return spec, nil
 }
 
-// perform connects, finds the target window, takes the pointer gate, and runs.
+// x11OnlyActionError names the action and the backend, so an agent can act on
+// it — drop the step or switch backend — instead of guessing why a device run
+// refuses to start.
+func x11OnlyActionError(action, backend string) *APIError {
+	return newAPIError(http.StatusBadRequest, codeBadRequest,
+		"action %q needs an x11 or vfb backend; this run targets %q — a non-x11 backend cannot use window, window_state, if_window, or wait_until with wait_for window/window_gone",
+		action, backend)
+}
+
+// perform resolves the target window under a RESOLVE-PHASE pointer lock, drops
+// that lock to queue for the in-process pointer gate, takes the lock again once
+// the gate is its own (so the second activation is covered too), and runs:
+// gate first, flock second. The lock it hands to RunSteps covers the target
+// resolution only — from the first step on, every leaf action takes and releases
+// the pointer for itself (pkg/automation/display_lock.go).
 //
 // onLog receives every line as it is produced (nil for a caller that only wants the
 // final trace); ctx bounds the wait for the pointer gate, not the run itself.
 func (a *automationAPI) perform(ctx context.Context, spec *runSpec, onLog func(string, ...interface{})) (*automation.RunResult, *automation.RunError, *APIError) {
-	xu, err := automation.Connect(spec.display)
-	if err != nil {
-		return nil, nil, newAPIError(http.StatusServiceUnavailable, codeNoDisplay, "%v", err)
-	}
-	defer xu.Conn().Close()
+	// The X plumbing runs only for the backend that has an X display. On adb/wda/
+	// vnc/vfb there is no X connection to open and no window to look up, and
+	// doing it anyway made every non-x11 request die as 503 no_display before its
+	// backend was ever consulted. The in-process pointer gate stays for ALL
+	// backends: the daemon models one display and one pointer, so a device run
+	// still does not interleave with an x11 run (conservative, but the alternative
+	// is two runs typing into whatever the focus stack says).
+	var xu *xgbutil.XUtil
+	winID := uint32(0)
 
-	// Read-only resolution first: a request for a window that does not exist must
-	// fail without having touched focus, and without waiting behind an unrelated run.
-	winID, apiErr := spec.sel.lookup(xu)
-	if apiErr != nil {
-		return nil, nil, apiErr
+	// perform resolves (and may raise/focus) a window BEFORE it queues for the
+	// in-process pointer gate, so it first takes the cross-process pointer lock
+	// (pkg/automation/display_lock.go): that lookup's launch/pid/class/title
+	// branches raise and focus a window, and focus must not move while another
+	// PROCESS (a CLI bot, a second daemon) owns the pointer — the ordering wart
+	// the old comment on lookup apologised for. The two locks are different tools
+	// and both stay: the in-process gate queues HTTP callers inside this daemon
+	// (fair, cancellable FIFO); the flock serialises whole processes on one
+	// display, which a channel in one process cannot see.
+	//
+	// Ordering: this resolve-phase lock is DROPPED before the gate wait below and
+	// re-taken once the gate is held, so no path in the program ever waits for
+	// the gate while owning the flock — the leaf actions of the run holding the
+	// gate take the flock themselves, and a cycle needs both directions. See the
+	// ordering note at the top of pkg/automation/display_lock.go.
+	//
+	// spec.display may be "" — the policy (pointerLockKey) then falls back to
+	// $DISPLAY for x11 and to "no lock" for the backends whose input never
+	// crosses the host X pointer (adb/wda/vnc; see display_lock.go). It also
+	// means a `vfb` script whose display is auto-picked takes no lock here at all:
+	// nothing else can even address that server, and RunSteps locks (per resolve
+	// and per action) whatever display the script itself names.
+	acquireResolveLock := func() (*automation.DisplayLock, *APIError) {
+		dl, err := automation.AcquireDisplayLockFor(ctx, a.cfg, spec.backend, spec.display)
+		if err != nil {
+			var held *automation.PointerLockHeldError
+			switch {
+			case errors.As(err, &held):
+				// Same wire answer as a gate timeout: one code for "someone else has
+				// the pointer", whichever lock said so.
+				return nil, newAPIError(http.StatusTooManyRequests, codeBusy, "%v", held)
+			case ctx.Err() != nil:
+				// The wait was cut short because the client hung up; the gate's own
+				// queue answers the same way (429, "gave up waiting").
+				return nil, newAPIError(http.StatusTooManyRequests, codeBusy,
+					"the request was cancelled while waiting for the pointer on %s (%v)", spec.display, ctx.Err())
+			default:
+				// Fail closed: no lock, no injection.
+				return nil, newAPIError(http.StatusInternalServerError, codeXError, "%v", err)
+			}
+		}
+		return dl, nil
 	}
+
+	dlock, lockErr := acquireResolveLock()
+	if lockErr != nil {
+		return nil, nil, lockErr
+	}
+	// Idempotent (sync.Once): once RunSteps has taken the lock over for the
+	// resolve phase, these become no-ops whether or not anything released it.
+	defer dlock.Release()
+
+	if spec.isX11() {
+		var err error
+		xu, err = automation.Connect(spec.display)
+		if err != nil {
+			return nil, nil, newAPIError(http.StatusServiceUnavailable, codeNoDisplay, "%v", err)
+		}
+		defer xu.Conn().Close()
+
+		// Resolution happens before the in-process gate (so a request for a window
+		// that does not exist fails without queueing behind an unrelated run inside
+		// this daemon) but INSIDE a cross-process pointer lock — the old ordering,
+		// where the activating lookup ran before any lock or queue existed, meant a
+		// doomed request could steal focus while another process owned the pointer;
+		// that wart is what the acquisition order now prevents. The lock is dropped
+		// again before the gate wait (see below) and re-taken after it. The lookup
+		// is NOT wholly read-only: only the id-based selectors and the NoActivate
+		// path just look. The title/class/pid (and launch) paths call
+		// resolveAndActivateWindow, which raises and focuses the window while
+		// resolving. The `raise` below the gate is the SECOND activation, and it
+		// exists so focus follows the run that owns the pointer, not a resolution
+		// that happened before anyone queued.
+		var apiErr *APIError
+		winID, apiErr = spec.sel.lookup(xu)
+		if apiErr != nil {
+			return nil, nil, apiErr
+		}
+	}
+
+	// Drop the resolve-phase lock BEFORE queueing for the in-process gate: a
+	// request that owns the pointer while it waits in this daemon's queue could be
+	// waiting for the run that holds the gate, which is itself waiting for the
+	// pointer (its leaf actions take it one by one). The lock is re-taken right
+	// after the gate is ours, so this run's activation stays covered and the two
+	// waits cannot form a cycle.
+	dlock.Release()
 
 	release, apiErr := a.gate(ctx)
 	if apiErr != nil {
@@ -575,9 +899,28 @@ func (a *automationAPI) perform(ctx context.Context, spec *runSpec, onLog func(s
 	}
 	defer release()
 
+	// Inside the gate: take the pointer lock again — for the second activation
+	// and as the run's RESOLVE-phase lock — and hand it to RunSteps, which
+	// releases it as soon as the target is resolved. From the first step on, every
+	// leaf action takes and drops the pointer for itself (withPointerLock), which
+	// is what keeps a `forever: true` body from owning the display: the second
+	// acquisition can only conflict with another PROCESS (the gate is held), and a
+	// CLI bot never queues here, so the wait is bounded and honest.
+	dlock, lockErr = acquireResolveLock()
+	if lockErr != nil {
+		return nil, nil, lockErr
+	}
+	// A NEW object, so a new deferred Release (the defer above captured the first
+	// lock, which is already gone; Release is idempotent either way). RunSteps
+	// releases this one after it has resolved the target, and the steps re-take
+	// the pointer per action from then on.
+	defer dlock.Release()
+
 	// Only now is it safe to move the window manager's attention: this run owns the
 	// pointer from here on.
-	spec.sel.raise(xu, winID)
+	if xu != nil {
+		spec.sel.raise(xu, winID)
+	}
 
 	token := automation.NewRunToken("")
 	a.runs.Register(token)
@@ -610,8 +953,24 @@ func (a *automationAPI) perform(ctx context.Context, spec *runSpec, onLog func(s
 		// `no_activate` on the request means the same thing for the whole run as it
 		// does on one step: this run does not touch the window manager's focus, ever.
 		ActivateClicks: !spec.sel.NoActivate,
-		OnLog:          onLog,
-		Token:          token,
+		// HTTP is MappedOnly EVERYWHERE — a script's `window:` block re-resolves
+		// through OpenTarget here, and an agent's request must never end up bound
+		// to a minimized window's stale geometry (that binding is the CLI's, where
+		// a human watches the "(minimized)" log line). Set by the transport, not
+		// derived from StrictWindow: this call site does not set StrictWindow (a
+		// miss of the script's own selector warns and continues, as the YAML path
+		// always did), and that must not imply the minimized fallback.
+		WindowPolicy: automation.MappedOnly,
+		// The pointer lock this function took INSIDE the gate (nil when the policy
+		// says none): RunSteps must not open the file a second time while it is
+		// held — flock conflicts across open file descriptions even within one
+		// process, so a second open would make the run wait for its own holder.
+		// It is a RESOLVE-phase lock: RunSteps hands it back once the target
+		// exists and the steps re-take it one action at a time. The gate above
+		// stays: it owns the queueing between HTTP callers inside this daemon.
+		HeldDisplayLock: dlock,
+		OnLog:           onLog,
+		Token:           token,
 	})
 	return res, runErr, nil
 }
@@ -861,9 +1220,9 @@ func (a *automationAPI) handleWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// FindWindow applies the engine's first-match rule (same as a YAML selector);
-	// the candidates list is the disambiguation an agent needs when several windows
-	// share a title.
+	// FindWindow applies the shared largest-match, MappedOnly rule (the same
+	// resolver a YAML selector runs under AllowMinimized); the candidates list
+	// is the disambiguation an agent needs when several windows share a title.
 	info, err := automation.FindWindow(xu, class, title, pid)
 	if err != nil {
 		writeAPIError(w, newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", err))
@@ -1044,6 +1403,11 @@ func runErrorToAPI(e *automation.RunError) *APIError {
 		return newAPIError(http.StatusNotFound, codeWindowNotFound, "%v", e)
 	case automation.CodeBadRequest:
 		return badRequestToAPI(e)
+	case automation.CodePointerBusy:
+		// The cross-process pointer lock timed out inside the engine (a CLI bot or
+		// another daemon holds the display). The SAME wire code the in-process gate
+		// uses: an agent gets one answer for "someone else has the pointer".
+		return newAPIError(http.StatusTooManyRequests, codeBusy, "%v", e)
 	case automation.CodeDanglingGoto:
 		return newAPIError(http.StatusBadRequest, codeDanglingGoto, "%v", e)
 	case automation.CodeXError:

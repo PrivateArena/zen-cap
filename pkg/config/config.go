@@ -118,6 +118,13 @@ type TaskProfile struct {
 	AppliesTo []string `json:"applies_to"` // "capture","ocr","ocr_auto","record"; empty -> ["capture"]
 }
 
+// DefaultPointerLockWaitSeconds is the queueing time a run gets for the
+// cross-process per-display pointer lock when the config does not say
+// otherwise. It mirrors automation.DefaultPointerLockWait (pkg/config must not
+// import pkg/automation — the dependency runs the other way); a test in this
+// package pins the two numbers against each other.
+const DefaultPointerLockWaitSeconds = 30
+
 type BrowserBridgeConfig struct {
 	Address  string `json:"address"`
 	Port     int    `json:"port"`
@@ -134,23 +141,35 @@ type Config struct {
 	DenyAPIInput             bool                `json:"deny_api_input"`               // Default: false (input allowed)
 	APIMaxRunDurationSeconds int                 `json:"api_max_run_duration_seconds"` // Default: 60
 	APIMaxInlineBytes        int                 `json:"api_max_inline_bytes"`         // Default: 8388608 (8 MiB)
-	OCRLanguage              string              `json:"ocr_language"`                 // Default: "ch"
-	OCRLanguages             []string            `json:"ocr_languages"`                // Default: ["en", "ja", "ko", "ch"]
-	OCRAutoFPS               float64             `json:"ocr_auto_fps"`                 // Default: 1.0
-	TranslationTarget        string              `json:"translation_target"`           // Default: "en"
-	TranslationEngine        string              `json:"translation_engine"`           // "google" or "local" (default: "google")
-	AutoTranslate            bool                `json:"auto_translate"`               // Default: false
-	ColorPickerFormat        string              `json:"color_picker_format"`          // "hex", "rgb", "rgba", "hsl" (default: "hex")
-	DisableNotifications     bool                `json:"disable_notifications"`        // Default: false
-	ClipboardSessionFile     string              `json:"clipboard_session_file"`
-	SnippetFile              string              `json:"snippet_file"`
-	AutomationDir            string              `json:"automation_dir"`
-	TransformRules           []TransformRule     `json:"transform_rules"`
-	Magnifier                MagnifierConfig     `json:"magnifier"`
-	Recorder                 RecorderSettings    `json:"recorder"`
-	SnippetMode              string              `json:"snippet_mode"` // "paste" or "type" (default: "paste")
-	PromptsPath              string              `json:"prompts_path"` // abs path to prompts directory
-	SkillsPath               string              `json:"skills_path"`  // abs path to skills directory
+	// APIPointerLockWaitSeconds bounds how long a run QUEUES for the cross-process
+	// per-display pointer lock (pkg/automation/display_lock.go) before it answers
+	// busy (HTTP 429 `busy_timeout`, CLI: "another automation holds the pointer").
+	// The ONE documented semantics, chosen because a plain int cannot tell
+	// "absent" from "zero": 0 means UNSET and gets the default (30 s, see
+	// DefaultPointerLockWaitSeconds); a NEGATIVE value (-1) means "do not queue" —
+	// a held pointer is answered busy immediately, the probe that would rather
+	// fail than wait. A "0 = fail immediately" and a "lock disabled" are
+	// different things and NEITHER exists here: the knob sizes the wait, it
+	// cannot switch the lock off (the lock is skipped only when there is no
+	// shared X pointer — see pointerLockKey in pkg/automation/display_lock.go).
+	APIPointerLockWaitSeconds int              `json:"api_pointer_lock_wait_seconds"` // Default: 30; -1 = do not queue
+	OCRLanguage               string           `json:"ocr_language"`                  // Default: "ch"
+	OCRLanguages              []string         `json:"ocr_languages"`                 // Default: ["en", "ja", "ko", "ch"]
+	OCRAutoFPS                float64          `json:"ocr_auto_fps"`                  // Default: 1.0
+	TranslationTarget         string           `json:"translation_target"`            // Default: "en"
+	TranslationEngine         string           `json:"translation_engine"`            // "google" or "local" (default: "google")
+	AutoTranslate             bool             `json:"auto_translate"`                // Default: false
+	ColorPickerFormat         string           `json:"color_picker_format"`           // "hex", "rgb", "rgba", "hsl" (default: "hex")
+	DisableNotifications      bool             `json:"disable_notifications"`         // Default: false
+	ClipboardSessionFile      string           `json:"clipboard_session_file"`
+	SnippetFile               string           `json:"snippet_file"`
+	AutomationDir             string           `json:"automation_dir"`
+	TransformRules            []TransformRule  `json:"transform_rules"`
+	Magnifier                 MagnifierConfig  `json:"magnifier"`
+	Recorder                  RecorderSettings `json:"recorder"`
+	SnippetMode               string           `json:"snippet_mode"` // "paste" or "type" (default: "paste")
+	PromptsPath               string           `json:"prompts_path"` // abs path to prompts directory
+	SkillsPath                string           `json:"skills_path"`  // abs path to skills directory
 
 	// --- new: post-capture task pipeline ---
 	AfterCaptureTasks []string       `json:"after_capture_tasks"`  // ordered task names, e.g. ["edit","upload","vision","copy_image"]
@@ -327,24 +346,25 @@ func DefaultConfig() *Config {
 			RecordAutomation:       "Control-Shift-m",
 			DelayedCycleScreenshot: "Shift-Mod1-grave",
 		},
-		SnippetMode:              "paste",
-		ColorPickerFormat:        "hex",
-		OCRAddress:               "http://localhost:8765",
-		APIAddress:               "localhost:4444",
-		DenyAPIInput:             false,
-		APIMaxRunDurationSeconds: 60,
-		APIMaxInlineBytes:        8 << 20,
-		OCRLanguage:              "ch",
-		OCRLanguages:             []string{"en", "ja", "ko", "ch"},
-		OCRAutoFPS:               1.0,
-		TranslationTarget:        "en",
-		TranslationEngine:        "google",
-		AutoTranslate:            false,
-		DisableNotifications:     false,
-		ClipboardSessionFile:     defaultSessionFile,
-		SnippetFile:              defaultSnippetFile,
-		AutomationDir:            defaultAutomationDir,
-		TransformRules:           DefaultTransformRules(),
+		SnippetMode:               "paste",
+		ColorPickerFormat:         "hex",
+		OCRAddress:                "http://localhost:8765",
+		APIAddress:                "localhost:4444",
+		DenyAPIInput:              false,
+		APIMaxRunDurationSeconds:  60,
+		APIMaxInlineBytes:         8 << 20,
+		APIPointerLockWaitSeconds: DefaultPointerLockWaitSeconds,
+		OCRLanguage:               "ch",
+		OCRLanguages:              []string{"en", "ja", "ko", "ch"},
+		OCRAutoFPS:                1.0,
+		TranslationTarget:         "en",
+		TranslationEngine:         "google",
+		AutoTranslate:             false,
+		DisableNotifications:      false,
+		ClipboardSessionFile:      defaultSessionFile,
+		SnippetFile:               defaultSnippetFile,
+		AutomationDir:             defaultAutomationDir,
+		TransformRules:            DefaultTransformRules(),
 		Magnifier: MagnifierConfig{
 			Enabled:          false,
 			Display:          "", // empty = use $DISPLAY (C5)
@@ -516,24 +536,25 @@ func DefaultPortableConfig(binDir string) *Config {
 			RecordAutomation:       "Control-Shift-m",
 			DelayedCycleScreenshot: "Shift-Mod1-grave",
 		},
-		SnippetMode:              "paste",
-		ColorPickerFormat:        "hex",
-		OCRAddress:               "http://localhost:8765",
-		APIAddress:               "localhost:4444",
-		DenyAPIInput:             false,
-		APIMaxRunDurationSeconds: 60,
-		APIMaxInlineBytes:        8 << 20,
-		OCRLanguage:              "ch",
-		OCRLanguages:             []string{"en", "ja", "ko", "ch"},
-		OCRAutoFPS:               1.0,
-		TranslationTarget:        "en",
-		TranslationEngine:        "google",
-		AutoTranslate:            false,
-		DisableNotifications:     false,
-		ClipboardSessionFile:     filepath.Join(binDir, "clipboard_session.json"),
-		SnippetFile:              filepath.Join(binDir, "snippets.yaml"),
-		AutomationDir:            filepath.Join(binDir, "automations"),
-		TransformRules:           DefaultTransformRules(),
+		SnippetMode:               "paste",
+		ColorPickerFormat:         "hex",
+		OCRAddress:                "http://localhost:8765",
+		APIAddress:                "localhost:4444",
+		DenyAPIInput:              false,
+		APIMaxRunDurationSeconds:  60,
+		APIMaxInlineBytes:         8 << 20,
+		APIPointerLockWaitSeconds: DefaultPointerLockWaitSeconds,
+		OCRLanguage:               "ch",
+		OCRLanguages:              []string{"en", "ja", "ko", "ch"},
+		OCRAutoFPS:                1.0,
+		TranslationTarget:         "en",
+		TranslationEngine:         "google",
+		AutoTranslate:             false,
+		DisableNotifications:      false,
+		ClipboardSessionFile:      filepath.Join(binDir, "clipboard_session.json"),
+		SnippetFile:               filepath.Join(binDir, "snippets.yaml"),
+		AutomationDir:             filepath.Join(binDir, "automations"),
+		TransformRules:            DefaultTransformRules(),
 		Magnifier: MagnifierConfig{
 			Enabled:          false,
 			Display:          "", // empty = use $DISPLAY (C5)
@@ -913,6 +934,13 @@ func readConfig(path string, binDir string, isPortable bool) (*Config, error) {
 	}
 	if cfg.APIMaxInlineBytes <= 0 {
 		cfg.APIMaxInlineBytes = defaults.APIMaxInlineBytes
+	}
+	// Unlike the two knobs above (whose `<= 0` fixup is right because 0 seconds
+	// of run time is nonsense), a NEGATIVE value here is the documented "do not
+	// queue" answer and must survive; 0 is the plain-int "absent" marker and
+	// gets the default. See the field comment on Config.
+	if cfg.APIPointerLockWaitSeconds == 0 {
+		cfg.APIPointerLockWaitSeconds = defaults.APIPointerLockWaitSeconds
 	}
 	if cfg.OCRLanguage == "" {
 		cfg.OCRLanguage = defaults.OCRLanguage

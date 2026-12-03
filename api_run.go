@@ -61,18 +61,6 @@ const (
 	// deadline allows: a blocking GET longer than this is a subscription, and
 	// `stream=1` is the form built for subscriptions.
 	maxStatusWaitCap = 5 * time.Minute
-
-	// instantRound is a round that ended in under this: too fast to have looked at
-	// the screen, so restarting it cannot change the answer it got.
-	instantRound = time.Second
-
-	// maxInstantRounds is how many consecutive instant-failing rounds a loop may
-	// stack up before the supervisor fails the run. The failure this caps is a bot
-	// restarting against a wall (a broken step, a dead display) forever, which the
-	// between-floor turns into a slow permanent flood of the log. Rounds that fail
-	// because the window is not there *yet* are the reason the loop exists and are
-	// exempt (see runBackground).
-	maxInstantRounds = 5
 )
 
 // backgroundRun is one asynchronous run: its state, its log, and its final report.
@@ -101,11 +89,7 @@ type backgroundRun struct {
 	// at start and never mutated: for a loop it bounds ONE round (see startRun).
 	Timeout string `json:"timeout_applied,omitempty"`
 
-	mu sync.Mutex
-	// giveUp is the supervisor's own stop reason (the runaway guard). It is not an
-	// abort: "the loop was restarting against a wall" and "you pressed stop" are
-	// different answers on the wire. Guarded by mu.
-	giveUp   string
+	mu       sync.Mutex
 	stopOnce sync.Once
 	lines    []string
 	dropped  int
@@ -160,30 +144,6 @@ func (b *backgroundRun) recordRound(res *automation.RunResult, runErr *automatio
 	if runErr != nil {
 		b.Error = runErr.Error()
 	}
-}
-
-// stopAsFailed ends the run the way an abort ends it — nothing after the current
-// round runs — but records the supervisor's reason, so the status can come out
-// `failed` with an explanation instead of `aborted`, which would tell an agent it
-// pressed the button it did not press.
-func (b *backgroundRun) stopAsFailed(reason string) {
-	b.mu.Lock()
-	if b.Finished {
-		b.mu.Unlock()
-		return
-	}
-	if b.giveUp == "" {
-		b.giveUp = reason
-	}
-	b.mu.Unlock()
-	b.stopOnce.Do(func() { close(b.stop) })
-}
-
-// givenUp reports the supervisor's stop reason, "" while the run is still its own.
-func (b *backgroundRun) givenUp() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.giveUp
 }
 
 func (b *backgroundRun) finish(status string, runErr *automation.RunError, err error) {
@@ -427,6 +387,20 @@ func (b *backgroundRuns) pruneLocked() {
 // reporting "screen (no window selector)" for such a run told a reader the exact
 // opposite of what the run does.
 func describeTarget(spec *runSpec) string {
+	// A non-x11 backend is addressed by the device it dials, not by a window:
+	// report type plus the identifying field, because on adb/wda/vnc the script's
+	// own `window:` block resolves nothing (OpenTarget skips it) and naming a
+	// class would tell a reader the exact opposite of what the run targets.
+	if !spec.isX11() && spec.script.Target != nil {
+		switch {
+		case spec.script.Target.Serial != "":
+			return fmt.Sprintf("type=%q serial=%q", spec.backend, spec.script.Target.Serial)
+		case spec.script.Target.Host != "":
+			return fmt.Sprintf("type=%q host=%q", spec.backend, spec.script.Target.Host)
+		default:
+			return fmt.Sprintf("type=%q", spec.backend)
+		}
+	}
 	if w := spec.script.Window; w != nil {
 		switch {
 		case w.Class != "" && w.Title != "":
@@ -473,6 +447,17 @@ func describeTarget(spec *runSpec) string {
 // screen". An id and a whole-screen alias both name something a later round cannot find
 // again, so a loop says no.
 func prepareLoopSelector(req *ExecRequest, spec *runSpec) string {
+	if !spec.isX11() {
+		// A non-x11 backend has no X window for a round to re-resolve — and a
+		// looping android bot is a legitimate thing (mirror drops, device
+		// reappears, next round clicks again). The request-level window selectors
+		// were already refused in resolve for a non-x11 target, so what reaches
+		// here is a bare device run or a script's own (inert) window block; the
+		// re-resolvability rules below are about the window manager and do not
+		// apply. StrictWindow stays x11-only too (target_open.go consults it only
+		// on the x11 window path), so nothing here silently focuses a device.
+		return ""
+	}
 	if w := strings.TrimSpace(req.Window); w != "" {
 		switch {
 		case namesWholeScreen(w):
@@ -542,32 +527,6 @@ func namesFocusedWindow(s string) bool {
 		return true
 	}
 	return false
-}
-
-// nextInstantFails is the runaway guard's counter, split out so the exemption rule is
-// testable without a display. It returns the new count of consecutive instant
-// failures and whether the loop must stop now.
-//
-// A round that failed because the window is not there *yet* (window_not_found,
-// window_gone) resets the count: that is the failure the loop exists to wait out —
-// the scrcpy mirror that died mid-shift — and it fails in milliseconds. Counting it
-// would kill the all-day wait-for-the-phone bot after a handful of misses, which the
-// documented flagship script is exactly that bot. Any *other* failure under
-// instantRound counts: a broken step or a dead display will fail the same way every
-// time, and the between-floor turns that into a permanent flood. A round that took
-// its time tried something real; the next one may get further.
-func nextInstantFails(prev int, runErr *automation.RunError, took time.Duration) (count int, stop bool) {
-	switch {
-	case runErr == nil:
-		return 0, false
-	case runErr.Code == automation.CodeWindowMissing || runErr.Code == automation.CodeWindowGone:
-		return 0, false
-	case took < instantRound:
-		count = prev + 1
-		return count, count >= maxInstantRounds
-	default:
-		return 0, false
-	}
 }
 
 // backgroundStatus maps an engine outcome onto the small set this endpoint documents.
@@ -820,13 +779,9 @@ func (a *automationAPI) runBackground(br *backgroundRun, spec *runSpec, loop boo
 	// run does, and the pointer gate taken *per round* so a bot that runs all day does
 	// not starve every other caller for its whole life.
 	//
-	// The two round-tracking values are touched only from this goroutine —
-	// RunRepeated calls the hooks synchronously inside the round — so they need no
-	// lock of their own.
-	var (
-		roundStarted time.Time
-		instantFails int
-	)
+	// The runaway guard is NOT here any more: it lives in RunRepeated (repeat.go),
+	// where the CLI gets it too — this layer only translates its error into the
+	// run's log and status, in the words an agent on GET /automation/run reads.
 	err := automation.RunRepeated(automation.RepeatOptions{
 		Script:         spec.script,
 		Config:         a.cfg,
@@ -840,43 +795,48 @@ func (a *automationAPI) runBackground(br *backgroundRun, spec *runSpec, loop boo
 		SeedLastFound:  spec.seedFound,
 		// A bot must fail a round rather than click whatever is under the pointer.
 		StrictWindow: true,
+		// HTTP is MappedOnly everywhere, rounds included: a round that bound a
+		// minimized window would click its stale root coordinates (the failure
+		// StrictWindow exists to prevent, on the policy axis). The CLI loop sets
+		// AllowMinimized at its own call site (automation_run.go).
+		WindowPolicy: automation.MappedOnly,
 		OnLog:        br.logf,
 		Gate:         a.backgroundGate(br),
 		OnRoundStart: func(round int) {
-			roundStarted = time.Now()
-			br.setRound(round, roundStarted)
+			// Touched only from this goroutine — RunRepeated calls the hooks
+			// synchronously inside the round — so it needs no lock of its own.
+			br.setRound(round, time.Now())
 		},
 		OnResult: func(round int, res *automation.RunResult, runErr *automation.RunError) {
 			br.recordRound(res, runErr)
 			br.setTargetFrom(res)
-			var stop bool
-			instantFails, stop = nextInstantFails(instantFails, runErr, time.Since(roundStarted))
-			if stop {
-				reason := fmt.Sprintf("%d rounds in a row failed within %s of starting (last: %v): a round that fast never reached the display, so the next one would fail the same way",
-					instantFails, instantRound, runErr)
-				br.logf("[Automation] Stopping run %s: %s", br.ID, reason)
-				br.stopAsFailed(reason)
-			}
 		},
 	})
 	// A loop that ended before (or between) rounds — a gate refusal, or the error
 	// RunRepeated returns after the last OnResult — must leave its reason in the
 	// log, not only in `error`: clients tail `lines` while `status` is still
-	// "running" and read `last_log` after the fact.
+	// "running" and read `last_log` after the fact. The guard's own ending gets the
+	// supervisor's sentence ("Stopping run …"), because the run was stopped by the
+	// supervisor's policy, not by an operator or a crash.
 	if err != nil {
-		br.logf("[Automation] Run %s ended: %v", br.ID, err)
+		if errors.Is(err, automation.ErrRunaway) {
+			br.logf("[Automation] Stopping run %s: %v", br.ID, err)
+		} else {
+			br.logf("[Automation] Run %s ended: %v", br.ID, err)
+		}
 	}
 	status := backgroundStatus(nil, err)
 	if br.aborted() {
 		status = "aborted"
 	}
-	finishErr := err
-	if reason := br.givenUp(); reason != "" {
-		// Checked after the abort test on purpose: the stop channel the runaway guard
-		// closed looks exactly like an abort to the lines above, and it was not one.
-		status, finishErr = "failed", errors.New(reason)
+	if errors.Is(err, automation.ErrRunaway) {
+		// Checked after the abort test on purpose: a real abort that lands in the same
+		// instant stays an abort. The guard ending the loop is a failure with a reason
+		// — an agent that never pressed anything must not read "aborted", and the
+		// error text ("…failed within…") is the run's whole explanation.
+		status = "failed"
 	}
-	br.finish(status, nil, finishErr)
+	br.finish(status, nil, err)
 }
 
 // runStatus answers GET /automation/run?id=…[&since=N][&wait=5s][&stream=1].
@@ -1079,11 +1039,29 @@ func (a *automationAPI) handleScripts(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, newAPIError(http.StatusInternalServerError, codeXError, "%v", err))
 		return
 	}
+	// `?valid=` is the HTTP half of `automation-list -valid`, answered by the same
+	// predicate (automation.FilterValidScripts) so the two transports cannot drift on
+	// what "would run" means. Tri-state: absent keeps today's byte-for-byte answer
+	// (everything, broken included); true = only runnable; false = only the broken
+	// ones, which is the debugging question "which script did I just break".
+	shown := scripts
+	if raw := r.URL.Query().Get("valid"); raw != "" {
+		wantValid, perr := strconv.ParseBool(raw)
+		if perr != nil {
+			// A typo'd filter must not silently widen the answer: `?valid=ture`
+			// asking "what would run?" and being handed the broken ones too is how
+			// a broken script gets mistaken for a passing one.
+			writeAPIError(w, newAPIError(http.StatusBadRequest, codeBadRequest,
+				"valid=%q is not true or false", raw))
+			return
+		}
+		shown = automation.FilterValidScripts(scripts, wantValid)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
 		"dir":     a.cfg.AutomationDir,
-		"count":   len(scripts),
-		"scripts": scripts,
+		"count":   len(shown), // what the caller is handed, not what the directory holds
+		"scripts": shown,
 	})
 }
 

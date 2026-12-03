@@ -810,49 +810,35 @@ func TestWindowActionErrors(t *testing.T) {
 }
 
 func TestIfWindow(t *testing.T) {
-	// With a non-X11 target, x11ctx() returns nil and exists is always false.
-	// "absent" mode should fire its steps, "present" mode fires else steps.
+	// if_window on a non-X backend ERRORS instead of silently answering "no such
+	// window": the old fall-through (x11ctx()==nil -> exists=false -> NOT MET)
+	// made an adb bot loop on a condition that could never be evaluated. Design
+	// rule: x11-only steps fail loudly, naming the action and the backend.
 	ctx := &ExecContext{
 		Target:    newMockTarget(nil),
 		Logger:    func(string, ...interface{}) {},
 		Variables: make(map[string]interface{}),
+		Backend:   "adb",
 	}
 
-	// No window present (non-x11 target → always absent)
-	stepNoWait := Step{
-		Action: "if_window",
-		Window: &WindowTarget{Title: "Firefox"},
-		Steps: []Step{
-			{Action: "var", Name: "res", Value: "found"},
-		},
-		Else: []Step{
-			{Action: "var", Name: "res", Value: "else"},
-		},
-	}
-	if err := executeStepWithControl(stepNoWait, ctx); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ctx.Variables["res"] != "else" {
-		t.Errorf("expected res to be 'else' (non-x11 target has no windows), got %v", ctx.Variables["res"])
-	}
-
-	// Absent mode: non-x11 target → always absent → steps fire
-	stepAbsent := Step{
-		Action: "if_window",
-		Mode:   "absent",
-		Window: &WindowTarget{Title: "Firefox"},
-		Steps: []Step{
-			{Action: "var", Name: "res", Value: "absent_met"},
-		},
-		Else: []Step{
-			{Action: "var", Name: "res", Value: "absent_unmet"},
-		},
-	}
-	if err := executeStepWithControl(stepAbsent, ctx); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ctx.Variables["res"] != "absent_met" {
-		t.Errorf("expected res to be 'absent_met', got %v", ctx.Variables["res"])
+	for _, step := range []Step{
+		{Action: "if_window", Window: &WindowTarget{Title: "Firefox"},
+			Steps: []Step{{Action: "var", Name: "res", Value: "found"}},
+			Else:  []Step{{Action: "var", Name: "res", Value: "else"}}},
+		{Action: "if_window", Mode: "absent", Window: &WindowTarget{Title: "Firefox"},
+			Steps: []Step{{Action: "var", Name: "res", Value: "absent_met"}},
+			Else:  []Step{{Action: "var", Name: "res", Value: "absent_unmet"}}},
+	} {
+		err := executeStepWithControl(step, ctx)
+		if err == nil {
+			t.Fatalf("if_window on a non-x11 backend must error, got nil")
+		}
+		if !strings.Contains(err.Error(), "if_window") || !strings.Contains(err.Error(), "adb") {
+			t.Errorf("error must name the action and the backend, got %q", err.Error())
+		}
+		if ctx.Variables["res"] != nil {
+			t.Errorf("neither branch may run after the refusal, res=%v", ctx.Variables["res"])
+		}
 	}
 }
 
@@ -869,7 +855,7 @@ func TestWindowActionsMocked(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error due to non-x11 target, got nil")
 	}
-	if !strings.Contains(err.Error(), "x11 or vfb target") {
+	if !strings.Contains(err.Error(), "x11 or vfb backend") {
 		t.Errorf("expected error about x11 target, got %q", err.Error())
 	}
 }

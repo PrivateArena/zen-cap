@@ -245,3 +245,54 @@ func TestActionInjectsInputHelper(t *testing.T) {
 		t.Error("actionInjectsInput disagrees with the catalog")
 	}
 }
+
+// TestValidateScriptRefusesTargetBounds is defect C: the bounds that used to
+// live only in the HTTP resolve path now run from the shared script
+// validation, so `automation-run` (and POST /automation/validate, and the
+// stored-script listing) refuse an out-of-range `target:` BEFORE any
+// allocation — a 99999 px vfb_width is a framebuffer attempt hundreds of times the size of the largest real display, a
+// wild scale is a per-capture resample (adb.go's scaleImg). The refusal names
+// the FIELD and the accepted range, on both transports, from one function.
+func TestValidateScriptRefusesTargetBounds(t *testing.T) {
+	logStep := []Step{{Action: "log", Message: "x"}}
+	cases := []struct {
+		name    string
+		target  *TargetConfig
+		want    string // the field the error must name
+		wantRng string // part of the range the error must quote
+	}{
+		{"vfb_width too big", &TargetConfig{Type: "vfb", VFBWidth: 99999}, "vfb_width", "64..7680"},
+		{"vfb_width too small", &TargetConfig{Type: "vfb", VFBWidth: 63}, "vfb_width", "64..7680"},
+		{"vfb_height too big", &TargetConfig{Type: "vfb", VFBHeight: 9000}, "vfb_height", "64..4320"},
+		{"scale over bound", &TargetConfig{Type: "adb", Scale: 100}, "scale", "0.05..4"},
+		{"scale below floor", &TargetConfig{Type: "adb", Scale: 0.001}, "scale", "0.05..4"},
+		{"scale NaN", &TargetConfig{Type: "adb", Scale: nanScale()}, "scale", "non-negative"},
+		{"port over TCP max", &TargetConfig{Type: "vnc", Port: 70000}, "port", "1..65535"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateScript(Script{Name: "bounds", Target: tc.target, Steps: logStep})
+			if err == nil {
+				t.Fatalf("ValidateScript accepted %s: %v", tc.name, tc.target)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("the error must name the field %q: %v", tc.want, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantRng) {
+				t.Errorf("the error must quote the bound %q: %v", tc.wantRng, err)
+			}
+		})
+	}
+	// Plausible values (and no target at all) stay valid.
+	if err := ValidateScript(Script{Name: "ok", Target: &TargetConfig{Type: "vfb", VFBWidth: 7680, VFBHeight: 4320, Scale: 0.5}, Steps: logStep}); err != nil {
+		t.Errorf("a script at the documented bounds was refused: %v", err)
+	}
+	if err := ValidateScript(Script{Name: "plain", Steps: logStep}); err != nil {
+		t.Errorf("a script without a target block was refused: %v", err)
+	}
+}
+
+func nanScale() float64 {
+	zero := 0.0
+	return 0.0 / zero // NaN; keeps the compiler from constant-folding a NaN literal
+}
