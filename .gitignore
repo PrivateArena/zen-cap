@@ -64,3 +64,6 @@ x264-src/
 # un-ignore rules at the top: git honours the last matching pattern, and `!*.*`
 # un-ignores every file with an extension, screenshots included.
 output/
+# autobox build/runtime artifacts (nested module cmd/autobox). Must come AFTER the
+# `!*.*`/`!*/` un-ignore rules at the top: git honours the last matching pattern.
+cmd/autobox/out/
