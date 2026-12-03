@@ -86,9 +86,9 @@ steps:
     wait_for: window          # no window: here → the script's own selector
     timeout: 60s
   # Give scrcpy and the Shopee page time to settle before the first probe,
-  # exactly like Actiona's opening 30s pause.
+  # exactly like Actiona's opening 15s pause.
   - action: wait
-    duration: 30s
+    duration: 15s
   - action: loop
     forever: true
     steps:
