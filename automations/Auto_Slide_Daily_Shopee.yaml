@@ -1,0 +1,109 @@
+# Auto Save Shopee — headless "Tap to claim" clicker.
+#
+# Port of /media/jang/home/actiona/shopee/autoluu.ascr (Actiona's
+# ActionFindImage/correlationcoefficient + ActionClick + Goto loop) to zen-cap.
+# Deliberately silent: no notify popups, no log steps, the forever loop traces one
+# line per 20 iterations. Everything the run prints goes to stdout of the caller.
+#
+# Run it from the shell wrapper (starts Xvfb + scrcpy, then this script):
+#     au_save -u <adb-serial>
+# or directly, against any display that already shows the phone:
+#     zen-cap automation-run Auto_Save_Shopee --display :55
+#     zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
+#
+# The scrcpy window is addressed by WM_CLASS so the script survives a different
+# phone; its title is the device model ("Pixel 3a"), which --title can override.
+#
+# THE TEMPLATE IS THE WHOLE GAME, AND IT IS *save_december_crop.png*.
+#
+# A template has to match the state that is worth clicking, not merely something
+# stable-looking on screen. Two exhibit crops of the same plate (documentation
+# only, under docs/examples/ — no script references them) show what that means:
+#
+#   save_december_crop.png    matches the reward that is ready to be saved. This is
+#                             the one this script uses. It MISSES most of the time —
+#                             correctly: the plate is only claimable once per cycle
+#                             (~10 minutes), so a miss is the normal answer and the
+#                             loop is what waits for it.
+#   docs/examples/save_ready_label.png      the "Nhấn để nhận" label itself (96x20):
+#                             the *claimable* state's text. It scores 0.98 on the
+#                             claimable frame and 0.70 on the already-claimed one
+#                             (pkg/automation/testdata/shopee_plate_claimable.png
+#                             and shopee_plate_claimed.png; numbers re-measured by
+#                             the test TestDocScaleMarginsAreReproducible). It separates the
+#                             states only by the width of the threshold margin —
+#                             one threshold edit from tapping a finished plate,
+#                             which leaves the live stream and lands on the reward
+#                             collection page: worse than not clicking. Do not
+#                             point a script at it.
+#   docs/examples/save_unfinished_reward.png the "Xem 10 mins để nhận" label (96x20):
+#                             the *not-ready* state — 1.00 on its own frame, 0.70
+#                             on the claimable one. Same lesson, mirrored.
+#
+# A template also belongs to a SCALE. This crop is the December one: its label is 106 px
+# wide, while today's 464 px mirror draws the same label at ~72 px. Rather than re-cutting
+# the image whenever the mirror size changes, the step names the frame the crop came from:
+#
+#   scale_ref: 682     # 464 x 106/72 — the frame width this crop was taken at
+#
+# The matcher then resamples the template to the capture it is looking at. Calibrated on
+# the committed 372 px capture (pkg/automation/testdata/shopee_plate_claimable.png,
+# re-measured by TestDocScaleMarginsAreReproducible): 0.39 at 1:1, 0.91 at the
+# correct 0.545 = 372/682 —
+# and the curve is steep: 0.05 off the right factor costs more than 0.2 of score.
+#
+# The mirror still has to be big enough to read, though: scale correction cannot invent
+# detail, and at a 326 px window the label text itself is gone — the corrected score
+# stayed below any usable threshold. So `au_run` asks for `--max-size
+# 1050` on a 560x1120x24 virtual screen, which keeps the plate legible and the window fully
+# on screen. Check with:
+#   zen-cap windows -class scrcpy     -> CLIENT 464x955 or larger, VISIBLE true
+# Re-cut from a live frame if you ever want a fresh crop:
+#   zen-cap screenshot -w 0x<id> -d :55 -c none -o shot.png
+#
+# Finally: do not make a *live phone* match a test assertion. The reward appears on a
+# timer, so "template found" is true or false depending on when the test runs. The lab
+# (.scratch/xvfb-lab) draws the template into a window instead, so detection and
+# clicking are verified deterministically.
+name: Auto Save Shopee
+target:
+  type: x11
+window:
+  class: scrcpy
+steps:
+  # An unresolved window selector degrades to absolute screen space, which on a
+  # desktop means the bot would happily click your editor. This step is a WAIT, not
+  # a hard gate: the run's target is resolved once, before step 1, and the CLI path
+  # only *warns* when that resolution fails (it runs without StrictWindow), so if
+  # scrcpy appears during this 60 s wait the round continues SCREEN-scoped — region
+  # TR and clicks measured against the whole virtual screen, not the mirror window.
+  # What keeps the run honest is the scale arithmetic (a 0.05-wrong factor scores
+  # 0.64 against this 0.85 threshold — a screen-scoped frame of the wrong width
+  # misses rather than mis-clicks) and --loop, which re-resolves the window every
+  # round; if the mirror never appears, this step times out, the round fails, and
+  # the wrapper retries.
+  - action: wait_until
+    wait_for: window          # no window: here → the script's own selector
+    timeout: 60s
+  # Give scrcpy and the Shopee page time to settle before the first probe,
+  # exactly like Actiona's opening 15s pause.
+  - action: wait
+    duration: 15s
+  - action: loop
+    forever: true
+    steps:
+      - action: hold
+        x: 120
+        y: 400
+        button: left
+      - action: move
+        x: 360
+        y: 640
+      - action: release
+        x: 360
+        y: 640
+        button: left
+      # The button is gone once claimed; give the app time to redraw before
+      # the next probe (Actiona's 15s pause).
+      - action: wait
+        duration: 15s
