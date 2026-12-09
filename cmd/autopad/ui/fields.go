@@ -38,6 +38,47 @@ type formRow struct {
 	Unknown bool   // no action documents this key at all (unknown_key, plan F1)
 	Parent  string // set on the sub-rows of "window" / "args"
 	NoEdit  bool   // header, step-list and structural-parent rows: no widget
+	Section string // the inspector group this row renders under (sectionOf)
+}
+
+// The inspector's fixed section order (the redesign): a step's fields are
+// read top-to-bottom as identity → what it does → where it points → how it
+// fails → the dials. A wire lands in exactly one section; everything the
+// action documents that is not claimed by a named section is Step.
+const (
+	secIdentity = "Identity"
+	secStep     = "Step"
+	secTarget   = "Target"
+	secControl  = "Control"
+	secAdvanced = "Advanced"
+	secKeys     = "Keys"
+)
+
+// sectionOrder is the render order; sectionOf never returns anything else.
+var sectionOrder = []string{secIdentity, secStep, secTarget, secControl, secAdvanced, secKeys}
+
+// sectionOf is the one mapping from a wire name to its section. The lists
+// are explicit (not prefix magic) so a new catalog field is a decision, not
+// an accident of alphabetical neighbourhood.
+func sectionOf(wire string, unknown bool) string {
+	switch wire {
+	case "action", "label", "when", "enabled":
+		return secIdentity
+	case "on_error", "on_error_fn", "retry_count", "retry_delay", "retry_delay_ms", "retries":
+		return secControl
+	case "timeout_ms", "timeout", "match_threshold", "scale_ref", "region", "target", "host", "port", "display":
+		return secAdvanced
+	}
+	if unknown {
+		return secKeys
+	}
+	if strings.HasPrefix(wire, "where.") {
+		return secAdvanced
+	}
+	if strings.HasPrefix(wire, "target.") || strings.HasPrefix(wire, "window.") {
+		return secTarget
+	}
+	return secStep
 }
 
 // paintedKinds names, for every Kind this renderer can actually paint, the
@@ -182,6 +223,12 @@ func fieldRows(spec autodsl.ActionSpec, keys []autodsl.Key) []formRow {
 		}
 		rows = append(rows, r)
 		documented[k.Name] = true
+	}
+	// One pass at the end: the section is a property of the WIRE (sectionOf
+	// is the only mapping), so catalog-order building above never had to
+	// know about it and the render side can regroup without moving rows.
+	for i := range rows {
+		rows[i].Section = sectionOf(rows[i].Wire, rows[i].Unknown)
 	}
 	return rows
 }

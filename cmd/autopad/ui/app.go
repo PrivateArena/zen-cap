@@ -75,6 +75,15 @@ type UI struct {
 	inspectorList layout.List
 	sourceList    layout.List
 
+	// One overlay-scrollbar state per list field (scroll.go): the bars are
+	// frame-owned for the same reason the lists are — a per-frame widget
+	// would forget the drag and the idle clock every frame.
+	paletteScroll scrollState
+	seqScroll     scrollState
+	probScroll    scrollState
+	inspScroll    scrollState
+	sourceScroll  scrollState
+
 	status    string
 	statusSev autodsl.Severity
 	statusAt  time.Time
@@ -111,6 +120,12 @@ type UI struct {
 	// wantFilterFocus is the INTENT set by "/"; step 17's filter widget
 	// consumes it (focuses the editor and clears it).
 	wantFilterFocus bool
+
+	// tipSites is the tooltip manager's hover state, keyed by site id (the
+	// *tipSite doubles as the event tag; chrome.go's tip documents it). The
+	// map is bounded by the number of distinct ids in the program — field
+	// wires and toolbar buttons — not by frames or rows.
+	tipSites map[string]*tipSite
 
 	// external-change poll (at most once per 2 s, plan §8):
 	lastPoll time.Time
@@ -1054,7 +1069,14 @@ func (u *UI) Layout(gtx layout.Context) layout.Dimensions {
 }
 
 func (u *UI) background(gtx layout.Context) layout.Dimensions {
-	size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
+	// MAX, not MIN: as a Stack.Expanded child the minimum constraints are
+	// the size of the biggest Stacked child (the status strip, a dialog),
+	// never the window. Filling MIN left the page around the pane cards
+	// UNPAINTED — the X11 window's own white showed through, and a
+	// too-narrow status strip then looked like "a stray empty field box"
+	// on a screenshot (measured: the toolbar band, the strip band and the
+	// 6dp split gutters rendered white on the dark theme).
+	size := image.Point{X: gtx.Constraints.Max.X, Y: gtx.Constraints.Max.Y}
 	paint.FillShape(gtx.Ops, u.pal.Bg, clip.Rect{Max: size}.Op())
 	return layout.Dimensions{Size: size}
 }
@@ -1071,65 +1093,108 @@ func (u *UI) frame(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cols...)
 }
 
-// toolbar is the §7 top line: script name, New/Save/Undo/Redo, theme combo,
-// filter (the box itself arrives with step 17; the "/" intent is already
-// wired).
+// toolbar is the redesigned top line: a left group of ghost buttons (New /
+// Save / Undo / Redo — Save is the only accented one, and only while the
+// document is dirty), a hairline, then the theme and script selects under
+// SectionTitle micro-labels; the right side is the filter, styled as a Field
+// with a magnifier. The Ctrl+… accelerators left the labels (the bar stopped
+// reading as code): they live in the buttons' tooltips and the README table.
 func (u *UI) toolbar(gtx layout.Context) layout.Dimensions {
-	return layout.Inset{Top: Space.SM, Bottom: Space.SM, Left: Space.SM, Right: Space.SM}.Layout(gtx,
+	p := &u.paletteUI
+	p.init()
+	// The filter editor lives in the toolbar now (the palette pane keeps the
+	// widget); its keystrokes are drained here, before any pane reads u.filter.
+	if _, ok := p.filterEd.Update(gtx); ok {
+		u.filter = p.filterEd.Text()
+	}
+	if !p.filterRegistered {
+		u.focusTags = append(u.focusTags, p.filterEd)
+		p.filterRegistered = true
+	}
+	dirty := u.doc != nil && u.doc.Dirty()
+	canUndo := u.doc != nil && u.doc.CanUndo()
+	canRedo := u.doc != nil && u.doc.CanRedo()
+	return layout.Inset{Top: Space.XS, Bottom: Space.XS, Left: Space.SM, Right: Space.SM}.Layout(gtx,
 		func(gtx layout.Context) layout.Dimensions {
-			name := "no script"
-			if u.doc != nil {
-				name = filepath.Base(u.doc.Path)
-				if u.doc.Dirty() {
-					name += " *"
-				}
-			}
-			txt := "filter: —"
-			if u.filter != "" {
-				txt = "filter: " + u.filter
-			}
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					l := material.Body2(u.th, "script: "+name)
-					return layout.Inset{Right: Space.MD}.Layout(gtx, l.Layout)
-				}),
-				layout.Rigid(u.button(&u.newBtn, "New (Ctrl+N)", u.newScript)),
-				layout.Rigid(u.button(&u.saveBtn, "Save (Ctrl+S)", u.save)),
-				layout.Rigid(u.button(&u.undoBtn, "Undo (Ctrl+Z)", u.undo)),
-				layout.Rigid(u.button(&u.redoBtn, "Redo (Ctrl+Y)", u.redo)),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Left: Space.MD, Right: Space.XS}.Layout(gtx,
-						material.Body2(u.th, "theme").Layout)
-				}),
-				layout.Rigid(u.themeSel.LayoutFunc(u.selStyle())),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Left: Space.MD}.Layout(gtx, u.scriptSel.LayoutFunc(u.selStyle()))
-				}),
+				layout.Rigid(u.ghostButton(&u.newBtn, "New", "", "New script \u2014 Ctrl+N", true, u.newScript)),
+				layout.Rigid(layout.Spacer{Width: Space.XXS}.Layout),
+				layout.Rigid(u.primaryButton(&u.saveBtn, "Save", "Save \u2014 Ctrl+S (Ctrl+Shift+S saves anyway)", dirty, u.save)),
+				layout.Rigid(layout.Spacer{Width: Space.XXS}.Layout),
+				layout.Rigid(u.ghostButton(&u.undoBtn, "Undo", "", "Undo \u2014 Ctrl+Z (the field's own undo while a box has the caret)", canUndo, u.undo)),
+				layout.Rigid(layout.Spacer{Width: Space.XXS}.Layout),
+				layout.Rigid(u.ghostButton(&u.redoBtn, "Redo", "", "Redo \u2014 Ctrl+Y", canRedo, u.redo)),
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Rigid(u.hairlineSep),
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Rigid(u.microSelect("THEME", u.themeSel)),
+				layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
+				layout.Rigid(u.microSelect("SCRIPT", u.scriptSel)),
+				layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
+				layout.Rigid(u.docBadge),
 				layout.Flexed(1, flexedSpace),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					l := material.Body2(u.th, txt)
-					l.Color = u.pal.Faded(0.35)
-					return l.Layout(gtx)
-				}),
+				layout.Rigid(u.filterField),
 			)
 		})
 }
 
-// button wires one toolbar button: the clickable is polled BEFORE its own
-// Layout and acted on after it — see pendingClick for why the poll cannot
-// live below the Layout. The accelerator in the label is decoration; the real
-// binding is the key map.
-func (u *UI) button(b *widget.Clickable, label string, act func()) layout.Widget {
+// microSelect stacks a SectionTitle-style label above a select wrapped in
+// the SAME field box a text editor wears (fieldBox): one FieldLine border,
+// FieldRadius, Field face, FieldHeight. The width is the select's own (a
+// toolbar is a row of compact controls, not a form), and the accent ring
+// lights while the menu is open — the select's equivalent of a focused
+// field. The title stays the SectionTitle caps above the box.
+func (u *UI) microSelect(title string, sel *selects.Select) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
-		bs := material.Button(u.th, b, label)
-		bs.Inset = layout.Inset{Top: Space.XS, Bottom: Space.XS, Left: Space.SM, Right: Space.SM}
-		clicked := pendingClick(b, gtx)
-		dims := bs.Layout(gtx)
-		if clicked {
-			act()
-		}
-		return dims
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return u.sectionTitle(title).Layout(gtx)
+			}),
+			layout.Rigid(layout.Spacer{Height: 2}.Layout),
+			layout.Rigid(u.fieldBox("", centeredV(sel.LayoutFunc(u.selStyle())), "", "", sel.IsOpen())),
+		)
 	}
+}
+
+// docBadge is the open file's name with a dirty dot \u2014 the title the operator
+// needs to trust, in Mono, next to a select that shows the human name.
+func (u *UI) docBadge(gtx layout.Context) layout.Dimensions {
+	if u.doc == nil {
+		return layout.Dimensions{}
+	}
+	name := filepath.Base(u.doc.Path)
+	if u.doc.Dirty() {
+		name += " \u25cf"
+	}
+	return u.lblMono(name, SizeMeta, u.pal.Muted).Layout(gtx)
+}
+
+// filterField is the toolbar's search box: a Field with a magnifier. "/"
+// focuses it (the intent set in the key map lands here).
+func (u *UI) filterField(gtx layout.Context) layout.Dimensions {
+	pal := u.pal
+	p := &u.paletteUI
+	if u.wantFilterFocus {
+		gtx.Execute(key.FocusCmd{Tag: p.filterEd})
+		u.wantFilterFocus = false
+	}
+	focused := gtx.Focused(p.filterEd)
+	ed := material.Editor(u.th, p.filterEd, "filter actions")
+	ed.TextSize = SizeBody
+	ed.Color = pal.Fg
+	ed.HintColor = pal.Muted
+	ed.SelectionColor = pal.Selected()
+	return u.fieldBox("", func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(u.magnifier(pal.Muted)),
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
+				gtx.Constraints.Max.X = gtx.Dp(160)
+				return ed.Layout(gtx)
+			}),
+		)
+	}, "", "", focused)(gtx)
 }
 
 // pendingClick is the poll half of a rule this file used to have backwards.
@@ -1220,41 +1285,69 @@ func widthBox(w int, wd func(layout.Context) layout.Dimensions) layout.Widget {
 // status overlay + dialogs — layout.Stacked, never a rigid Flex child
 // ---------------------------------------------------------------------------
 
+// statusOverlay is the redesigned status bar: a 22dp strip on the page
+// colour with a top hairline, the message left in Body, and the severity as
+// a coloured pill on the right. A warning or error tints the WHOLE strip —
+// a save refusal must not be something you can miss by looking at the wrong
+// corner. It stays a layout.Stacked child: the strip OVERLAYS the panes, it
+// never pushes them (the skill's rule; TestStatusOverlayDoesNotResizePanes).
 func (u *UI) statusOverlay(gtx layout.Context) layout.Dimensions {
 	if u.status == "" {
 		return layout.Dimensions{}
 	}
+	pal := u.pal
 	msg := u.status
-	label := func(gtx layout.Context) layout.Dimensions {
-		l := material.Body2(u.th, msg)
-		l.Color = u.severityInk(u.statusSev)
-		return layout.Inset{Top: Space.XS, Bottom: Space.XS, Left: Space.SM, Right: Space.SM}.Layout(gtx, l.Layout)
-	}
 	col := u.severityColor(u.statusSev)
-	background := u.pal.Hover()
+	stripBg := pal.Bg
 	if u.statusSev != autodsl.SeverityInfo {
-		background = Tint(col, 40) // the skill's chip wash; the contract test measures this exact pair
+		stripBg = pal.StripWash(col) // the notice tint: the pair the contract test measures
 	}
-	// Pinned to the bottom by a column whose head flexes away: the strip
-	// OVERLAYS the panes, it never pushes them (the skill's rule;
-	// TestStatusOverlayDoesNotResizePanes).
+	content := func(gtx layout.Context) layout.Dimensions {
+		l := trunc(u.lblBody(msg, u.severityInk(u.statusSev)), 1)
+		pill := func(gtx layout.Context) layout.Dimensions {
+			name := u.statusSev.String()
+			if u.statusSev == autodsl.SeverityInfo {
+				name = "info"
+			}
+			return u.chip(gtx, name, col, pal.PillWash(col))
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.X = 0
+				d := l.Layout(gtx)
+				// the message cell reports its FULL allocation: that is what
+				// pins the severity pill to the right edge (message left,
+				// pill right — the strip reads as a bar, not a label)
+				d.Size.X = gtx.Constraints.Max.X
+				return d
+			}),
+			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+			layout.Rigid(pill),
+			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+		)
+	}
+	// The strip is the WHOLE window width even when the message is three
+	// words long: the Flexed head reports the full width back (the strip is
+	// a bar, not a label), and the statusOverlay Stack child then fills and
+	// paints the page-wide band it is. Message left, severity pill right,
+	// nothing else.
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Flexed(1, flexedSpace),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			d := flexedSpace(gtx)
+			d.Size.X = gtx.Constraints.Max.X
+			return d
+		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			// Measure the label first so the strip's fill has a size to cover
-			// (the skill's Expanded-paints-Constraints.Min rule).
-			want := selects.Measure(gtx, label)
-			return layout.Stack{}.Layout(gtx,
-				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-					size := image.Point{X: gtx.Constraints.Max.X, Y: want.Size.Y}
-					if gtx.Constraints.Min.Y > 0 {
-						size.Y = gtx.Constraints.Min.Y
-					}
-					paint.FillShape(gtx.Ops, background, clip.Rect{Max: size}.Op())
-					return layout.Dimensions{Size: size}
-				}),
-				layout.Stacked(label),
-			)
+			// the band spans the WINDOW: Min.X = Max.X so the wash and the
+			// hairline reach the right edge whatever the message measures
+			gtx.Constraints.Min.X = gtx.Constraints.Max.X
+			return paintBehind(gtx, 0, stripBg, func(gtx layout.Context) layout.Dimensions {
+				dims := layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx, content)
+				dims.Size.X = gtx.Constraints.Max.X
+				paintRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Dp(1)), pal.PaneLine)
+				return dims
+			})
 		}),
 	)
 }
@@ -1437,23 +1530,24 @@ type dialogAction struct {
 func (u *UI) dialogCard(gtx layout.Context, title, body string, actions ...dialogAction) layout.Dimensions {
 	pad := layout.Inset{Top: Space.MD, Bottom: Space.MD, Left: Space.MD, Right: Space.MD}
 	contents := func(gtx layout.Context) layout.Dimensions {
-		l1 := material.Body2(u.th, title)
-		l1.Color = u.pal.Fg
-		l2 := material.Body2(u.th, body)
-		l2.Color = u.pal.Faded(0.35)
+		l1 := u.lblH1(title, u.pal.Fg)
+		l2 := u.lblMeta(body, u.pal.Muted)
+		l2.MaxLines = 0
 		buttons := make([]layout.FlexChild, 0, 2*len(actions)-1)
 		for i, a := range actions {
 			if i > 0 {
 				buttons = append(buttons, layout.Rigid(layout.Spacer{Width: Space.SM}.Layout))
 			}
 			a := a
+			danger := strings.Contains(a.label, "Delete") || strings.Contains(a.label, "Discard") || strings.Contains(a.label, "anyway") || strings.Contains(a.label, "Overwrite")
 			buttons = append(buttons, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				clicked := pendingClick(a.btn, gtx) // BEFORE the Layout: see pendingClick
-				d := material.Button(u.th, a.btn, a.label).Layout(gtx)
-				if clicked {
-					a.act()
+				if danger {
+					// the risky answers wear Save's skin in the error
+					// colour: the card has exactly one loud word, and it is
+					// the one that must be aimed at.
+					return u.dangerButton(a.btn, a.label, a.act)(gtx)
 				}
-				return d
+				return u.ghostButton(a.btn, a.label, "", "", true, a.act)(gtx)
 			}))
 		}
 		return pad.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1473,7 +1567,8 @@ func (u *UI) dialogCard(gtx layout.Context, title, body string, actions ...dialo
 			return layout.Stack{}.Layout(gtx,
 				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 					size := image.Point{X: gtx.Constraints.Max.X, Y: want.Size.Y}
-					paint.FillShape(gtx.Ops, u.pal.Surface, clip.Rect{Max: size}.Op())
+					paintRR(gtx, size, gtx.Dp(CardRadius), u.pal.Surface)
+					strokeRR(gtx, image.Rectangle{Max: size}, gtx.Dp(CardRadius), gtx.Dp(1), u.pal.PaneLine)
 					return layout.Dimensions{Size: size}
 				}),
 				layout.Stacked(contents),

@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"image"
 	"image/color"
 	"strconv"
 	"strings"
@@ -10,8 +9,6 @@ import (
 	"autodsl"
 	"gioui.org/io/event"
 	"gioui.org/layout"
-	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 	selects "github.com/gunir/gio-select"
@@ -73,6 +70,11 @@ type inspectorState struct {
 	// for the lifetime of the window.
 	tags []event.Tag
 
+	// scrolledFor remembers the selection the scroll position was last reset
+	// for: clicking another row must show that row's Identity section, not
+	// the previous row's scroll offset.
+	scrolledFor autodsl.Ref
+
 	// gen / rowSig are the two facts the rebuild test needs beside the Ref:
 	// the document generation the buffers were built against, and the
 	// signature of the ROW they were built for (review finding 1 — a Ref that
@@ -80,6 +82,12 @@ type inspectorState struct {
 	// Ref.Equal alone cannot see it).
 	gen    int
 	rowSig string
+
+	// revealed remembers the absent fields the operator pressed "+" on this
+	// selection: an unset documented field renders as one quiet
+	// `key — not set [+]` line, and "+" reveals the real editor. Cleared
+	// when the selection moves (clear), like the buffers.
+	revealed map[string]bool
 
 	// the `args` "add key" row: one widget set for the pane (there is only
 	// ever one pending key) plus its button and the per-key delete buttons.
@@ -96,6 +104,38 @@ type inspectorState struct {
 	captureSeen bool // the buffer has been laid out at least once
 	captureLive bool // text the operator typed that has not been committed
 	captureOK   bool // the buffer holds a committed/seeded width
+
+	// per-wire widgets the redesigned rows need: the + of a not-set line
+	// and the checkbox of a bool field (keyed like argDelBtns, owned here).
+	revealBtns map[string]*widget.Clickable
+	boolBoxes  map[string]*widget.Bool
+}
+
+// revealBtn is the + of one not-set line (one widget per wire, never a
+// per-frame construction).
+func (s *inspectorState) revealBtn(wire string) *widget.Clickable {
+	if s.revealBtns == nil {
+		s.revealBtns = map[string]*widget.Clickable{}
+	}
+	b := s.revealBtns[wire]
+	if b == nil {
+		b = new(widget.Clickable)
+		s.revealBtns[wire] = b
+	}
+	return b
+}
+
+// boolBox is the checkbox of one bool field.
+func (s *inspectorState) boolBox(wire string) *widget.Bool {
+	if s.boolBoxes == nil {
+		s.boolBoxes = map[string]*widget.Bool{}
+	}
+	b := s.boolBoxes[wire]
+	if b == nil {
+		b = new(widget.Bool)
+		s.boolBoxes[wire] = b
+	}
+	return b
 }
 
 func (s *inspectorState) init() {
@@ -131,6 +171,7 @@ func (s *inspectorState) clear() {
 	s.built = false
 	s.rows = nil
 	s.order = nil
+	s.revealed = map[string]bool{}
 	s.by = map[string]*fieldEditor{}
 	s.tags = nil
 	s.rowSig = ""
@@ -821,184 +862,389 @@ func (u *UI) commitCaptureWidth() {
 // the pane
 // ---------------------------------------------------------------------------
 
-// inspectorPane draws §7's right column: the script-meta header above the form
-// (step 20), then the generated rows, then the scale card for an
-// image-bearing step. All of it scrolls through u.inspectorList — a List built
-// per frame would reset the position under the operator's scroll.
+// inspectorPane draws the right-hand card: the SCRIPT meta block, the
+// generated form GROUPED INTO SECTIONS (Identity · Step · Target · Control ·
+// Advanced · Keys — fields.go's sectionOf owns the mapping, this renders the
+// fixed order), and the scale card for an image-bearing step. All of it
+// scrolls through u.inspectorList — a List built per frame would reset the
+// position under the operator's scroll.
 func (u *UI) inspectorPane(gtx layout.Context) layout.Dimensions {
 	u.syncInspectors()
 	pal := u.pal
 	s := &u.inspUI
-	n := len(s.rows)
+	// regroup the model rows into section-ordered render lines. The MODEL
+	// (s.order, s.rows) stays in catalog order — the caret rule and the
+	// editor tests depend on that; only the draw order is grouped.
+	lines := sectionLines(s.rows)
+	n := len(lines)
 	if u.scaleCardApplies() {
 		n++
 	}
 	if n == 0 {
 		n = 1 // the "nothing selected" line still goes through the List
 	}
-	return layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Bg, clip.Rect{Max: size}.Op())
-			edge := size
-			edge.X = gtx.Dp(Space.XXS)
-			paint.FillShape(gtx.Ops, pal.Recessed, clip.Rect{Max: edge}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(Space.SM).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				head := material.Body2(u.th, "INSPECTOR")
-				head.Color = pal.Fg
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(head.Layout),
-					layout.Rigid(layout.Spacer{Height: Space.XXS}.Layout),
-					// script-level context for the same column (step 20)
-					layout.Rigid(u.metaPane),
-					layout.Rigid(layout.Spacer{Height: Space.XXS}.Layout),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.Y = 0
-						return u.inspectorList.Layout(gtx, n, func(gtx layout.Context, i int) layout.Dimensions {
-							gtx.Constraints.Min.Y = 0
-							switch {
-							case len(s.rows) == 0:
-								return u.inspLine(gtx, pal.Faded(0.35),
-									"nothing selected — pick a row in the sequence.")
-							case i < len(s.rows):
-								return u.fieldRow(gtx, s.rows[i])
-							default:
-								return u.scaleCard(gtx, u.sel)
+	// the script block and the step form share ONE scroll region: the meta
+	// pane is tall, and a Rigid head above the list pushed the fields the
+	// operator came for below the fold (measured on a screenshot).
+	meta := u.metaLines()
+	// the STEP form leads and the script block follows it in the list: the
+	// fields the operator edits are the reason the pane is open, and the
+	// script block is reference (measured: meta-first pushed the form under
+	// the fold, which is exactly the "wall of text" complaint sideways).
+	total := n + len(meta)
+	if u.doc == nil {
+		total = 1 // the "no document" line
+	}
+	if !u.sel.Equal(s.scrolledFor) {
+		// a new selection scrolls the column back to its head
+		s.scrolledFor = u.sel
+		u.inspectorList.Position = layout.Position{}
+	}
+	return u.paneCard(func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(u.sectionHeader("INSPECTOR", nil)),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return u.overlayList(gtx, &u.inspectorList, &u.inspScroll, total, func(gtx layout.Context, i int) layout.Dimensions {
+					gtx.Constraints.Min.Y = 0
+					if u.doc != nil && i < n {
+						switch {
+						case len(s.rows) == 0:
+							return u.inspLine(gtx, pal.Muted,
+								"nothing selected \u2014 pick a row in the sequence.")
+						case i < len(lines):
+							ln := lines[i]
+							if ln.header != "" {
+								return u.sectionHeader(ln.header, nil)(gtx)
 							}
-						})
-					}),
-				)
-			})
-		}),
-	)
+							return u.fieldRow(gtx, *ln.row)
+						default:
+							return u.scaleCard(gtx, u.sel)
+						}
+					}
+					if u.doc == nil {
+						return u.inspLine(gtx, pal.Muted, "no document open.")
+					}
+					j := i - n
+					if j >= 0 && j < len(meta) {
+						ml := meta[j]
+						if ml.header != "" {
+							return u.sectionHeader(ml.header, nil)(gtx)
+						}
+						return u.metaRow(gtx, ml.wire)
+					}
+					return layout.Dimensions{}
+				})
+			}),
+		)
+	})(gtx)
+}
+
+// metaLine is one scroll-list line of the script block: a section header or
+// a wire to render through metaRow.
+type metaLine struct {
+	header string
+	wire   string
+}
+
+// metaLines is the script-level block as list lines: SCRIPT · WINDOW ·
+// TARGET, section header when the section changes, one line per wire.
+func (u *UI) metaLines() []metaLine {
+	u.syncMeta()
+	st := &u.metaUI
+	if u.doc == nil || !st.built {
+		return nil
+	}
+	var out []metaLine
+	lastSec := ""
+	for _, wire := range st.order {
+		if st.by[wire] == nil {
+			continue
+		}
+		sec := metaSectionOf(wire)
+		if sec != lastSec {
+			lastSec = sec
+			out = append(out, metaLine{header: sec})
+		}
+		out = append(out, metaLine{wire: wire})
+	}
+	return out
+}
+
+// formLine is one inspector List child: a section header or a field row.
+type formLine struct {
+	header string
+	row    *formRow
+}
+
+// sectionLines regroups the model rows (catalog order) into the fixed
+// section order, required fields first inside each section. Rows keep their
+// relative order within a section (stability is the promise: the operator
+// learns one order and it never moves between edits).
+func sectionLines(rows []formRow) []formLine {
+	var out []formLine
+	for _, sec := range sectionOrder {
+		var inSec []*formRow
+		for i := range rows {
+			if rows[i].Section == sec {
+				inSec = append(inSec, &rows[i])
+			}
+		}
+		if len(inSec) == 0 {
+			continue
+		}
+		// stable required-first within the section
+		sorted := make([]*formRow, 0, len(inSec))
+		for _, r := range inSec {
+			if r.Spec.Required {
+				sorted = append(sorted, r)
+			}
+		}
+		for _, r := range inSec {
+			if !r.Spec.Required {
+				sorted = append(sorted, r)
+			}
+		}
+		// the action header row leads Identity without its own title
+		first := 0
+		if sec == secIdentity && len(sorted) > 0 && sorted[0].Wire == "action" {
+			out = append(out, formLine{row: sorted[0]})
+			sorted = sorted[1:]
+			first = 1
+			_ = first
+		}
+		if len(sorted) > 0 || sec != secIdentity {
+			out = append(out, formLine{header: sec})
+		}
+		for _, r := range sorted {
+			out = append(out, formLine{row: r})
+		}
+	}
+	return out
 }
 
 func (u *UI) inspLine(gtx layout.Context, ink color.NRGBA, text string) layout.Dimensions {
-	l := material.Body2(u.th, text)
-	l.Color = ink
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx, l.Layout)
+	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+		u.lblMeta(text, ink).Layout)
 }
 
-// fieldRow draws one row: the field name, the catalog's Description as the
-// subtitle (this is the documentation the operator reads HERE instead of in the
-// .md — plan §5-D6), the widget, and the verdict of the last validation.
+// fieldRow is the redesigned row: the KEY above its box (Mono/MetaUI, with
+// the unknown/ignored chips beside it), the Field box itself, and ONE help
+// line below in MetaUI, truncated with the full catalog text in a tooltip
+// (the boilerplate that used to repeat ten times now costs one short line
+// per field). A field the step does not set renders as `key \u2014 not set` with
+// a + that reveals the editor, so the wall of absents collapses to a line.
 func (u *UI) fieldRow(gtx layout.Context, row formRow) layout.Dimensions {
 	pal := u.pal
 	fe := u.inspUI.by[row.Wire]
 
-	head := func(gtx layout.Context) layout.Dimensions {
-		name := material.Body2(u.th, row.Label)
-		name.Color = pal.Fg
-		cells := []layout.FlexChild{layout.Rigid(name.Layout)}
-		chip := func(text string, ink color.NRGBA) {
-			cells = append(cells, layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.chip(gtx, text, ink, Tint(ink, 40))
-				}))
-		}
-		switch {
-		case row.Unknown:
-			chip("unknown key", pal.Error)
-		case row.Ignored:
-			chip("ignored", pal.Warn)
-		}
-		if row.Merged {
-			chip("from << merge", pal.Faded(0.35))
-		}
-		if row.Kind == autodsl.KindEnum && fe != nil && fe.err == "" {
-			// the box itself shows which entry is chosen; no extra mark
+	if row.NoEdit || row.Merged {
+		// structural heading: the key, its note, no widget
+		head := layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}
+		cells := []layout.FlexChild{layout.Rigid(u.lblKey(row.Label, pal.Muted).Layout)}
+		cells = append(cells, fieldChips(u, row, fe)...)
+		return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+			func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return head.Layout(gtx, cells...)
+					}),
+					layout.Rigid(u.lblMeta(structuralNote(u, row), pal.Muted).Layout),
+				)
+			})
+	}
+	if !row.Present && !u.inspUI.revealed[row.Wire] {
+		return u.notSetRow(gtx, row)
+	}
+
+	labelRow := func(gtx layout.Context) layout.Dimensions {
+		cells := []layout.FlexChild{layout.Rigid(u.lblKey(row.Label, pal.Muted).Layout)}
+		cells = append(cells, fieldChips(u, row, fe)...)
+		if row.Parent == "args" {
+			// Empty text deletes too, but a click must be enough to drop a
+			// key the operator never meant to type.
+			btn := u.inspUI.delBtn(row.Wire)
+			wire := row.Wire
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(u.ghostButton(btn, "", "\u2715", "Delete this argument", true, func() { u.deleteArgKey(wire) })))
 		}
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
 	}
 
-	subs := []string{}
-	if row.Spec.Description != "" {
-		subs = append(subs, row.Spec.Description)
-	}
-	if row.Note != "" {
-		subs = append(subs, row.Note)
-	}
-	if row.Kind == autodsl.KindStepList {
-		subs = subs[:1]
-		subs = append(subs, "edited in the sequence pane — "+u.branchText(row.Wire))
-	}
-
-	body := layout.Rigid(func(layout.Context) layout.Dimensions { return layout.Dimensions{} })
+	focused := fe != nil && (gtx.Focused(fe.tag) || (fe.sel != nil && fe.sel.IsOpen()))
+	var body layout.Widget
 	switch {
-	case row.NoEdit || row.Merged:
-		// no widget: a heading, a structural parent, or a read-only merged key
+	case fe == nil:
+		body = func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{} }
 	case row.Kind == autodsl.KindEnum:
-		body = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: Space.XXS}.Layout(gtx, fe.sel.LayoutFunc(u.selStyle()))
-		})
-	default:
-		body = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			hint := ""
-			if row.Spec.Default != "" {
-				hint = "default: " + row.Spec.Default
+		// the combo box wears the fieldBox chrome like every other editor:
+		// its own edge is Invisible (theme.go selectStyle) so the row shows
+		// ONE border, not two, and it sits centred in the FieldHeight box.
+		body = centeredV(fe.sel.LayoutFunc(u.selStyle()))
+	case row.Kind == autodsl.KindBool:
+		b := u.inspUI.boolBox(row.Wire)
+		b.Value = fe.ed.Text() == "true" || fe.ed.Text() == "" && row.Present
+		body = func(gtx layout.Context) layout.Dimensions {
+			changed := b.Update(gtx)
+			d := material.CheckBox(u.th, b, "").Layout(gtx)
+			if changed {
+				u.commitBoolField(row.Wire, b.Value)
 			}
-			ed := material.Editor(u.th, fe.ed, hint)
-			ed.TextSize = TextSize
-			ed.Color = pal.Fg
-			ed.HintColor = pal.Faded(0.35)
-			ed.SelectionColor = pal.Selected()
-			return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx, ed.Layout)
-		})
-		if row.Parent == "args" {
-			// Empty text deletes too, but a click must be enough to drop a key
-			// the operator never meant to type.
-			btn := u.inspUI.delBtn(row.Wire)
-			wire := row.Wire
-			body = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				clicked := pendingClick(btn, gtx) // before the Layout: pendingClick
-				d := layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					body,
-					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-					layout.Rigid(material.Button(u.th, btn, "✕").Layout),
-				)
-				if clicked {
-					u.deleteArgKey(wire)
-				}
-				return d
-			})
+			return d
 		}
+	default:
+		ed := material.Editor(u.th, fe.ed, fieldHint(row))
+		ed.TextSize = SizeBody
+		ed.Color = pal.Fg
+		ed.HintColor = pal.Muted
+		ed.SelectionColor = pal.Selected()
+		body = ed.Layout
 	}
 
-	verdict := layout.Rigid(func(layout.Context) layout.Dimensions { return layout.Dimensions{} })
-	if fe != nil && fe.err != "" {
+	// the field box is a WIDGET laid out by the flex below: calling it here
+	// would paint it at the row origin — behind the label — and leave the
+	// flex reserving space for a drawing that already happened (this was the
+	// overlapping-rows bug; the same trap applies to every paint+size pair).
+	box := u.fieldBoxW(true, "", body, firstLine(row.Spec.Description, row.Note), row.Spec.Description,
+		focused)
+	cells := []layout.FlexChild{
+		layout.Rigid(labelRow),
+		layout.Rigid(box),
+	}
+	if fe != nil && fe.err != "" { // the verdict of the last keystroke
 		ink := pal.Error
 		if fe.errSev == autodsl.SeverityWarning {
 			ink = pal.Warn
 		}
 		msg := fe.err
-		verdict = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return u.inspLine(gtx, ink, msg)
-		})
+		cells = append(cells, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return u.lblMeta(msg, ink).Layout(gtx)
+		}))
 	}
-
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XS}.Layout(gtx,
+	cells = append(cells, u.argAddRow2(row))
+	return layout.Inset{Top: Space.XS + 2, Bottom: Space.XS}.Layout(gtx,
 		func(gtx layout.Context) layout.Dimensions {
-			cols := []layout.FlexChild{
-				layout.Rigid(head),
-				body,
-			}
-			for _, sub := range subs {
-				s := sub
-				cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.inspLine(gtx, pal.Faded(0.45), s)
-				}))
-			}
-			cols = append(cols, verdict, u.argAddRow(row))
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cols...)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cells...)
 		})
 }
 
-// argAddRow is the trailing "add key" row of the args block: two editors and
-// one button, owned by the pane state (not one set per row).
-func (u *UI) argAddRow(row formRow) layout.FlexChild {
+// fieldChips are the state badges a field row can carry: unknown key,
+// ignored, merged. Severity-tinted pills, not raw coloured text.
+func fieldChips(u *UI, row formRow, fe *fieldEditor) []layout.FlexChild {
+	pal := u.pal
+	var cells []layout.FlexChild
+	add := func(text string, ink color.NRGBA) {
+		cells = append(cells,
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return u.chip(gtx, text, ink, pal.ChipWash(ink))
+			}))
+	}
+	switch {
+	case row.Unknown:
+		add("unknown key", pal.Error)
+	case row.Ignored:
+		add("ignored", pal.Warn)
+	}
+	if row.Merged {
+		add("from << merge", pal.Muted)
+	}
+	return cells
+}
+
+// fieldHint is the placeholder: the catalog's default, or the honest hint
+// for an interpolated-only field the operator cannot set from here.
+func fieldHint(row formRow) string {
+	if row.Spec.Default != "" {
+		return "default: " + row.Spec.Default
+	}
+	return "absent"
+}
+
+// structuralNote is the one-line sentence under a heading row (step-list
+// branch counts, the window selector's "edited as the lines below").
+func structuralNote(u *UI, row formRow) string {
+	if row.Kind == autodsl.KindStepList {
+		return u.branchText(row.Wire)
+	}
+	if row.Note != "" {
+		return row.Note
+	}
+	return row.Spec.Description
+}
+
+func firstLine(parts ...string) string {
+	for _, p := range parts {
+		if p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// notSetRow is the collapsed absent field: `key — not set` in MetaUI with a
+// + that reveals the editor (the value stays absent until the operator
+// commits text — the + writes nothing).
+func (u *UI) notSetRow(gtx layout.Context, row formRow) layout.Dimensions {
+	pal := u.pal
+	wire := row.Wire
+	btn := u.inspUI.revealBtn(wire)
+	clicked := pendingClick(btn, gtx)
+	d := layout.Inset{Top: 2, Bottom: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(u.lblKey(wire, pal.Muted).Layout),
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.lblMeta("\u2014 not set", pal.Muted).Layout),
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.ghostButton(btn, "", "+", "Add "+wire+" to this step", true, nil)),
+		)
+	})
+	if clicked {
+		u.revealField(wire)
+	}
+	return d
+}
+
+// revealField shows the editor of one absent field. It rebuilds the model
+// rows so the field is editable, WITHOUT writing a byte (the document is
+// untouched until a commit).
+func (u *UI) revealField(wire string) {
+	if u.inspUI.revealed == nil {
+		u.inspUI.revealed = map[string]bool{}
+	}
+	u.inspUI.revealed[wire] = true
+}
+
+// commitBoolField is the checkbox face of commitField: the same gate (the
+// kernel parses "true"/"false"), the same one undoable op.
+func (u *UI) commitBoolField(wire string, on bool) {
+	if u.doc == nil || u.sel.IsZero() {
+		return
+	}
+	fe := u.inspUI.by[wire]
+	old := u.doc.FieldNode(u.sel, wire)
+	text := "false"
+	if on {
+		text = "true"
+	}
+	node, err := u.doc.ParseField(u.sel, fe.row.ParseWire, text)
+	if err != nil {
+		fe.err, fe.errSev = strings.TrimPrefix(err.Error(), "project: "), autodsl.SeverityError
+		return
+	}
+	if sameScalar(old, node) {
+		return
+	}
+	if u.do(project.NewSetFieldOp(u.sel, wire, old, node)) == nil {
+		fe.seed = text
+		fe.ed.SetText(text)
+	}
+}
+
+// argAddRow2 is the trailing "add key" row of the args block: two editors
+// and one button, owned by the pane state (not one set per row).
+func (u *UI) argAddRow2(row formRow) layout.FlexChild {
 	if row.Parent != "args" || u.doc == nil {
 		return layout.Rigid(func(layout.Context) layout.Dimensions { return layout.Dimensions{} })
 	}
@@ -1010,18 +1256,22 @@ func (u *UI) argAddRow(row formRow) layout.FlexChild {
 	return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 		k := material.Editor(u.th, s.argKeyEd, "new argument name")
 		v := material.Editor(u.th, s.argValEd, "value")
-		k.TextSize, v.TextSize = TextSize, TextSize
-		k.HintColor, v.HintColor = u.pal.Faded(0.35), u.pal.Faded(0.35)
+		k.TextSize, v.TextSize = SizeBody, SizeBody
+		k.HintColor, v.HintColor = u.pal.Muted, u.pal.Muted
 		k.Color, v.Color = u.pal.Fg, u.pal.Fg
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Flexed(1, k.Layout),
+			layout.Flexed(1, u.fieldBoxW(true, "", k.Layout, "", "", gtx.Focused(s.argKeyEd))),
 			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-			layout.Flexed(1, v.Layout),
+			layout.Flexed(1, u.fieldBoxW(true, "", v.Layout, "", "", gtx.Focused(s.argValEd))),
 			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-			layout.Rigid(material.Button(u.th, &s.argAddBtn, "add").Layout),
+			layout.Rigid(u.ghostButton(&s.argAddBtn, "add", "", "Add this argument", true, u.addArgKey2)),
 		)
 	})
 }
+
+// addArgKey2 is the button half of the args add row (updateArgsAdd drains the
+// same path from the update pass; the button gives the pointer the same door).
+func (u *UI) addArgKey2() { u.addArgKey() }
 
 // branchText is the KindStepList sentence: "N steps", "empty" or "absent".
 // BranchState is not exposed through Document, so the three states are read off

@@ -7,9 +7,8 @@ import (
 	"strings"
 
 	"autodsl"
+	"gioui.org/font"
 	"gioui.org/layout"
-	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -45,6 +44,18 @@ type sequenceState struct {
 	// row the user just clicked to the top of the viewport is a jump cut.
 	lastSel    autodsl.Ref
 	selFromPtr bool
+
+	// measure-first bookkeeping of the LAST laid-out row (sequence.go's
+	// seqRow): the width the description cell was given, the width the
+	// truncated description actually measures, and the digest's natural
+	// width and the room it was laid out into. TestLongDescriptionNeverColli‐
+	// desWithDigest asserts the two rects cannot intersect from THESE — the
+	// same measure-then-paint arithmetic the row performs, exposed instead of
+	// re-derived in the test.
+	descAvail int
+	descW     int
+	digestW   int
+	digestMax int
 }
 
 func (s *sequenceState) init() {
@@ -377,9 +388,12 @@ func (u *UI) deleteConfirmDialog(gtx layout.Context) layout.Dimensions {
 // the pane
 // ---------------------------------------------------------------------------
 
-// sequencePane draws §7's centre column: title, the Rows() list, and the
-// footer strip. Scrolling: selecting through a NON-pointer path (Alt↑/↓,
-// palette insert, problems click) brings the row into view.
+// sequencePane draws the centre card: a SectionTitle header and the Rows()
+// list. The §7 footer strip is GONE as a permanent fixture: its ▲▼⎘✕+after
+// commands now ride the SELECTED row as ghost icon-buttons, so the controls
+// sit on the data they act on and the footer stops reading as part of the
+// list. Scrolling: selecting through a NON-pointer path (Alt↑/↓, palette
+// insert, problems click) brings the row into view.
 //
 // v0.10.1's layout.List has NO ScrollTo (that is widget.List, which measures
 // child extents); layout/list.go:41-45 documents the honest mechanism —
@@ -415,8 +429,6 @@ func (u *UI) sequencePane(gtx layout.Context) layout.Dimensions {
 		s.selFromPtr = false
 	}
 
-	// list lines: the rows, or the empty affordance (laid out THROUGH the
-	// list so the List's Position.Length is real from the first frame).
 	type lineKind int
 	const (
 		lineRow lineKind = iota
@@ -446,83 +458,139 @@ func (u *UI) sequencePane(gtx layout.Context) layout.Dimensions {
 		}
 	}
 
-	pal := u.pal
-	dims := layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Bg, clip.Rect{Max: size}.Op())
-			edge := image.Point{X: gtx.Dp(Space.XXS), Y: size.Y}
-			paint.FillShape(gtx.Ops, pal.Recessed, clip.Rect{Max: edge}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(Space.SM).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				head := material.Body2(u.th, "SEQUENCE")
-				head.Color = pal.Fg
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(head.Layout),
-					layout.Rigid(layout.Spacer{Height: Space.XS}.Layout),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.Y = 0
-						return u.seqList.Layout(gtx, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
-							gtx.Constraints.Min.Y = 0
-							l := lines[i]
-							switch l.kind {
-							case lineNoDoc:
-								return u.seqLine(gtx, pal.Faded(0.35),
-									"no script open — open a script (--file) or press Ctrl+N.")
-							case lineEmpty:
-								return u.seqLine(gtx, pal.Warn,
-									"no steps — pick one from the palette.")
-							default:
-								return u.seqRow(gtx, l.idx, l.row, labels, rows)
-							}
-						})
-					}),
-					layout.Rigid(layout.Spacer{Height: Space.XS}.Layout),
-					layout.Rigid(u.seqFooter),
-				)
-			})
-		}),
-	)
+	dims := u.paneCard(func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(u.sectionHeader("SEQUENCE", nil)),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return u.overlayList(gtx, &u.seqList, &u.seqScroll, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
+					gtx.Constraints.Min.Y = 0
+					l := lines[i]
+					switch l.kind {
+					case lineNoDoc:
+						return u.seqLine(gtx, u.pal.Muted,
+							"no script open — open a script (--file) or press Ctrl+N.")
+					case lineEmpty:
+						return u.seqLine(gtx, u.pal.Warn,
+							"no steps — pick one from the palette.")
+					default:
+						return u.seqRow(gtx, l.idx, l.row, labels, rows)
+					}
+				})
+			}),
+		)
+	})(gtx)
 	s.prune(selIdx)
 	return dims
 }
 
 func (u *UI) seqLine(gtx layout.Context, ink color.NRGBA, text string) layout.Dimensions {
-	l := material.Body2(u.th, text)
-	l.Color = ink
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx, l.Layout)
+	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+		u.lblMeta(text, ink).Layout)
 }
 
-// seqRow draws one row: #n, the enabled checkbox (or the F7 read-only
-// reason), action, label, one-line summary, the severity chip, the goto
-// arrow. The whole row is the selection button.
+// seqSummaryKeys are the fields a row's right-aligned mono summary shows, in
+// priority order: the two that answer "what will this step DO" first.
+var seqSummaryKeys = []string{
+	"image", "text", "message", "duration", "command", "name",
+	"scale_ref", "region", "window.title", "target",
+}
+
+// rowKeySummary is the row's right-hand mono digest, e.g.
+// `scale_ref=682 · region=TL`. Values are shortened to 18 runes; absent keys
+// are skipped. Two keys is the cap: the summary informs, it never competes
+// with the name.
+func (u *UI) rowKeySummary(r project.Row) string {
+	if u.doc == nil {
+		return ""
+	}
+	var parts []string
+	for _, k := range seqSummaryKeys {
+		n := u.doc.FieldNode(r.Ref, k)
+		if n == nil || n.Kind != yaml.ScalarNode || n.Value == "" {
+			continue
+		}
+		v := n.Value
+		if len([]rune(v)) > 18 {
+			v = string([]rune(v)[:17]) + "…"
+		}
+		parts = append(parts, k+"="+v)
+		if len(parts) == 2 {
+			break
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// seqDescMin is the narrowest remainder that still gets a description: below
+// it the digest alone stands (the digest answers "what will this step DO",
+// the description is the sentence the tooltip already carries).
+const seqDescMin unit.Dp = 80
+
+// seqDesc lays the step's summary into the width the row has left, with a
+// REAL ellipsis measured against this very shaper (truncateWidth, the one
+// chrome_test pins) — never the shaper's own truncator, which is what let
+// the tail of a long description run into the right-aligned digest. With
+// tip set, the full sentence hangs on this widget; seqRow sets it only when
+// there is no digest to hang it on instead.
+func (u *UI) seqDesc(gtx layout.Context, row project.Row, tip bool) layout.Dimensions {
+	pal := u.pal
+	avail := gtx.Constraints.Max.X
+	if avail < gtx.Dp(seqDescMin) || row.Summary == "" {
+		return layout.Dimensions{}
+	}
+	text := truncateWidth(row.Summary, avail, func(s string) int {
+		return u.measureText(gtx, font.Font{}, SizeMeta, s)
+	})
+	if text == "" {
+		return layout.Dimensions{}
+	}
+	draw := u.lblMeta(text, pal.Muted).Layout
+	if tip {
+		draw = u.tip("seq:"+row.Ref.String(), row.Summary, draw)
+	}
+	return draw(gtx)
+}
+
+// seqRow is the redesigned row: an indent guide for containers, `#N` in Mono,
+// the checkbox, the action in semibold, the label as a chip, the description
+// clipped with a real ellipsis (tooltip for the rest), a right-aligned mono
+// summary of the step's key fields, and — on the SELECTED row only — the
+// ghost row-actions. Selection is the accent-tinted background PLUS a 3px
+// left bar; hover is a wash. All of it paints through paintBehind, because
+// inside a list the min constraints are zero and a Stack-Expanded background
+// would paint nothing (the exact bug the redesign measured).
 func (u *UI) seqRow(gtx layout.Context, i int, row project.Row, labels map[string][]autodsl.Ref, rows []project.Row) layout.Dimensions {
 	pal := u.pal
 	key := row.Ref.String()
 	click := u.seqUI.click(key)
 	selected := u.sel.Equal(row.Ref)
 
+	wash := Transparent
+	switch {
+	case selected:
+		wash = pal.Selected()
+	case click.Hovered():
+		wash = pal.Hover()
+	}
+
 	content := func(gtx layout.Context) layout.Dimensions {
 		depth := row.Depth - 1
 		if depth < 0 {
 			depth = 0
 		}
-		num := material.Body2(u.th, fmt.Sprintf("#%d", i+1))
-		num.Color = pal.Faded(0.5)
-		pad := layout.Spacer{Width: Space.LG * unit.Dp(depth)}
+		indent := gtx.Dp(Space.MD) + depth*gtx.Dp(Space.LG)
 		cells := []layout.FlexChild{
-			layout.Rigid(pad.Layout),
-			layout.Rigid(num.Layout),
-			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				// the gutter: #N in Mono/MetaUI, fixed-width so rows align
+				return layout.Inset{Right: Space.XS}.Layout(gtx,
+					u.lblMono(fmt.Sprintf("#%d", i+1), SizeMeta, pal.Muted).Layout)
+			}),
 		}
 		if row.ReadOnly != "" {
 			// F7: the reason, and NO checkbox/buttons — editing an alias
 			// would edit every user of the anchor.
-			why := material.Body2(u.th, row.ReadOnly)
-			why.Color = pal.Error
-			cells = append(cells, layout.Rigid(why.Layout))
+			cells = append(cells, layout.Rigid(u.lblMeta(row.ReadOnly, pal.Error).Layout))
 		} else {
 			b := u.seqUI.check(key)
 			b.Value = row.Enabled
@@ -533,84 +601,126 @@ func (u *UI) seqRow(gtx layout.Context, i int, row project.Row, labels map[strin
 				u.do(project.NewToggleEnabledOp(row.Ref, b.Value))
 			}
 		}
-		cells = append(cells, layout.Rigid(layout.Spacer{Width: Space.SM}.Layout))
-		name := material.Body2(u.th, row.Action)
-		name.Color = pal.Fg
+		nameInk := pal.Fg
 		if !row.Enabled {
-			name.Color = pal.Faded(0.45)
+			nameInk = pal.Dim(pal.Fg, 0.55)
 		}
-		cells = append(cells, layout.Rigid(name.Layout))
+		cells = append(cells,
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.lblH1(row.Action, nameInk).Layout))
+		if row.Label != "" {
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return u.chip(gtx, row.Label, pal.Muted, Tint(pal.Fg, 14))
+				}))
+		}
 		if !row.Enabled {
 			cells = append(cells,
 				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.chip(gtx, "disabled", pal.Faded(0.35), pal.Recessed)
+					return u.chip(gtx, "disabled", pal.Muted, pal.ChipWash(pal.Muted))
 				}))
 		}
-		lbl := "—"
-		lblInk := pal.Faded(0.5)
-		if row.Label != "" {
-			lbl = row.Label
-			lblInk = pal.Fg
-		}
-		cells = append(cells,
-			layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				l := material.Body2(u.th, lbl)
-				l.Color = lblInk
-				return l.Layout(gtx)
-			}))
 		if u.doc != nil {
 			if arrow := u.gotoArrow(u.doc.Script(), row.Ref, labels, rows); arrow != "" {
 				cells = append(cells,
-					layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						a := material.Body2(u.th, arrow)
-						if strings.Contains(arrow, "missing") {
-							a.Color = pal.Error
-						} else {
-							a.Color = pal.Accent
-						}
-						return a.Layout(gtx)
-					}))
+					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+					layout.Rigid(u.lblMono(arrow, SizeMeta, pal.Accent).Layout))
 			}
 		}
+		// the digest is measured FIRST (its natural width in its own font) so
+		// the description below can be truncated into what is actually left;
+		// Flex lays Rigid children out before Flexed ones, and the label is
+		// laid out at its natural width by that pass.
+		sum := u.rowKeySummary(row)
 		switch row.Worst {
 		case autodsl.SeverityError:
 			cells = append(cells,
-				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
-				layout.Rigid(u.severityChip(key, "✕", pal.Error, row)))
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(u.severityChip(key, "error", pal.Error, row)))
 		case autodsl.SeverityWarning:
 			cells = append(cells,
-				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
-				layout.Rigid(u.severityChip(key, "⚠", pal.Warn, row)))
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(u.severityChip(key, "warn", pal.Warn, row)))
 		}
-		sum := material.Body2(u.th, row.Summary)
-		sum.Color = pal.Faded(0.35)
-		sum.MaxLines = 1
-		cells = append(cells,
-			layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				gtx.Constraints.Min.X = 0
-				return sum.Layout(gtx)
-			}))
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
+		// the description: laid into the space that is left AFTER the digest
+		// has been measured and reserved (seqDesc, measure-first). When there is
+		// no digest to make room for, the description carries the tooltip itself.
+		if row.Summary != "" {
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = 0
+					u.seqUI.descAvail = gtx.Constraints.Max.X
+					d := u.seqDesc(gtx, row, sum == "")
+					u.seqUI.descW = d.Size.X
+					// the cell reports its FULL allocation even when the text is
+					// shorter (word-boundary breaks): that is what pins the digest
+					// to one x and makes the right column read as a column
+					if d.Size.X < gtx.Constraints.Max.X {
+						d.Size.X = gtx.Constraints.Max.X
+					}
+					return d
+				}))
+		} else {
+			u.seqUI.descAvail, u.seqUI.descW = 0, 0
+			cells = append(cells, layout.Flexed(1, flexedSpace))
+		}
+		// the right-hand mono digest of the step's own key fields. Its natural
+		// width is measured before the row is laid out (Flex lays its Rigid
+		// children first, so the description's Flexed cell never sees the space
+		// the digest needs — the collision this fixes), and it carries the full
+		// summary in a tooltip: when the description was dropped (or was cut
+		// short), this is where the rest of the sentence lives.
+		if sum != "" {
+			digest := func(gtx layout.Context) layout.Dimensions {
+				u.seqUI.digestMax = gtx.Constraints.Max.X
+				d := u.lblMono(sum, SizeMeta, pal.Muted).Layout(gtx)
+				u.seqUI.digestW = d.Size.X
+				return d
+			}
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Rigid(u.tip("seq:"+key, row.Summary, digest)))
+		}
+		// the row-actions: the §7 commands, ONLY on the selected row, as
+		// ghost icon buttons
+		if selected && row.ReadOnly == "" {
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
+				layout.Rigid(u.rowActions(row)),
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout))
+		}
+		return layout.Stack{}.Layout(gtx,
+			// the indent guide sits in the gutter column
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				for d := 0; d < depth; d++ {
+					x := gtx.Dp(Space.MD) + d*gtx.Dp(Space.LG) + gtx.Dp(1)
+					paintRect(gtx, image.Rect(x, 0, x+gtx.Dp(1), gtx.Constraints.Max.Y), pal.PaneLine)
+				}
+				return layout.Dimensions{}
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: pxDp(gtx, indent-gtx.Dp(Space.MD))}.Layout(gtx,
+					func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
+					})
+			}),
+		)
 	}
 
 	clicked := pendingClick(click, gtx) // before the Layout: see pendingClick
-	dims := layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if !selected {
-				return layout.Dimensions{}
-			}
-			size := image.Point{X: gtx.Constraints.Max.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Selected(), clip.Rect{Max: size}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return click.Layout(gtx, content)
-		}),
-	)
+	bar := gtx.Dp(BarWidth)
+	dims := paintBehind(gtx, 0, wash, func(gtx layout.Context) layout.Dimensions {
+		inner := click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: Space.XS + 2, Bottom: Space.XS + 2}.Layout(gtx, content)
+		})
+		if selected {
+			paintRect(gtx, image.Rect(0, 0, bar, inner.Size.Y), pal.Accent)
+		}
+		return inner
+	})
 	if clicked {
 		u.selectRef(row.Ref)
 		u.seqUI.selFromPtr = true
@@ -618,17 +728,33 @@ func (u *UI) seqRow(gtx layout.Context, i int, row project.Row, labels map[strin
 	return dims
 }
 
-// severityChip is the row's ✕/⚠ badge: clicking it jumps the PROBLEMS dock
-// to the first finding of this row (step 20's jumpToProblems — the dock
-// highlights the row, the source pane follows the line). With no finding to
-// jump to (the chip can outlive the diagnostic by a frame) the honest
-// fallback stands: select the row and print the kernel's first message.
+// rowActions are the selected row's ghost commands: ▲ ▼ ⎘ ✕ and "+ after",
+// the same operations the keyboard has (Alt↑/↓, Delete) as icons. They are
+// the frame-owned widgets (one per button), rendered only on this row.
+func (u *UI) rowActions(row project.Row) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(u.ghostButton(&u.seqUI.upBtn, "", "▲", "Move up — Alt+↑", true, func() { u.moveSel(-1) })),
+			layout.Rigid(u.ghostButton(&u.seqUI.downBtn, "", "▼", "Move down — Alt+↓", true, func() { u.moveSel(1) })),
+			layout.Rigid(u.ghostIconButton(&u.seqUI.dupBtn, "", u.dupIcon(u.pal.Fg), "Duplicate (the copy keeps no label)", true, u.duplicateSel)),
+			layout.Rigid(u.ghostButton(&u.seqUI.delBtn, "", "✕", "Delete — Delete key", true, func() { u.requestDelete(row) })),
+			layout.Rigid(u.ghostButton(&u.seqUI.afterBtn, "after", "+", "Insert another step of this action after the selection", true,
+				func() { u.insertFromPalette(row.Action) })),
+		)
+	}
+}
+
+// severityChip is the row's badge: clicking it jumps the PROBLEMS dock to
+// the first finding of this row (jumpToProblems — the dock highlights the
+// row, the source pane follows the line). With no finding to jump to (the
+// chip can outlive the diagnostic by a frame) the honest fallback stands:
+// select the row and print the kernel's first message.
 func (u *UI) severityChip(key, text string, ink color.NRGBA, row project.Row) layout.Widget {
 	btn := u.seqUI.chip(key)
 	return func(gtx layout.Context) layout.Dimensions {
 		clicked := pendingClick(btn, gtx) // before the Layout: see pendingClick
 		d := btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return u.chip(gtx, text, ink, Tint(ink, 40))
+			return u.chip(gtx, text, ink, u.pal.ChipWash(ink))
 		})
 		if clicked {
 			u.selectRef(row.Ref)
@@ -645,41 +771,4 @@ func (u *UI) severityChip(key, text string, ink color.NRGBA, row project.Row) la
 		}
 		return d
 	}
-}
-
-// seqFooter is the §7 control strip under the list: the same commands the
-// keyboard has (Alt↑/↓, Delete) as buttons, acting on the SELECTED row, so
-// the buttons do not all live inside the scrolling rows (plan D7).
-func (u *UI) seqFooter(gtx layout.Context) layout.Dimensions {
-	none := func(gtx layout.Context) layout.Dimensions {
-		l := material.Body2(u.th, "select a row to move, duplicate or delete")
-		l.Color = u.pal.Faded(0.35)
-		return l.Layout(gtx)
-	}
-	if u.doc == nil || u.sel.IsZero() || rowIndex(u.doc.Rows(), u.sel) < 0 {
-		return none(gtx)
-	}
-	rows := u.doc.Rows()
-	row := rows[rowIndex(rows, u.sel)-1]
-	btns := []layout.FlexChild{
-		layout.Rigid(u.button(&u.seqUI.upBtn, "▲", func() { u.moveSel(-1) })),
-		layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-		layout.Rigid(u.button(&u.seqUI.downBtn, "▼", func() { u.moveSel(1) })),
-		layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-		layout.Rigid(u.button(&u.seqUI.dupBtn, "⎘", u.duplicateSel)),
-		layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-		layout.Rigid(u.button(&u.seqUI.delBtn, "✕", func() { u.requestDelete(row) })),
-		layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-		layout.Rigid(u.button(&u.seqUI.afterBtn, "+ after", func() { u.insertFromPalette(row.Action) })),
-	}
-	if row.ReadOnly != "" {
-		// F7: the strip explains itself instead of offering nothing.
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				l := material.Body2(u.th, row.ReadOnly)
-				l.Color = u.pal.Error
-				return l.Layout(gtx)
-			}))
-	}
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
 }

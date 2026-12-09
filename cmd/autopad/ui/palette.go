@@ -2,18 +2,13 @@ package ui
 
 import (
 	"fmt"
-	"image"
-	"image/color"
 	"sort"
+	"strconv"
 	"strings"
 
 	"autodsl"
-	"gioui.org/io/key"
 	"gioui.org/layout"
-	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/widget"
-	"gioui.org/widget/material"
 
 	"autopad/project"
 )
@@ -251,31 +246,14 @@ func (u *UI) insertFromPalette(name string) {
 	u.setStatus(fmt.Sprintf("inserted %q after %s", name, t.Anchor), autodsl.SeverityInfo)
 }
 
-// palettePane draws the pane: title, filter editor, then u.paletteList over
-// the group headers and rows. No layout.List is constructed here (the field
-// one, plan §7); no colour literal (theme.go owns those).
+// palettePane draws the card: a SectionTitle header, then u.paletteList over
+// the group headers and rows. The filter editor moved to the toolbar (the
+// frame drains it there); no layout.List is constructed here (the field one,
+// plan §7); no colour literal (theme.go owns those).
 func (u *UI) palettePane(gtx layout.Context) layout.Dimensions {
 	p := &u.paletteUI
 	p.init()
 	u.loadCollapsed()
-
-	// --- update pass (before layout: a keystroke filters this frame) ---
-	if _, ok := p.filterEd.Update(gtx); ok {
-		u.filter = p.filterEd.Text()
-	}
-	if u.wantFilterFocus {
-		// "/" landed here: take the caret once, then stand down (the intent
-		// is consumed per request, never sticky).
-		gtx.Execute(key.FocusCmd{Tag: p.filterEd})
-		u.wantFilterFocus = false
-	}
-	if !p.filterRegistered {
-		// The editor registers itself as its own event tag during Layout
-		// (widget/editor.go:720); gtx.Focused(p.filterEd) is the same query
-		// editorFocused performs, so the tag IS the editor pointer.
-		u.focusTags = append(u.focusTags, p.filterEd)
-		p.filterRegistered = true
-	}
 
 	all := autodsl.Catalog()
 	groups := paletteGroups(all, u.filter, u.collapsed)
@@ -306,76 +284,61 @@ func (u *UI) palettePane(gtx layout.Context) layout.Dimensions {
 		lines = append([]line{{nothing: true}}, lines...)
 	}
 
-	pal := u.pal
-	return layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Bg, clip.Rect{Max: size}.Op())
-			edge := image.Point{X: gtx.Dp(Space.XXS), Y: size.Y}
-			paint.FillShape(gtx.Ops, pal.Recessed, clip.Rect{Max: edge}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(Space.SM).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				head := material.Body2(u.th, "PALETTE")
-				head.Color = pal.Fg
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(head.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx, u.filterBox)
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.Y = 0
-						return u.paletteList.Layout(gtx, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
-							gtx.Constraints.Min.Y = 0
-							ln := lines[i]
-							switch {
-							case ln.nothing:
-								return u.paletteNoMatch(gtx)
-							case ln.action != nil:
-								return u.paletteRow(gtx, *ln.action)
-							default:
-								return u.paletteHeader(gtx, ln.group, total[ln.group.Name])
-							}
-						})
-					}),
-				)
-			})
-		}),
-	)
-}
-
-// filterBox is the search editor: hint and colours from the Palette, the
-// text is u.filter (the toolbar's read-back label reads the same field).
-func (u *UI) filterBox(gtx layout.Context) layout.Dimensions {
-	p := &u.paletteUI
-	ed := material.Editor(u.th, p.filterEd, "search actions — / to focus")
-	ed.TextSize = TextSize
-	ed.Color = u.pal.Fg
-	ed.HintColor = u.pal.Faded(0.35)
-	ed.SelectionColor = u.pal.Selected()
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS, Left: Space.XS, Right: Space.XS}.Layout(gtx, ed.Layout)
+	return u.paneCard(func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(u.sectionHeader("PALETTE", nil)),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return u.overlayList(gtx, &u.paletteList, &u.paletteScroll, len(lines), func(gtx layout.Context, i int) layout.Dimensions {
+					gtx.Constraints.Min.Y = 0
+					ln := lines[i]
+					switch {
+					case ln.nothing:
+						return u.paletteNoMatch(gtx)
+					case ln.action != nil:
+						return u.paletteRow(gtx, *ln.action)
+					default:
+						return u.paletteHeader(gtx, ln.group, total[ln.group.Name])
+					}
+				})
+			}),
+		)
+	})(gtx)
 }
 
 func (u *UI) paletteNoMatch(gtx layout.Context) layout.Dimensions {
-	l := material.Body2(u.th, fmt.Sprintf("nothing matches %q", u.filter))
-	l.Color = u.pal.Warn
-	return layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx, l.Layout)
+	return layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx,
+		u.lblMeta("nothing matches \""+u.filter+"\"", u.pal.Warn).Layout)
 }
 
-// paletteHeader is a collapsible group line: the whole line is the toggle.
+// paletteHeader is a collapsible group line in the SectionTitle style: the
+// whole line is the toggle, the match count is right-aligned.
 func (u *UI) paletteHeader(gtx layout.Context, g paletteGroup, total int) layout.Dimensions {
 	p := &u.paletteUI
 	btn := p.header(g.Name)
 	clicked := pendingClick(btn, gtx) // before the Layout: see pendingClick
-	dims := btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		mark := "▾"
-		if u.collapsed[g.Name] {
-			mark = "▸"
-		}
-		txt := material.Body2(u.th, mark+" "+paletteHeaderLine(g, u.filter, total))
-		txt.Color = u.pal.Faded(0.35)
-		return layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx, txt.Layout)
+	ink := u.pal.Muted
+	dims := paintBehind(gtx, gtx.Dp(CardRadius), Transparent, func(gtx layout.Context) layout.Dimensions {
+		return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			mark := "\u25be"
+			if u.collapsed[g.Name] {
+				mark = "\u25b8"
+			}
+			name := u.sectionTitle(g.Name)
+			name.Color = u.pal.Fg
+			count := u.lblMono(paletteCountLine(g, u.filter, total), SizeMeta, ink)
+			return layout.Inset{Top: Space.XS, Bottom: Space.XS}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(u.lblMeta(mark, ink).Layout),
+					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+					layout.Rigid(name.Layout),
+					layout.Flexed(1, flexedSpace),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return count.Layout(gtx)
+					}),
+				)
+			})
+		})
 	})
 	if clicked {
 		u.collapsed[g.Name] = !u.collapsed[g.Name]
@@ -384,66 +347,68 @@ func (u *UI) paletteHeader(gtx layout.Context, g paletteGroup, total int) layout
 	return dims
 }
 
-// paletteRow is one action: name + one-line Summary + the chips. The WHOLE
-// row is the insert button (plan §7: palette click inserts).
+// paletteCountLine is the right-aligned count of a group header: how many
+// actions the group shows (or hides when collapsed).
+func paletteCountLine(g paletteGroup, filter string, total int) string {
+	switch {
+	case g.Hidden > 0:
+		return strconv.Itoa(g.Hidden) + " hidden"
+	case filter != "":
+		return strconv.Itoa(len(g.Actions)) + " of " + strconv.Itoa(total)
+	default:
+		return strconv.Itoa(len(g.Actions))
+	}
+}
+
+// paletteRow is one action: name (semibold) + the chips, then a two-line
+// MetaUI description with a real ellipsis and the full doc in a tooltip.
+// The WHOLE row is the insert button (plan §7: palette click inserts); it
+// washes on hover so it says "I am clickable".
 func (u *UI) paletteRow(gtx layout.Context, spec autodsl.ActionSpec) layout.Dimensions {
 	p := &u.paletteUI
 	btn := p.row(spec.Action)
 	clicked := pendingClick(btn, gtx) // before the Layout: see pendingClick
-	dims := btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		name := material.Body2(u.th, spec.Action)
-		name.Color = u.pal.Fg
-		summary := material.Body2(u.th, spec.Summary)
-		summary.Color = u.pal.Faded(0.35)
-		summary.MaxLines = 1
-		var chips []layout.FlexChild
-		if spec.InjectsInput {
-			// "moves the pointer" must be visible WHILE authoring (plan §7).
-			chips = append(chips, layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.chip(gtx, "moves the pointer", u.pal.Warn, Tint(u.pal.Warn, 40))
-				}))
-		}
-		if spec.X11Only {
-			chips = append(chips, layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.chip(gtx, "x11", u.pal.Accent, Tint(u.pal.Accent, 40))
-				}))
-		}
-		return layout.Inset{Left: Space.MD}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			text := layout.Flex{Axis: layout.Vertical}
-			d := text.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						append([]layout.FlexChild{layout.Rigid(name.Layout)}, chips...)...)
-				}),
-				layout.Rigid(summary.Layout),
-			)
-			return d
+	pal := u.pal
+	wash := Transparent
+	if btn.Hovered() {
+		wash = pal.Hover()
+	}
+	dims := paintBehind(gtx, gtx.Dp(CardRadius), wash, func(gtx layout.Context) layout.Dimensions {
+		return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			name := u.lblH1(spec.Action, pal.Fg)
+			var chips []layout.FlexChild
+			if spec.InjectsInput {
+				// "moves the pointer" must be visible WHILE authoring (plan §7).
+				chips = append(chips,
+					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return u.chip(gtx, "moves the pointer", pal.Warn, pal.ChipWash(pal.Warn))
+					}))
+			}
+			if spec.X11Only {
+				chips = append(chips,
+					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return u.chip(gtx, "x11", pal.Accent, pal.ChipWash(pal.Accent))
+					}))
+			}
+			summary := spec.Summary
+			return layout.Inset{Left: Space.LG, Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+				func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								append([]layout.FlexChild{layout.Rigid(name.Layout)}, chips...)...)
+						}),
+						layout.Rigid(u.tip("pal:"+spec.Action, summary, func(gtx layout.Context) layout.Dimensions {
+							return trunc(u.lblMeta(spec.Summary, pal.Muted), 2).Layout(gtx)
+						})),
+					)
+				})
 		})
 	})
 	if clicked {
 		u.insertFromPalette(spec.Action)
 	}
 	return dims
-}
-
-// chip is the house state chip: Tint(col, alpha) behind a label drawn in the
-// state colour itself (theme.go's Tint rule — never a saturated fill with
-// page ink). Shared with the sequence pane (same package, one implementation).
-func (u *UI) chip(gtx layout.Context, text string, ink, wash color.NRGBA) layout.Dimensions {
-	label := material.Body2(u.th, text)
-	label.Color = ink
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS, Left: Space.XS, Right: Space.XS}.Layout(gtx,
-		func(gtx layout.Context) layout.Dimensions {
-			return layout.Stack{}.Layout(gtx,
-				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-					size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
-					rr := clip.UniformRRect(image.Rectangle{Max: size}, gtx.Dp(Space.SM))
-					paint.FillShape(gtx.Ops, wash, rr.Op(gtx.Ops))
-					return layout.Dimensions{Size: size}
-				}),
-				layout.Stacked(label.Layout),
-			)
-		})
 }

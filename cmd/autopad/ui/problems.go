@@ -7,11 +7,10 @@ import (
 	"strconv"
 
 	"autodsl"
+	"gioui.org/font"
 	"gioui.org/layout"
-	"gioui.org/op/clip"
-	"gioui.org/op/paint"
+	"gioui.org/op"
 	"gioui.org/widget"
-	"gioui.org/widget/material"
 )
 
 // problems.go is plan step 20's dock: every diagnostic the kernel produced, in
@@ -30,6 +29,10 @@ import (
 // Layout.
 type problemsState struct {
 	clicks map[string]*widget.Clickable
+	// the three header pills (counters and filters) and the armed filter:
+	// -1 = no filter, otherwise the autodsl.Severity shown alone.
+	errPill, warnPill, infoPill widget.Clickable
+	filter                      int
 	// focused is the row the last click or jumpToProblems selected; it is drawn
 	// with the selection band so the operator can see which line the SOURCE
 	// pane is highlighting.
@@ -49,6 +52,18 @@ func (p *problemsState) init() {
 	}
 	p.focused = -1
 	p.pendingScroll = -1
+	p.filter = -1
+}
+
+// toggleFilter arms/disarms the severity filter: clicking a pill shows only
+// that severity, clicking the armed pill (or another that becomes armed)
+// moves the filter.
+func (p *problemsState) toggleFilter(sev autodsl.Severity) {
+	if p.filter == int(sev) {
+		p.filter = -1
+		return
+	}
+	p.filter = int(sev)
 }
 
 func (p *problemsState) click(key string) *widget.Clickable {
@@ -129,9 +144,10 @@ func (u *UI) problemsDock(gtx layout.Context) layout.Dimensions {
 	return u.problemsPane(gtx)
 }
 
-// problemsVisible is the dock's render list: the document's diagnostics sorted,
-// or — with no document — the startup notes as Info findings, so the operator
-// who opened autopad on a broken config still reads the reason.
+// problemsVisible is the dock's render list: the document's diagnostics
+// sorted (and, when a counter pill is armed, only that severity), or — with
+// no document — the startup notes as Info findings, so the operator who
+// opened autopad on a broken config still reads the reason.
 func (u *UI) problemsVisible() autodsl.Diagnostics {
 	var out autodsl.Diagnostics
 	if u.doc != nil {
@@ -146,12 +162,36 @@ func (u *UI) problemsVisible() autodsl.Diagnostics {
 			})
 		}
 	}
+	if u.probUI.filter >= 0 {
+		var filtered autodsl.Diagnostics
+		for _, d := range out {
+			if int(d.Severity) == u.probUI.filter {
+				filtered = append(filtered, d)
+			}
+		}
+		out = filtered
+	}
 	return out
 }
 
-// problemsPane draws the dock. Row click ⇒ u.selectRef(d.Ref) (a script-level
-// diagnostic selects nothing but still moves the source pane) plus the source
-// highlight of d.Line (plan §7).
+// allProblems is problemsVisible WITHOUT the pill filter — the count source
+// for the header (a filter must never hide the count it filters).
+func (u *UI) allProblems() autodsl.Diagnostics {
+	var out autodsl.Diagnostics
+	if u.doc != nil {
+		out = sortDiagnostics(u.doc.Diags())
+	}
+	if u.doc == nil {
+		for _, n := range u.notes {
+			out = append(out, autodsl.Diagnostic{Severity: autodsl.SeverityInfo, ListIndex: -1, Message: n})
+		}
+	}
+	return out
+}
+
+// problemsPane draws the dock: a header of three pill counters (each one a
+// filter), then the rows. The dock sits on the page (Bg), not in a card: it
+// is a strip, and the hairline above separates it from the cards.
 func (u *UI) problemsPane(gtx layout.Context) layout.Dimensions {
 	p := &u.probUI
 	if p.clicks == nil {
@@ -171,23 +211,19 @@ func (u *UI) problemsPane(gtx layout.Context) layout.Dimensions {
 	}
 	p.pendingScroll = -1
 
-	counts := countProblems(diags)
+	all := u.allProblems()
+	counts := countProblems(all)
+
 	head := func(gtx layout.Context) layout.Dimensions {
-		title := material.Body2(u.th, "PROBLEMS")
-		title.Color = pal.Fg
-		n := material.Body2(u.th, counts.String())
-		n.Color = pal.Faded(0.35)
-		if counts.Errors > 0 {
-			n.Color = pal.Error
-		} else if counts.Warnings > 0 {
-			n.Color = pal.Warn
-		} else {
-			n.Color = pal.OK
-		}
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(title.Layout),
-			layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
-			layout.Rigid(n.Layout))
+			layout.Rigid(u.sectionTitle("PROBLEMS").Layout),
+			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+			layout.Rigid(u.countPill(&p.errPill, "error", counts.Errors, pal.Error, autodsl.SeverityError)),
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.countPill(&p.warnPill, "warning", counts.Warnings, pal.Warn, autodsl.SeverityWarning)),
+			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.countPill(&p.infoPill, "info", counts.Infos, pal.OK, autodsl.SeverityInfo)),
+		)
 	}
 
 	keep := map[string]bool{}
@@ -199,7 +235,11 @@ func (u *UI) problemsPane(gtx layout.Context) layout.Dimensions {
 
 	body := func(gtx layout.Context, i int) layout.Dimensions {
 		if len(diags) == 0 {
-			return u.probLine(gtx, pal.OK, "clean — nothing the engine would refuse")
+			if counts.Errors+counts.Warnings+counts.Infos > 0 {
+				// filtered to nothing: say so instead of pretending clean
+				return u.probLine(gtx, pal.Muted, "nothing matches the filter \u2014 click the pill again")
+			}
+			return u.probLine(gtx, pal.OK, "\u2713 clean \u2014 nothing the engine would refuse")
 		}
 		d := diags[i]
 		return u.problemRow(gtx, problemKey(i, d), i, d)
@@ -208,43 +248,79 @@ func (u *UI) problemsPane(gtx layout.Context) layout.Dimensions {
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			size := gtx.Constraints.Min
-			paint.FillShape(gtx.Ops, pal.Recessed, clip.Rect{Max: size}.Op())
+			paintRect(gtx, image.Rect(0, 0, size.X, gtx.Dp(1)), pal.PaneLine)
 			return layout.Dimensions{Size: size}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(Space.XS).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(head),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.Y = 0
-						n := len(diags)
-						if n == 0 {
-							n = 1
-						}
-						return u.probList.Layout(gtx, n, body)
-					}),
-				)
-			})
+			return layout.Inset{Top: Space.XS, Bottom: Space.XXS, Left: Space.SM, Right: Space.SM}.Layout(gtx,
+				func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(head),
+						layout.Rigid(layout.Spacer{Height: Space.XXS}.Layout),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.Y = 0
+							n := len(diags)
+							if n == 0 {
+								n = 1
+							}
+							return u.overlayList(gtx, &u.probList, &u.probScroll, n, body)
+						}),
+					)
+				})
 		}),
 	)
+}
+
+// countPill is one header counter: a tinted pill in the severity colour that
+// doubles as the filter toggle (armed pills get the accent ring of a selected
+// control; clicking the armed pill clears the filter).
+func (u *UI) countPill(btn *widget.Clickable, name string, n int, ink color.NRGBA, sev autodsl.Severity) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		pal := u.pal
+		clicked := pendingClick(btn, gtx)
+		armed := u.probUI.filter == int(sev)
+		bg := pal.PillWash(ink)
+		if armed {
+			bg = Tint(ink, 70)
+		} else if btn.Hovered() {
+			bg = Tint(ink, 48)
+		}
+		txt := strconv.Itoa(n) + " " + name
+		if n != 1 {
+			txt += "s"
+		}
+		// record the label, paint the pill against its REAL size, replay —
+		// the same order chip() uses, so the wash never covers the text.
+		m := op.Record(gtx.Ops)
+		dims := btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			l := u.lblMeta(txt, ink)
+			l.Font.Weight = font.Weight(600)
+			return layout.Inset{Top: 2, Bottom: 2, Left: Space.XS + 2, Right: Space.XS + 2}.Layout(gtx, l.Layout)
+		})
+		call := m.Stop()
+		paintRR(gtx, dims.Size, dims.Size.Y/2, bg)
+		call.Add(gtx.Ops)
+		if clicked {
+			u.probUI.toggleFilter(sev)
+		}
+		return dims
+	}
 }
 
 func problemKey(i int, d autodsl.Diagnostic) string {
 	return strconv.Itoa(i) + "|" + d.Ref.String() + "|" + d.Code + "|" + strconv.Itoa(d.Line)
 }
 
-// probLine is the dock's plain coloured line — the same shape as inspLine/
-// seqLine, and the colour always arrives from the Palette (the caller picks
-// the theme's severity role; no literal, plan F25).
+// probLine is the dock's plain coloured line.
 func (u *UI) probLine(gtx layout.Context, ink color.NRGBA, text string) layout.Dimensions {
-	l := material.Body2(u.th, text)
-	l.Color = ink
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx, l.Layout)
+	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+		u.lblMeta(text, ink).Layout)
 }
 
-// problemRow is one dock line: the severity chip, the path, the message and the
-// hint. The chip is the house chip — Tint(col,40) behind the colour, label in
-// the state colour (theme.go's rule, measured by TestEveryPaletteReads).
+// problemRow is one dock line: a severity DOT, the path in Mono, the message
+// in Body, the code right-aligned in Mono — and when the row is the focused
+// one, the Selection wash plus the accent bar (the same language the
+// sequence rows speak).
 func (u *UI) problemRow(gtx layout.Context, key string, i int, d autodsl.Diagnostic) layout.Dimensions {
 	pal := u.pal
 	btn := u.probUI.click(key)
@@ -262,50 +338,50 @@ func (u *UI) problemRow(gtx layout.Context, key string, i int, d autodsl.Diagnos
 	if d.Line > 0 {
 		loc += ":" + strconv.Itoa(d.Line)
 	}
+	focused := u.probUI.focused == i
+	wash := Transparent
+	switch {
+	case focused:
+		wash = pal.Selected()
+	case btn.Hovered():
+		wash = pal.Hover()
+	}
 
 	content := func(gtx layout.Context) layout.Dimensions {
-		msg := material.Body2(u.th, loc+"  "+d.Message)
-		msg.Color = pal.Fg
 		cells := []layout.FlexChild{
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return u.chip(gtx, d.Severity.String()[:1], ink, Tint(ink, 40))
+				// the severity dot
+				diam := gtx.Dp(8)
+				size := image.Point{X: diam, Y: diam}
+				paintRR(gtx, size, diam/2, Tint(ink, 255))
+				return layout.Dimensions{Size: size}
 			}),
 			layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+			layout.Rigid(u.lblMono(loc, SizeMeta, pal.Muted).Layout),
+			layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				gtx.Constraints.Min.X = 0
-				return msg.Layout(gtx)
+				return trunc(u.lblBody(d.Message, pal.Fg), 1).Layout(gtx)
 			}),
 		}
-		if d.Hint != "" {
-			hint := material.Body2(u.th, "↳ "+d.Hint)
-			hint.Color = pal.Faded(0.45)
-			cells = append(cells, layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				gtx.Constraints.Min.X = 0
-				return hint.Layout(gtx)
-			}))
-		}
 		if d.Code != "" {
-			code := material.Body2(u.th, d.Code)
-			code.Color = pal.Faded(0.45)
-			cells = append(cells, layout.Rigid(code.Layout))
+			cells = append(cells,
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Rigid(u.lblMono(d.Code, SizeMeta, pal.Muted).Layout))
 		}
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
+		return layout.Inset{Top: 2, Bottom: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
+		})
 	}
 
 	clicked := pendingClick(btn, gtx) // before the Layout: see pendingClick
-	dims := layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if u.probUI.focused != i {
-				return layout.Dimensions{}
-			}
-			size := image.Point{X: gtx.Constraints.Max.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Selected(), clip.Rect{Max: size}.Op())
-			return layout.Dimensions{Size: size}
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return btn.Layout(gtx, content)
-		}),
-	)
+	dims := paintBehind(gtx, 0, wash, func(gtx layout.Context) layout.Dimensions {
+		inner := btn.Layout(gtx, content)
+		if focused {
+			paintRect(gtx, image.Rect(0, 0, gtx.Dp(BarWidth), inner.Size.Y), pal.Accent)
+		}
+		return inner
+	})
 	if clicked {
 		u.clickDiagnostic(d)
 	}

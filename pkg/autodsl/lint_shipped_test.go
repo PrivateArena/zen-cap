@@ -53,8 +53,29 @@ func TestShippedScriptsHaveNoErrors(t *testing.T) {
 		}
 	}
 	sort.Strings(files)
-	if len(files) != 4 {
-		t.Fatalf("expected the four committed scripts in %s, found %v", dir, files)
+	// The corpus is the four NAMED files, not "whatever is in the directory":
+	// autopad's Ctrl+N writes an untitled.yaml into automations/ in one keystroke,
+	// and a scratch script the operator is experimenting with must not decide
+	// whether the build is green. Any other file present is still linted, but its
+	// findings are logged rather than asserted (same reasoning as the root
+	// package's TestShippedScriptsAreStillValidAfterTheFunctionWalk).
+	corpus := make(map[string]bool, len(expectedShippedFindings))
+	for name := range expectedShippedFindings {
+		corpus[name] = true
+		found := false
+		for _, f := range files {
+			if f == name {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("corpus script %s is missing from %s (found %v)", name, dir, files)
+		}
+	}
+	for _, f := range files {
+		if !corpus[f] {
+			t.Logf("%s: present but not part of the corpus — linted, not asserted", f)
+		}
 	}
 
 	seenFiles := map[string][]string{}
@@ -69,7 +90,11 @@ func TestShippedScriptsHaveNoErrors(t *testing.T) {
 			t.Fatalf("%s: Check: %v", name, err)
 		}
 		if errs := diags.Errors(); len(errs) > 0 {
-			t.Errorf("%s: ZERO errors is the contract; got:\n  %s", name, joinDiags(errs))
+			if !corpus[name] {
+				t.Logf("%s: %d error diagnostic(s) outside the corpus:\n  %s", name, len(errs), joinDiags(errs))
+			} else {
+				t.Errorf("%s: ZERO errors is the contract; got:\n  %s", name, joinDiags(errs))
+			}
 		}
 		var got []string
 		for _, d := range append(diags.Warnings(), diags.Infos()...) {

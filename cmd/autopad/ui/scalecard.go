@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"image"
 	"image/color"
 	"strconv"
 
@@ -114,84 +115,93 @@ func (u *UI) scaleBandInk(band string) color.NRGBA {
 	}
 }
 
-// scaleCard draws the card for an image-bearing step: the crop and its status,
-// the capture width the operator says they will run at (editable, and the
-// commit re-checks without dirtying the file), and the factor, rendered width
-// and band the engine would use.
+// scaleCard draws the card for an image-bearing step: a real bordered card —
+// the crop and its status, the capture width the operator says they will run
+// at (editable, and the commit re-checks without dirtying the file), and the
+// factor, rendered width and band the engine would use. Numbers in Mono; the
+// band is a pill in the state colour, not a word.
 func (u *UI) scaleCard(gtx layout.Context, r autodsl.Ref) layout.Dimensions {
 	pal := u.pal
 	f := u.scaleCardFacts(r)
 	seedCaptureWidth(u, f.CaptureW)
-
 	rows := []layout.FlexChild{
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			head := material.Body2(u.th, "scale card")
-			head.Color = pal.Faded(0.35)
-			return layout.Inset{Top: Space.SM}.Layout(gtx, head.Layout)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return u.cardLine(gtx, "template "+f.Path+" · "+f.PathNote, pal.Fg)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			ref := "absent (matches at 1:1)"
-			if f.ScaleRef > 0 {
-				ref = strconv.Itoa(f.ScaleRef) + " px"
-			}
-			return u.cardLine(gtx, "scale_ref "+ref, pal.Fg)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.cardLine(gtx, "capture width", pal.Fg)
-				}),
-				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.X = 0
-					ed := material.Editor(u.th, u.inspUI.captureEd, "the width you expect to run at")
-					ed.TextSize = TextSize
-					ed.Color = pal.Fg
-					ed.HintColor = pal.Faded(0.35)
-					ed.SelectionColor = pal.Selected()
-					return ed.Layout(gtx)
-				}),
-			)
-		}),
+		layout.Rigid(u.sectionHeader("SCALE CARD", nil)),
+		layout.Rigid(u.cardKV("template", f.Path+" · "+f.PathNote, false)),
+		layout.Rigid(u.cardKV("scale_ref", "", true)),
 	}
+	refText := "absent (matches at 1:1)"
+	if f.ScaleRef > 0 {
+		refText = strconv.Itoa(f.ScaleRef) + " px"
+	}
+	rows[2] = layout.Rigid(u.cardKV("scale_ref", refText, true))
+	rows = append(rows,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			ed := material.Editor(u.th, u.inspUI.captureEd, "the width you expect to run at")
+			ed.TextSize = SizeBody
+			ed.Color = pal.Fg
+			ed.HintColor = pal.Muted
+			ed.SelectionColor = pal.Selected()
+			return layout.Inset{Top: Space.XXS}.Layout(gtx,
+				u.fieldBoxW(true, "capture width", ed.Layout,
+					"an assumption, never written to the file — the engine uses the real frame",
+					"", gtx.Focused(u.inspUI.captureTag)))
+		}),
+	)
 	if f.HasVerd {
 		ink := u.scaleBandInk(f.Verdict.Band)
 		rows = append(rows,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return u.cardLine(gtx, scaleVerdictLine(f.Verdict), pal.Fg)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return u.chip(gtx, "band "+f.Verdict.Band, ink, Tint(ink, 40))
-					}),
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(u.lblMono(scaleVerdictLine(f.Verdict), SizeBody, pal.Fg).Layout),
 					layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.X = 0
-						l := material.Body2(u.th, f.Verdict.Reason)
-						l.Color = pal.Faded(0.45)
-						return l.Layout(gtx)
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return u.chip(gtx, f.Verdict.Band, ink, pal.ChipWash(ink))
 					}),
 				)
 			}),
+			layout.Rigid(u.tip("scale:reason", f.Verdict.Reason, func(gtx layout.Context) layout.Dimensions {
+				return trunc(u.lblMeta(f.Verdict.Reason, pal.Muted), 2).Layout(gtx)
+			})),
 		)
 	}
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+	return layout.Inset{Top: Space.SM}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return paintBehind(gtx, gtx.Dp(CardRadius), pal.Field, func(gtx layout.Context) layout.Dimensions {
+			dims := layout.UniformInset(Space.SM).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			})
+			strokeRR(gtx, image.Rectangle{Max: dims.Size}, gtx.Dp(CardRadius), gtx.Dp(1), pal.FieldLine)
+			return dims
+		})
+	})
 }
 
-func (u *UI) cardLine(gtx layout.Context, text string, ink color.NRGBA) layout.Dimensions {
-	l := material.Body2(u.th, text)
-	l.Color = ink
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS, Left: Space.XS}.Layout(gtx, l.Layout)
+// cardKV is one label/value line of the scale card: the label in MetaUI
+// Muted, the value in Mono (numbers and paths are data, not prose).
+func (u *UI) cardKV(label, value string, mono bool) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		pal := u.pal
+		l := u.lblMeta(label, pal.Muted)
+		var v material.LabelStyle
+		if mono {
+			v = u.lblMono(value, SizeBody, pal.Fg)
+		} else {
+			v = u.lblMeta(value, pal.Fg)
+		}
+		return layout.Inset{Top: 2, Bottom: 2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(l.Layout),
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
+				layout.Rigid(v.Layout),
+			)
+		})
+	}
 }
 
-// seedCaptureWidth puts the frame's current figure into the (pane-owned) field
-// the first time a card is drawn and whenever the width changes for a reason
-// other than typing there — a new document, a committed width, a reload. It
-// never runs while the operator is editing the field (the caret rule again).
+// seedCaptureWidth puts the frame's current figure into the (pane-owned)
+// field the first time a card is drawn and whenever the width changes for a
+// reason other than typing there — a new document, a committed width, a
+// reload. It never runs while the operator is editing the field (the caret
+// rule again).
 func seedCaptureWidth(u *UI, w int) {
 	s := &u.inspUI
 	if s.captureLive {

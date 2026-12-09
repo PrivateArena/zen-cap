@@ -59,6 +59,12 @@ type Splitter struct {
 	// struct stores the Palette VALUE and derives at draw time).
 	Pal Palette
 
+	// hover is the resize-cursor and wash bookkeeping: the strip is a hit
+	// target before it is a painted line, so the pointer answers it with
+	// ShapeWResizeE and the hairline wakes to HoverWash.
+	hover    gesture.Hover
+	hovering bool
+
 	// Width is the FULL window width in px, set by the frame before each
 	// Layout: the handle converts a pixel drag into a fraction of the
 	// window, not of its own 6 dp.
@@ -86,18 +92,38 @@ func (s *Splitter) Layout(gtx layout.Context, frac *float64) layout.Dimensions {
 	// Register the drag region under the strip's own clip, then draw.
 	st := clip.Rect(image.Rect(0, 0, width, height)).Push(gtx.Ops)
 	s.drag.Add(gtx.Ops)
+	s.hover.Add(gtx.Ops)
 	if s.drag.Pressed() {
 		s.pressing = true
 	}
 
-	// Paint: a FieldLine hairline down the middle, Accent while held — the
-	// handle says what it is answering.
+	// Hover: gesture.Hover reports whether the pointer sits on the clip area
+	// Add registered just above (the whole 6 dp strip), and the cursor op
+	// below is recorded under that same clip. The resize cursor v0.10.1
+	// offers for a vertical divider is CursorColResize — "a vertical bar
+	// with arrows pointing east and west", exactly the promise a pane split
+	// makes.
+	s.hovering = s.hover.Update(gtx.Source)
+	if s.hovering || s.pressing {
+		pointer.CursorColResize.Add(gtx.Ops)
+	}
+
+	// Paint: the 6 dp hit strip answers the pointer — HoverWash while the
+	// cursor is on it, the FieldLine hairline always, Accent for the whole
+	// strip while held: the handle says what it is answering.
+	if s.hovering && !s.pressing {
+		paintRect(gtx, image.Rect(0, 0, width, height), s.Pal.Hover())
+	}
 	lineCol := s.Pal.FieldLine
 	if s.pressing {
 		lineCol = s.Pal.Accent
 	}
 	stroke := gtx.Dp(Space.XXS)
 	off := (width - stroke) / 2
+	if s.pressing {
+		stroke = gtx.Dp(1) + gtx.Dp(1)
+		off = (width - stroke) / 2
+	}
 	line := clip.Rect(image.Rect(off, 0, off+stroke, size.Y)).Push(gtx.Ops)
 	paint.Fill(gtx.Ops, lineCol)
 	line.Pop()

@@ -99,6 +99,17 @@ func TestAutomationListReportsABrokenFunctionBody(t *testing.T) {
 // the walk cannot change their verdict — and their step lists are unchanged,
 // because the walk only ADDS findings rooted at a function.
 func TestShippedScriptsAreStillValidAfterTheFunctionWalk(t *testing.T) {
+	// The corpus is these four files, not "whatever is in the directory":
+	// autopad's Ctrl+N writes an untitled.yaml into automations/ in one keystroke,
+	// and a scratch script must not decide whether the build is green. Extras are
+	// named in the log and asserted nothing (autodsl's lint_shipped_test.go does
+	// the same for its corpus).
+	shipped := map[string]bool{
+		"Auto_Save_Shopee.yaml":        true,
+		"Auto_Slide_Daily_Shopee.yaml": true,
+		"Example_Reward_Clicker.yaml":  true,
+		"Image_Clicker_Example.yaml":   true,
+	}
 	dir := filepath.Join(".", "automations") // the root package's own directory
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -115,6 +126,10 @@ func TestShippedScriptsAreStillValidAfterTheFunctionWalk(t *testing.T) {
 	n := 0
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		if !shipped[e.Name()] {
+			t.Logf("%s: not part of the committed corpus — checked by nothing here", e.Name())
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
@@ -138,8 +153,8 @@ func TestShippedScriptsAreStillValidAfterTheFunctionWalk(t *testing.T) {
 		}
 		n++
 	}
-	if n != 4 {
-		t.Fatalf("expected the four committed scripts, checked %d", n)
+	if n != len(shipped) {
+		t.Fatalf("expected the %d committed scripts, checked %d", len(shipped), n)
 	}
 	t.Logf("checked %d committed scripts: no functions: block, ValidateScript nil, listing valid", n)
 }

@@ -65,7 +65,7 @@
 # timer, so "template found" is true or false depending on when the test runs. The lab
 # (.scratch/xvfb-lab) draws the template into a window instead, so detection and
 # clicking are verified deterministically.
-name: Auto Save Shopee
+name: Auto Daily Shopee
 target:
   type: x11
 window:

@@ -53,11 +53,13 @@ type metaField struct {
 // widgets survive across frames, and a rebuild happens only when the DOCUMENT
 // changes — the selection does not matter at script level.
 type metaState struct {
-	doc   *project.Document
-	order []string
-	by    map[string]*metaField
-	tags  []event.Tag
-	built bool
+	doc        *project.Document
+	order      []string
+	by         map[string]*metaField
+	tags       []event.Tag
+	built      bool
+	revealed   map[string]bool
+	revealBtns map[string]*widget.Clickable
 }
 
 // metaWire is one row of the pane: the wire the commit writes, the label, and
@@ -74,9 +76,9 @@ func metaWires() []metaWire {
 	out := []metaWire{
 		{wire: "name", label: "name",
 			desc: "the script's own name; the runner and the picker list scripts by their FILE name, so this line is for humans"},
-		{wire: "window.title", label: "window · title",
+		{wire: "window.title", label: "title",
 			desc: "run-wide window selector: title substring the engine matches. A ${…} placeholder is substituted here (interp.go)"},
-		{wire: "window.class", label: "window · class",
+		{wire: "window.class", label: "class",
 			desc: "run-wide window selector: WM_CLASS to match. A ${…} placeholder is substituted here"},
 	}
 	t := reflect.TypeOf(autodsl.TargetConfig{})
@@ -87,7 +89,7 @@ func metaWires() []metaWire {
 		}
 		out = append(out, metaWire{
 			wire:  "target." + name,
-			label: "target · " + name,
+			label: name,
 			desc:  targetFieldDesc(name, t.Field(i).Type.Kind()),
 		})
 	}
@@ -332,76 +334,121 @@ func (u *UI) commitMetaSelect(mf *metaField) {
 	mf.err = ""
 }
 
-// metaPane draws the block. It is Rigid content at the head of the inspector
-// column (inspectorPane places it above the form), never its own scroll List:
-// the field set is fixed and small, and the form below keeps its scroll.
-func (u *UI) metaPane(gtx layout.Context) layout.Dimensions {
-	u.syncMeta()
-	s := &u.metaUI
-	if u.doc == nil || !s.built {
-		return layout.Dimensions{}
+// metaState is the pane state, held on UI as metaUI like paletteUI/seqUI: the
+// widgets survive across frames, and a rebuild happens only when the DOCUMENT
+// changes — the selection does not matter at script level.
+
+// revealed remembers the script-level keys the operator pressed "+" on; the
+// not-set lines collapse until asked (the redesign: the wall of absents was
+// ten rows of noise around the two keys the script uses).
+func (s *metaState) isRevealed(wire string) bool { return s.revealed[wire] }
+
+func (s *metaState) reveal(wire string) {
+	if s.revealed == nil {
+		s.revealed = map[string]bool{}
 	}
-	pal := u.pal
-	head := material.Body2(u.th, "SCRIPT")
-	head.Color = pal.Faded(0.35)
-	cells := []layout.FlexChild{layout.Rigid(head.Layout)}
-	for _, wire := range s.order {
-		wire := wire
-		cells = append(cells, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return u.metaRow(gtx, s.by[wire])
-		}))
-	}
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cells...)
+	s.revealed[wire] = true
 }
 
-// metaRow is one labelled line: the name, the editor (plus the type box for
-// target.type), the description and the verdict of the last keystroke.
-func (u *UI) metaRow(gtx layout.Context, mf *metaField) layout.Dimensions {
-	if mf == nil {
+func (s *metaState) revealBtn(wire string) *widget.Clickable {
+	if s.revealBtns == nil {
+		s.revealBtns = map[string]*widget.Clickable{}
+	}
+	b := s.revealBtns[wire]
+	if b == nil {
+		b = new(widget.Clickable)
+		s.revealBtns[wire] = b
+	}
+	return b
+}
+
+// metaSectionOf is the script block's section for a wire: SCRIPT (name),
+// WINDOW (the selector), TARGET (the target block).
+func metaSectionOf(wire string) string {
+	switch {
+	case strings.HasPrefix(wire, "window."):
+		return "WINDOW"
+	case strings.HasPrefix(wire, "target."):
+		return "TARGET"
+	default:
+		return "SCRIPT"
+	}
+}
+
+// metaRow renders one script-level wire inside the inspector's shared scroll
+// list: a set key wears the Field treatment (label above, one help line with
+// the full sentence in a tooltip); a key the document does not set collapses
+// to `key — not set +`, and the + reveals the editor (it writes nothing).
+func (u *UI) metaRow(gtx layout.Context, wire string) layout.Dimensions {
+	s := &u.metaUI
+	mf := s.by[wire]
+	if mf == nil || u.doc == nil {
 		return layout.Dimensions{}
 	}
 	pal := u.pal
-	name := material.Body2(u.th, mf.label)
-	name.Color = pal.Fg
-	ed := material.Editor(u.th, mf.ed, "absent")
-	ed.TextSize = TextSize
-	ed.Color = pal.Fg
-	ed.HintColor = pal.Faded(0.35)
-	ed.SelectionColor = pal.Selected()
-	cells := []layout.FlexChild{
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Right: Space.XS}.Layout(gtx, name.Layout)
-		}),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min.X = 0
-			return ed.Layout(gtx)
-		}),
-	}
-	if mf.sel != nil {
-		cells = append(cells, layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-			layout.Rigid(mf.sel.LayoutFunc(u.selStyle())))
-	}
-	verdict := func(gtx layout.Context) layout.Dimensions {
-		if mf.err == "" {
-			return layout.Dimensions{}
+	label := shortMetaLabel(wire)
+	if !u.doc.ScriptFieldPresent(wire) && !s.isRevealed(wire) {
+		btn := s.revealBtn(wire)
+		clicked := pendingClick(btn, gtx)
+		d := layout.Inset{Top: 2, Bottom: Space.XS}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(u.lblKey(label, pal.Muted).Layout),
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(u.lblMeta("— not set", pal.Muted).Layout),
+				layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
+				layout.Rigid(u.ghostButton(btn, "", "+", "Add "+wire+" to the script", true, nil)),
+			)
+		})
+		if clicked {
+			s.reveal(wire)
 		}
+		return d
+	}
+	var body layout.Widget
+	switch {
+	case mf.sel != nil:
+		// target.type: the box IS the select — canonical spellings and
+		// aliases are the whole value space. The editor stays the commit
+		// target (commitMetaSelect writes through it).
+		body = centeredV(mf.sel.LayoutFunc(u.selStyle()))
+	default:
+		ed := material.Editor(u.th, mf.ed, "absent")
+		ed.TextSize = SizeBody
+		ed.Color = pal.Fg
+		ed.HintColor = pal.Muted
+		ed.SelectionColor = pal.Selected()
+		body = ed.Layout
+	}
+	short := mf.desc
+	if len(short) > 120 {
+		short = short[:120]
+	}
+	box := u.fieldBoxW(true, label, body, short, mf.desc,
+		gtx.Focused(mf.tag) || (mf.sel != nil && mf.sel.IsOpen()))
+	cells := []layout.FlexChild{layout.Rigid(box)}
+	if mf.err != "" {
 		ink := pal.Error
 		if mf.errSev == autodsl.SeverityWarning {
 			ink = pal.Warn
 		}
 		msg := mf.err
-		return u.inspLine(gtx, ink, msg)
+		cells = append(cells, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return u.lblMeta(msg, ink).Layout(gtx)
+		}))
 	}
-	return layout.Inset{Top: Space.XXS, Bottom: Space.XXS}.Layout(gtx,
+	return layout.Inset{Top: Space.XS + 2, Bottom: Space.XS}.Layout(gtx,
 		func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cells...)
-				}),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return u.inspLine(gtx, pal.Faded(0.45), mf.desc)
-				}),
-				layout.Rigid(verdict),
-			)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cells...)
 		})
+}
+
+// shortMetaLabel is the wire's label inside its section: the section header
+// already says TARGET, so the field is "port", not "target · port".
+func shortMetaLabel(wire string) string {
+	for _, p := range []string{"target.", "window."} {
+		if strings.HasPrefix(wire, p) {
+			return strings.TrimPrefix(wire, p)
+		}
+	}
+	return wire
 }

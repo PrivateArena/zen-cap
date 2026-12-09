@@ -7,12 +7,10 @@ import (
 	"strings"
 
 	"autodsl"
+	"gioui.org/font"
 	"gioui.org/layout"
-	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/text"
 	"gioui.org/widget"
-	"gioui.org/widget/material"
 )
 
 // source.go is plan step 20's read-only mirror of the bytes Save would write
@@ -147,8 +145,8 @@ func (u *UI) sourcePane(gtx layout.Context) layout.Dimensions {
 	s := &u.srcUI
 	pal := u.pal
 
-	// The scroll request, applied BEFORE Layout (Position is read while the List
-	// iterates; setting it afterwards is one frame late).
+	// The scroll request, applied BEFORE Layout (Position is read while the
+	// List iterates; setting it afterwards is one frame late).
 	if s.wantLine > 0 {
 		i := s.wantLine - 1
 		if i < u.sourceList.Position.First || i >= u.sourceList.Position.First+u.sourceList.Position.Count {
@@ -167,38 +165,33 @@ func (u *UI) sourcePane(gtx layout.Context) layout.Dimensions {
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			size := image.Point{X: gtx.Constraints.Min.X, Y: gtx.Constraints.Min.Y}
-			paint.FillShape(gtx.Ops, pal.Recessed, clip.Rect{Max: size}.Op())
+			size := gtx.Constraints.Min
+			paintRect(gtx, image.Rect(0, 0, size.X, gtx.Dp(1)), pal.PaneLine)
 			return layout.Dimensions{Size: size}
 		}),
 		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(Space.XXS).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				head := material.Body2(u.th, "SOURCE — the exact bytes Save writes")
-				head.Color = pal.Faded(0.35)
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(head.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						switch {
-						case s.err != "":
-							l := material.Body2(u.th, "cannot read the bytes: "+s.err)
-							l.Color = pal.Error
-							return l.Layout(gtx)
-						case u.doc == nil:
-							l := material.Body2(u.th, "no document open")
-							l.Color = pal.Faded(0.35)
-							return l.Layout(gtx)
-						}
-						return layout.Dimensions{}
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.Y = 0
-						return u.sourceList.Layout(gtx, n, func(gtx layout.Context, i int) layout.Dimensions {
+			return layout.Inset{Top: Space.XS, Bottom: Space.XXS, Left: Space.SM, Right: Space.SM}.Layout(gtx,
+				func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(u.sectionHeader("SOURCE \u2014 THE EXACT BYTES SAVE WRITES", nil)),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							switch {
+							case s.err != "":
+								return u.lblMeta("cannot read the bytes: "+s.err, pal.Error).Layout(gtx)
+							case u.doc == nil:
+								return u.lblMeta("no document open", pal.Muted).Layout(gtx)
+							}
+							return layout.Dimensions{}
+						}),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							gtx.Constraints.Min.Y = 0
-							return u.sourceLine(gtx, i+1, lines[i], width)
-						})
-					}),
-				)
-			})
+							return u.overlayList(gtx, &u.sourceList, &u.sourceScroll, n, func(gtx layout.Context, i int) layout.Dimensions {
+								gtx.Constraints.Min.Y = 0
+								return u.sourceLine(gtx, i+1, lines[i], width)
+							})
+						}),
+					)
+				})
 		}),
 	)
 }
@@ -207,42 +200,54 @@ func (u *UI) sourcePane(gtx layout.Context) layout.Dimensions {
 // the band that makes a jump visible. selLine (the selected step) and focusLine
 // (the clicked diagnostic) are different colours on purpose: the operator needs
 // to tell "where I am" from "what is wrong".
+// sourceLine draws one line: the number in a Mono/MetaUI gutter on its own
+// slightly-darker column, the text in Mono beside it, and the band that makes
+// a jump visible. selLine (the selected step) and focusLine (the clicked
+// diagnostic) are different colours on purpose: the operator needs to tell
+// "where I am" from "what is wrong".
 func (u *UI) sourceLine(gtx layout.Context, no int, line string, gutterWidth int) layout.Dimensions {
 	pal := u.pal
-	band := pal.Bg
-	ink := pal.Faded(0.45)
-	numInk := pal.Faded(0.35)
+	band := Transparent
+	ink := pal.Fg
+	numInk := pal.Muted
 	switch {
 	case no == u.srcUI.focusLine:
-		band = Tint(pal.Warn, 40)
-		ink = pal.Fg
+		band = Tint(pal.Warn, 36)
 		numInk = pal.Warn
 	case no == u.srcUI.selLine:
 		band = pal.Selected()
-		ink = pal.Fg
 		numInk = pal.Accent
-	}
-	if band != pal.Bg {
-		// Paint the band across the full width behind the text.
-		defer clip.Rect{Max: image.Point{X: gtx.Constraints.Max.X, Y: gtx.Constraints.Min.Y}}.Push(gtx.Ops).Pop()
-		paint.Fill(gtx.Ops, band)
 	}
 	num := strconv.Itoa(no)
 	for len(num) < gutterWidth {
 		num = " " + num
 	}
-	n := material.Body2(u.th, num)
-	n.Color = numInk
-	n.Alignment = text.End
-	t := material.Body2(u.th, line)
-	t.Color = ink
-	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-		layout.Rigid(n.Layout),
-		layout.Rigid(layout.Spacer{Width: Space.XS}.Layout),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			gtx.Constraints.Min.X = 0
-			t.MaxLines = 1
-			return t.Layout(gtx)
-		}),
-	)
+	gutW := u.measureText(gtx, font.Font{Typeface: MonoFace}, SizeMeta, num+"00")
+	return paintBehind(gtx, 0, band, func(gtx layout.Context) layout.Dimensions {
+		dims := layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				// the gutter column: its own slightly-darker band
+				return layout.Stack{}.Layout(gtx,
+					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+						h := gtx.Constraints.Max.Y
+						paintRect(gtx, image.Rect(0, 0, gutW, h), pal.Recessed)
+						return layout.Dimensions{}
+					}),
+					layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+						n := u.lblMono(num, SizeMeta, numInk)
+						n.Alignment = text.End
+						return layout.Inset{Right: Space.XS}.Layout(gtx, n.Layout)
+					}),
+				)
+			}),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.X = 0
+				t := u.lblMono(line, SizeMeta, ink)
+				t.MaxLines = 1
+				t.Truncator = "\u2026"
+				return layout.Inset{Left: Space.XS}.Layout(gtx, t.Layout)
+			}),
+		)
+		return dims
+	})
 }
