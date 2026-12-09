@@ -318,10 +318,10 @@ func TestViewImageNamingAndEventsSince(t *testing.T) {
 // ---- EngineScaleInBand = THE ENGINE'S REFUSAL BAND (defect 3) ----
 
 // TestViewEngineScaleInBandIsTheEngineRefusalBand pins the meaning §4.3 gives
-// the field: "false => the engine WILL refuse (actions.go:1291)". That is the
-// STEP-LEVEL plausibleScale band 0.4..2.5 (pkg/automation/actions.go:1291-1292,
+// the field: "false => the engine WILL refuse (pkg/autodsl/consts.go)". That is the
+// STEP-LEVEL plausibleScale band 0.4..2.5 (pkg/autodsl/consts.go,
 // applied by templateScale at :1301), NOT the matcher's outer
-// 1/maxScaleFactor..maxScaleFactor = 0.25..4.0 (pkg/automation/finder.go:189)
+// 1/maxScaleFactor..maxScaleFactor = 0.25..4.0 (also pkg/autodsl/consts.go)
 // which board/pin.go's checkBand already refuses at pin time — computed
 // against that band the field could never say false for a pin that exists.
 func TestViewEngineScaleInBandIsTheEngineRefusalBand(t *testing.T) {

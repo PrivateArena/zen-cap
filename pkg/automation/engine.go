@@ -181,6 +181,17 @@ var ResolveWindow = func(xu *xgbutil.XUtil, target *WindowTarget) (uint32, error
 }
 
 func executeStepWithControl(step Step, ctx *ExecContext) error {
+	// 0. Editor toggle (§5-D4): `enabled: false` skips the step WITHOUT
+	// interpolating it — an absent key means enabled (Step.IsEnabled). This is
+	// deliberately identical to the `when` path below in every respect,
+	// including the one that looks like a bug: a nil return makes the caller
+	// record the step as a SUCCESS in the trace (§10 F14 documents that
+	// limitation; changing it is a separate, pre-existing decision).
+	if !step.IsEnabled() {
+		ctx.logf("[Automation] Skipping step %s (enabled: false)", step.Action)
+		return nil
+	}
+
 	// 1. Interpolate string fields in a copy of the step
 	interpolatedStep := InterpolateStep(step, ctx.Variables)
 
@@ -275,7 +286,7 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		// leaving the author to guess between a wrong threshold and a wrong template.
 		var bestMiss MatchDetail
 		var bestMissScore = -1.0
-		var imageThreshold = interpolatedStep.matchThreshold(defaultImageConfidence)
+		var imageThreshold = interpolatedStep.MatchThreshold(defaultImageConfidence)
 		switch findType {
 		case "image":
 			confidence := imageThreshold

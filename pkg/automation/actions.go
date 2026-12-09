@@ -18,6 +18,7 @@ import (
 	"github.com/jezek/xgbutil"
 	"github.com/jezek/xgbutil/ewmh"
 
+	"autodsl"
 	"zen-cap/pkg/capture"
 	"zen-cap/pkg/config"
 	"zen-cap/pkg/target"
@@ -924,7 +925,7 @@ func runFindImage(step Step, ctx *ExecContext) error {
 		return err
 	}
 
-	confidence := step.matchThreshold(defaultImageConfidence)
+	confidence := step.MatchThreshold(defaultImageConfidence)
 
 	timeout := defaultFindTimeout
 	if step.Timeout != "" {
@@ -1282,20 +1283,18 @@ func inlineShot(res *ShotResult, cfg *config.Config) {
 	res.Encoding = "base64"
 }
 
-// The plausible band for the factor captured-width / scale_ref. A resized mirror or a
-// re-cut template stays inside it; outside it the number in the script is a typo, and
-// a typo'd `scale_ref: 68` on a live bot (x15.9 on a 1080 px capture) must fail loudly,
-// not degrade to a quiet 1:1 miss. checkScale's wider 0.25..4.0 guard stays the
+// The plausible band for the factor captured-width / scale_ref lives in
+// pkg/autodsl/consts.go (PlausibleScaleMin/Max); it is the engine's step-level
+// check. A resized mirror or a re-cut template stays inside it; outside it the
+// number in the script is a typo, and a typo'd `scale_ref: 68` on a live bot
+// (x15.9 on a 1080 px capture) must fail loudly, not degrade to a quiet 1:1
+// miss. checkScale's wider 0.25..4.0 guard (autodsl.MaxScaleFactor) stays the
 // matcher's last line of defence for factors handed to it directly.
-const (
-	plausibleScaleMin = 0.4
-	plausibleScaleMax = 2.5
-)
 
 // templateScale turns a step's scale_ref (the width of the frame the template was cut
 // from) into the factor to resample the template by, for the frame currently captured.
 // 1 with a nil error means "match at 1:1": no reference, or no capture yet.
-// A factor outside plausibleScaleMin..plausibleScaleMax is a script error, and it is
+// A factor outside autodsl.PlausibleScaleMin..PlausibleScaleMax is a script error, and it is
 // permanent — every frame will compute the same wrong factor — so it is reported as an
 // errPermanentMatch for the poll loops to fail fast on.
 func (ctx *ExecContext) templateScale(scaleRef int) (float64, error) {
@@ -1303,9 +1302,9 @@ func (ctx *ExecContext) templateScale(scaleRef int) (float64, error) {
 		return 1, nil
 	}
 	f := float64(ctx.captureW) / float64(scaleRef)
-	if f < plausibleScaleMin || f > plausibleScaleMax {
+	if f < autodsl.PlausibleScaleMin || f > autodsl.PlausibleScaleMax {
 		return 1, permanentMatchErrf("scale_ref %d against a %d px capture means resampling x%.3f, outside %.2f..%.2f: check scale_ref",
-			scaleRef, ctx.captureW, f, plausibleScaleMin, plausibleScaleMax)
+			scaleRef, ctx.captureW, f, autodsl.PlausibleScaleMin, autodsl.PlausibleScaleMax)
 	}
 	return f, nil
 }
@@ -1438,7 +1437,7 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		if err != nil {
 			return err
 		}
-		confidence := step.matchThreshold(defaultImageConfidence)
+		confidence := step.MatchThreshold(defaultImageConfidence)
 		describe = fmt.Sprintf("image %q at confidence %.2f", path, confidence)
 		match = func(haystack image.Image, offX, offY int) (bool, error) {
 			scale, serr := ctx.templateScale(step.ScaleRef)

@@ -25,3 +25,10 @@ require (
 	github.com/asticode/go-astikit v0.42.0 // indirect
 	github.com/jezek/xgb v1.3.0
 )
+
+require autodsl v0.0.0
+
+// The automation script language lives in a nested pure-Go module (plan
+// ARCHITECTURE_PLAN_autopad-gui-script-editor.md §4); cmd/autopad (step 12) and
+// cmd/autobox (step 6) re-point at the same local directory as their steps arrive.
+replace autodsl => ./pkg/autodsl

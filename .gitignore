@@ -67,3 +67,7 @@ output/
 # autobox build/runtime artifacts (nested module cmd/autobox). Must come AFTER the
 # `!*.*`/`!*/` un-ignore rules at the top: git honours the last matching pattern.
 cmd/autobox/out/
+# autopad build artifacts (nested module cmd/autopad), same rule. `go build ./...` in that module
+# (the GOPROXY=off check of plan step 1) drops a bare `autopad` next to go.mod, so it is ignored too.
+cmd/autopad/out/
+/cmd/autopad/autopad

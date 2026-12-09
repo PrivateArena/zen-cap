@@ -1,0 +1,1743 @@
+{
+  "actions": [
+    {
+      "action": "call",
+      "category": "flow",
+      "fields": [
+        {
+          "description": "Function name.",
+          "name": "target",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Argument variables, shadowed for the call.",
+          "name": "args",
+          "type": "object"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Invoke a function from the script's `functions` map (YAML only: an HTTP request has no function table)."
+    },
+    {
+      "action": "click",
+      "category": "pointer",
+      "fields": [
+        {
+          "default": "left",
+          "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "default": "40ms",
+          "description": "Gap between repeats; a duration like \"40ms\".",
+          "name": "click_gap",
+          "type": "string"
+        },
+        {
+          "default": "1",
+          "description": "Press/release pairs at one warp: 2 is a real double-click.",
+          "name": "clicks",
+          "type": "integer"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "true = do not raise+activate the window first. Over HTTP the default raises and focuses, which is what a later `type` needs; YAML runs never activate.",
+          "name": "no_activate",
+          "type": "bool"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Client-area x; omit to use the last match.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client-area y; omit to use the last match.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Click at a point (defaults to the previous match, else the centre of the target)."
+    },
+    {
+      "action": "clipboard",
+      "category": "system",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "default": "write",
+          "description": "Read or write.",
+          "enum": [
+            "write",
+            "read"
+          ],
+          "name": "mode",
+          "type": "string"
+        },
+        {
+          "description": "Variable to store the clipboard contents in, for mode read.",
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "description": "Payload for mode write.",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Write or read the clipboard. NOT covered by deny_api_input."
+    },
+    {
+      "action": "drag",
+      "category": "pointer",
+      "fields": [
+        {
+          "default": "left",
+          "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "default": "300ms",
+          "description": "Total gesture time, so targets that track movement see motion.",
+          "name": "duration",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Start x.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "End x; defaults to x.",
+          "name": "x2",
+          "type": "integer"
+        },
+        {
+          "description": "Start y.",
+          "name": "y",
+          "type": "integer"
+        },
+        {
+          "description": "End y; defaults to y.",
+          "name": "y2",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Press, move through interpolated points, release. Start equals end means a long press."
+    },
+    {
+      "action": "file",
+      "category": "system",
+      "fields": [
+        {
+          "description": "File path.",
+          "name": "target",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "default": "write",
+          "description": "File operation.",
+          "enum": [
+            "write",
+            "read",
+            "append"
+          ],
+          "name": "mode",
+          "type": "string"
+        },
+        {
+          "description": "Variable to store the file contents in, for mode read.",
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "description": "Payload for write/append.",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Read or write a file relative to the script directory. NOT covered by deny_api_input."
+    },
+    {
+      "action": "find_image",
+      "category": "vision",
+      "fields": [
+        {
+          "description": "Template PNG path (relative to the script or automation dir).",
+          "name": "image",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Button for `then: click`.",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "default": "0.9",
+          "description": "Match threshold.",
+          "name": "confidence",
+          "type": "float"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "x offset applied to a `then` action.",
+          "name": "offset_x",
+          "type": "integer"
+        },
+        {
+          "description": "y offset applied to a `then` action.",
+          "name": "offset_y",
+          "type": "integer"
+        },
+        {
+          "description": "Restrict the search area.",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "description": "Width (px) the template was cropped from: the template is resampled to the current capture width, so --max-size / -r stop deciding whether it can be found. The factor (capture width / scale_ref) must be inside 0.4–2.5, and the resampled template must fit the image it is searched in; either being false is a script error and the step fails immediately instead of polling to its timeout and reporting 'not found'.",
+          "name": "scale_ref",
+          "type": "int"
+        },
+        {
+          "description": "Alias of confidence.",
+          "name": "similarity",
+          "type": "float"
+        },
+        {
+          "default": "none",
+          "description": "Act on the match immediately.",
+          "enum": [
+            "click",
+            "move",
+            "none"
+          ],
+          "name": "then",
+          "type": "string"
+        },
+        {
+          "default": "10s",
+          "description": "Search budget.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "returns": {
+        "confidence": 0.97,
+        "scale": 1,
+        "x": 812,
+        "y": 233
+      },
+      "summary": "Poll the screen for a template image; sets the coordinate used by later unpositioned steps."
+    },
+    {
+      "action": "find_text",
+      "category": "vision",
+      "fields": [
+        {
+          "description": "String to find.",
+          "name": "text",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Button for `then: click`.",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "OCR language override.",
+          "name": "language",
+          "type": "string"
+        },
+        {
+          "description": "x offset applied to a `then` action.",
+          "name": "offset_x",
+          "type": "integer"
+        },
+        {
+          "description": "y offset applied to a `then` action.",
+          "name": "offset_y",
+          "type": "integer"
+        },
+        {
+          "description": "Restrict the search area.",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "default": "none",
+          "description": "Act on the match immediately.",
+          "enum": [
+            "click",
+            "move",
+            "none"
+          ],
+          "name": "then",
+          "type": "string"
+        },
+        {
+          "default": "10s",
+          "description": "Search budget.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "returns": {
+        "confidence": 0.91,
+        "x": 812,
+        "y": 233
+      },
+      "summary": "Poll the screen with OCR for a string."
+    },
+    {
+      "action": "goto",
+      "category": "flow",
+      "fields": [
+        {
+          "description": "Label to jump to.",
+          "name": "target",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Jump forward or back to a `label` in the same step list."
+    },
+    {
+      "action": "hold",
+      "category": "pointer",
+      "fields": [
+        {
+          "default": "left",
+          "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Client-area x.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client-area y.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Press and keep a button down at a point (start of a manual drag)."
+    },
+    {
+      "action": "if_found",
+      "category": "flow",
+      "fields": [
+        {
+          "default": "0.9",
+          "description": "Image match threshold.",
+          "name": "confidence",
+          "type": "float"
+        },
+        {
+          "description": "Run when not found.",
+          "name": "else",
+          "type": "array"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "What to look for.",
+          "enum": [
+            "image",
+            "text",
+            "ocr"
+          ],
+          "name": "find",
+          "type": "string"
+        },
+        {
+          "description": "Template path, for find image.",
+          "name": "image",
+          "type": "string"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "OCR language override, for find text/ocr.",
+          "name": "language",
+          "type": "string"
+        },
+        {
+          "description": "OCR model override, for find text/ocr.",
+          "name": "model",
+          "type": "string"
+        },
+        {
+          "description": "Write the matched text box image here, for find text/ocr (best-effort debug dump, like `ocr`).",
+          "name": "output",
+          "type": "string"
+        },
+        {
+          "description": "Restrict the search area.",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "description": "Width (px) the template was cropped from: the template is resampled to the current capture width, so --max-size / -r stop deciding whether it can be found. The factor (capture width / scale_ref) must be inside 0.4–2.5, and the resampled template must fit the image it is searched in; either being false is a script error and the step fails immediately instead of polling to its timeout and reporting 'not found'.",
+          "name": "scale_ref",
+          "type": "int"
+        },
+        {
+          "description": "Alias of confidence.",
+          "name": "similarity",
+          "type": "float"
+        },
+        {
+          "description": "Run when found.",
+          "name": "steps",
+          "type": "array"
+        },
+        {
+          "description": "Alias of image/text: the value to look for when neither names it.",
+          "name": "target",
+          "type": "string"
+        },
+        {
+          "description": "String, for find text.",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "description": "Alias of find.",
+          "name": "type",
+          "type": "string"
+        },
+        {
+          "description": "Search budget.",
+          "name": "wait_timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Poll for a match and run `steps` on a hit, `else` otherwise. Never fails on a miss."
+    },
+    {
+      "action": "if_pixel",
+      "category": "flow",
+      "fields": [
+        {
+          "description": "#rrggbb expected colour.",
+          "name": "color",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Pixel x.",
+          "name": "x",
+          "required": true,
+          "type": "integer"
+        },
+        {
+          "description": "Pixel y.",
+          "name": "y",
+          "required": true,
+          "type": "integer"
+        },
+        {
+          "description": "Run otherwise.",
+          "name": "else",
+          "type": "array"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Run on a match.",
+          "name": "steps",
+          "type": "array"
+        },
+        {
+          "default": "0",
+          "description": "Per-channel distance.",
+          "name": "tolerance",
+          "type": "integer"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Compare one pixel and run `steps` or `else`."
+    },
+    {
+      "action": "if_window",
+      "category": "window",
+      "fields": [
+        {
+          "description": "{title,class} selector.",
+          "name": "window",
+          "required": true,
+          "type": "object"
+        },
+        {
+          "description": "Run otherwise.",
+          "name": "else",
+          "type": "array"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "absent inverts the condition.",
+          "enum": [
+            "absent",
+            "not_exists"
+          ],
+          "name": "mode",
+          "type": "string"
+        },
+        {
+          "description": "Run when the condition holds.",
+          "name": "steps",
+          "type": "array"
+        },
+        {
+          "description": "Alias of wait_timeout, used when wait_timeout is absent.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "description": "Search budget.",
+          "name": "wait_timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Wait for a window to appear (or, with mode absent, disappear) and branch.",
+      "x11_only": true
+    },
+    {
+      "action": "key",
+      "category": "keyboard",
+      "fields": [
+        {
+          "description": "The chord.",
+          "name": "keys",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Press a key chord, e.g. \"ctrl-c\", \"Return\", \"alt+F4\"."
+    },
+    {
+      "action": "log",
+      "category": "system",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "The text (or `text`).",
+          "name": "message",
+          "type": "string"
+        },
+        {
+          "description": "Alias of message.",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Append a line to the run log (returned as `log`)."
+    },
+    {
+      "action": "loop",
+      "category": "flow",
+      "fields": [
+        {
+          "default": "1",
+          "description": "Iterations.",
+          "name": "count",
+          "type": "integer"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Loop until the run is aborted (Ctrl+C, /automation/abort). Ignores count.",
+          "name": "forever",
+          "type": "boolean"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "The body.",
+          "name": "steps",
+          "type": "array"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Repeat `steps` count times, or forever with `forever: true`."
+    },
+    {
+      "action": "move",
+      "category": "pointer",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Client-area x.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client-area y.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Warp the pointer without clicking."
+    },
+    {
+      "action": "notify",
+      "category": "system",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "default": "Action complete.",
+          "description": "Body.",
+          "name": "message",
+          "type": "string"
+        },
+        {
+          "default": "Zen-Cap",
+          "description": "Notification title.",
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Desktop notification (notify-send)."
+    },
+    {
+      "action": "ocr",
+      "category": "vision",
+      "fields": [
+        {
+          "description": "Button for `then: click`.",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "OCR language override.",
+          "name": "language",
+          "type": "string"
+        },
+        {
+          "description": "OCR model override.",
+          "name": "model",
+          "type": "string"
+        },
+        {
+          "description": "x offset applied to a `then` action.",
+          "name": "offset_x",
+          "type": "integer"
+        },
+        {
+          "description": "y offset applied to a `then` action.",
+          "name": "offset_y",
+          "type": "integer"
+        },
+        {
+          "description": "Write the matched text box image here.",
+          "name": "output",
+          "type": "string"
+        },
+        {
+          "description": "Restrict the search area.",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "description": "Alias for text.",
+          "name": "target",
+          "type": "string"
+        },
+        {
+          "description": "String to find (or `target`).",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "default": "none",
+          "description": "Act on the match immediately.",
+          "enum": [
+            "click",
+            "move",
+            "none"
+          ],
+          "name": "then",
+          "type": "string"
+        },
+        {
+          "default": "10s",
+          "description": "Search budget.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "returns": {
+        "bounds": {
+          "h": 20,
+          "w": 60,
+          "x": 800,
+          "y": 220
+        },
+        "confidence": 0.91,
+        "x": 812,
+        "y": 233
+      },
+      "summary": "Like find_text but with the model selection exposed, and an optional crop of the matched text box."
+    },
+    {
+      "action": "release",
+      "category": "pointer",
+      "fields": [
+        {
+          "default": "left",
+          "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
+          "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Client-area x.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client-area y.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Release a button at a point (end of a manual drag). Releasing an unheld button is a no-op."
+    },
+    {
+      "action": "run",
+      "category": "system",
+      "fields": [
+        {
+          "description": "The command line.",
+          "name": "command",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Variable to store the command's output in (the first 8 KiB; the step data names it `output_truncated` when the rest was dropped). The step data carries the output either way; this only sets the variable.",
+          "name": "output",
+          "type": "string"
+        },
+        {
+          "default": "10s",
+          "description": "Kill the command after this long.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Run a shell command with bash -c. NOT covered by deny_api_input: it injects no X input."
+    },
+    {
+      "action": "screenshot",
+      "category": "vision",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Also return the PNG as base64 in the step data, capped by api_max_inline_bytes (over the cap the step says so and keeps the path). Once the run's 16 MiB trace byte budget is spent, the trace entry keeps path/size and `data_dropped_bytes` instead of the image.",
+          "name": "inline",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Path under the output dir, or an absolute path. Empty = dated file in \u003coutput_dir\u003e/automations/.",
+          "name": "output",
+          "type": "string"
+        },
+        {
+          "description": "\"x,y,w,h\" or a shorthand (TL/BR/full…) resolved against the captured area.",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "returns": {
+        "base64": "…",
+        "bytes": 41233,
+        "encoding": "base64",
+        "height": 1080,
+        "path": "/abs/shot.png",
+        "truncated": false,
+        "width": 1920
+      },
+      "summary": "Capture the target to a PNG. Runs no pipeline: no clipboard, no upload, no overlay."
+    },
+    {
+      "action": "scroll",
+      "category": "pointer",
+      "fields": [
+        {
+          "description": "Scroll direction.",
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ],
+          "name": "direction",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "default": "3",
+          "description": "Ticks, clamped to 50.",
+          "name": "amount",
+          "type": "integer"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "Client-area x; defaults to the last match, then the centre.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client-area y; defaults to the last match, then the centre.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Scroll wheel clicks at a point (X buttons 4-7)."
+    },
+    {
+      "action": "stop",
+      "category": "flow",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Why.",
+          "name": "message",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "End the run here. Reported as success with `stopped: true`. In a restarting run (`--loop`, or `loop: true` over HTTP) it ends the loop, not just the round: this is how a script says it is done for today."
+    },
+    {
+      "action": "type",
+      "category": "keyboard",
+      "fields": [
+        {
+          "description": "The literal text.",
+          "name": "text",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "default": "200",
+          "description": "Runes per XTEST batch; the abort channel is checked between batches.",
+          "name": "chunk_runes",
+          "type": "integer"
+        },
+        {
+          "default": "12ms",
+          "description": "Per-key delay.",
+          "name": "delay",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": true,
+      "summary": "Type text through XTEST. Chunked so a long paste stays cancellable."
+    },
+    {
+      "action": "var",
+      "category": "flow",
+      "fields": [
+        {
+          "description": "Variable name.",
+          "name": "name",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Value; strings may reference other variables.",
+          "name": "value",
+          "type": "any"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Set a variable, readable as ${name} by later steps in the same request."
+    },
+    {
+      "action": "wait",
+      "category": "waiting",
+      "fields": [
+        {
+          "default": "1s",
+          "description": "How long.",
+          "name": "duration",
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Sleep. Cancellable."
+    },
+    {
+      "action": "wait_until",
+      "category": "waiting",
+      "fields": [
+        {
+          "description": "What to wait for. window and window_gone need an x11 or vfb backend; image/text/pixel work on every backend.",
+          "enum": [
+            "window",
+            "window_gone",
+            "image",
+            "text",
+            "pixel"
+          ],
+          "name": "wait_for",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "#rrggbb, for wait_for pixel.",
+          "name": "color",
+          "type": "string"
+        },
+        {
+          "default": "0.9",
+          "description": "Match threshold for wait_for image.",
+          "name": "confidence",
+          "type": "float"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Template path, for wait_for image.",
+          "name": "image",
+          "type": "string"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Restrict the search area (see `screenshot`).",
+          "name": "region",
+          "type": "string"
+        },
+        {
+          "description": "Width (px) the template was cropped from (see `find_image`): the factor it implies is checked against the plausible band and a bad one fails the step at once.",
+          "name": "scale_ref",
+          "type": "int"
+        },
+        {
+          "description": "Alias of confidence.",
+          "name": "similarity",
+          "type": "float"
+        },
+        {
+          "description": "Alias for image/text, depending on wait_for.",
+          "name": "target",
+          "type": "string"
+        },
+        {
+          "description": "Text to look for, for wait_for text.",
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "default": "10s",
+          "description": "Give up after this long.",
+          "name": "timeout",
+          "type": "string"
+        },
+        {
+          "default": "0",
+          "description": "Per-channel colour distance.",
+          "name": "tolerance",
+          "type": "integer"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "{title,class} selector, for wait_for window/window_gone. Defaults to the script's own window selector.",
+          "name": "window",
+          "type": "object"
+        },
+        {
+          "description": "Pixel x, for wait_for pixel.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Pixel y, for wait_for pixel.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Block until a condition holds, instead of the agent polling over HTTP. Bounded by `timeout` and by the run's hard ceiling."
+    },
+    {
+      "action": "window",
+      "category": "window",
+      "fields": [
+        {
+          "description": "What to do.",
+          "enum": [
+            "activate",
+            "close",
+            "minimize",
+            "maximize",
+            "fullscreen",
+            "restore",
+            "raise",
+            "lower",
+            "geometry"
+          ],
+          "name": "mode",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Width, for mode geometry.",
+          "name": "offset_x",
+          "type": "integer"
+        },
+        {
+          "description": "Height, for mode geometry.",
+          "name": "offset_y",
+          "type": "integer"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "{title,class} selector; defaults to the run's window.",
+          "name": "window",
+          "type": "object"
+        },
+        {
+          "description": "Client x, for mode geometry.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Client y, for mode geometry.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "injects_input": false,
+      "summary": "Mutate a window (needs an x11 target). Every mode is read-back verified, so a WM that ignored the request is an error, not a silent success.",
+      "x11_only": true
+    },
+    {
+      "action": "window_state",
+      "category": "vision",
+      "fields": [
+        {
+          "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "description": "Jump target for a `goto` in the same step list.",
+          "name": "label",
+          "type": "string"
+        },
+        {
+          "description": "Condition expression; the step is skipped when it is false.",
+          "name": "when",
+          "type": "string"
+        },
+        {
+          "description": "{title,class} selector; defaults to the run's window.",
+          "name": "window",
+          "type": "object"
+        }
+      ],
+      "injects_input": false,
+      "returns": {
+        "geometry": {
+          "h": 600,
+          "w": 800,
+          "x": 100,
+          "y": 100
+        },
+        "id": 4194305,
+        "id_hex": "0x400001",
+        "state": {
+          "fullscreen": true
+        },
+        "title": "Preview"
+      },
+      "summary": "Read back what the window manager actually did: geometry, mapped state, _NET_WM_STATE atoms.",
+      "x11_only": true
+    }
+  ],
+  "step_schema": [
+    {
+      "description": "What to do; see `actions`.",
+      "name": "action",
+      "type": "string"
+    },
+    {
+      "description": "Scroll tick count.",
+      "name": "amount",
+      "type": "integer"
+    },
+    {
+      "description": "Arguments for `call`.",
+      "name": "args",
+      "type": "object"
+    },
+    {
+      "description": "Pointer button.",
+      "name": "button",
+      "type": "string"
+    },
+    {
+      "description": "Runes per `type` batch.",
+      "name": "chunk_runes",
+      "type": "integer"
+    },
+    {
+      "description": "Gap between repeated clicks.",
+      "name": "click_gap",
+      "type": "string"
+    },
+    {
+      "description": "Click repeat count.",
+      "name": "clicks",
+      "type": "integer"
+    },
+    {
+      "description": "Expected #rrggbb colour.",
+      "name": "color",
+      "type": "string"
+    },
+    {
+      "description": "Shell command for `run`.",
+      "name": "command",
+      "type": "string"
+    },
+    {
+      "description": "Template match threshold, 0..1.",
+      "name": "confidence",
+      "type": "float"
+    },
+    {
+      "description": "Loop iterations.",
+      "name": "count",
+      "type": "integer"
+    },
+    {
+      "description": "Per-key delay for `type`.",
+      "name": "delay",
+      "type": "string"
+    },
+    {
+      "description": "Scroll direction.",
+      "name": "direction",
+      "type": "string"
+    },
+    {
+      "description": "Duration string, e.g. 500ms, 2s.",
+      "name": "duration",
+      "type": "string"
+    },
+    {
+      "description": "Nested steps for the false branch.",
+      "name": "else",
+      "type": "array"
+    },
+    {
+      "description": "false = the engine skips this step without running it (the editor's checkbox); absent = enabled.",
+      "name": "enabled",
+      "type": "bool"
+    },
+    {
+      "description": "What if_found looks for.",
+      "name": "find",
+      "type": "string"
+    },
+    {
+      "description": "Loop until aborted (unbounded `loop`).",
+      "name": "forever",
+      "type": "bool"
+    },
+    {
+      "description": "Template image path.",
+      "name": "image",
+      "type": "string"
+    },
+    {
+      "description": "Return the captured PNG as base64 in the step data (`screenshot`), capped by api_max_inline_bytes (the cap is measured on the base64 text, which is 4/3 of the file).",
+      "name": "inline",
+      "type": "bool"
+    },
+    {
+      "description": "Key chord.",
+      "name": "keys",
+      "type": "string"
+    },
+    {
+      "description": "Jump target for goto.",
+      "name": "label",
+      "type": "string"
+    },
+    {
+      "description": "OCR language.",
+      "name": "language",
+      "type": "string"
+    },
+    {
+      "description": "Notification or log text.",
+      "name": "message",
+      "type": "string"
+    },
+    {
+      "description": "Sub-operation selector.",
+      "name": "mode",
+      "type": "string"
+    },
+    {
+      "description": "OCR model.",
+      "name": "model",
+      "type": "string"
+    },
+    {
+      "description": "Variable name to store a result in.",
+      "name": "name",
+      "type": "string"
+    },
+    {
+      "description": "Skip the raise+activate before a click.",
+      "name": "no_activate",
+      "type": "bool"
+    },
+    {
+      "description": "Offset applied to a `then` action; width for `window: geometry`.",
+      "name": "offset_x",
+      "type": "integer"
+    },
+    {
+      "description": "Offset applied to a `then` action; height for `window: geometry`.",
+      "name": "offset_y",
+      "type": "integer"
+    },
+    {
+      "description": "Output file path.",
+      "name": "output",
+      "type": "string"
+    },
+    {
+      "description": "Capture/search region.",
+      "name": "region",
+      "type": "string"
+    },
+    {
+      "description": "Interpret coordinates relative to the last match.",
+      "name": "relative",
+      "type": "bool"
+    },
+    {
+      "description": "Width (px) an image template was cut at; the matcher resamples it to the current capture width, so mirror/window size stops deciding whether a match is possible. A factor outside 0.4–2.5 is refused as a script error, not searched at 1:1.",
+      "name": "scale_ref",
+      "type": "integer"
+    },
+    {
+      "description": "Alias of confidence; `confidence` wins when both are set.",
+      "name": "similarity",
+      "type": "float"
+    },
+    {
+      "description": "Nested step list.",
+      "name": "steps",
+      "type": "array"
+    },
+    {
+      "description": "Alias of image/text; also goto/call/file target.",
+      "name": "target",
+      "type": "string"
+    },
+    {
+      "description": "Literal text payload.",
+      "name": "text",
+      "type": "string"
+    },
+    {
+      "description": "Act on a match: click or move.",
+      "name": "then",
+      "type": "string"
+    },
+    {
+      "description": "Deadline for this step.",
+      "name": "timeout",
+      "type": "string"
+    },
+    {
+      "description": "Notification title.",
+      "name": "title",
+      "type": "string"
+    },
+    {
+      "description": "Per-channel colour distance.",
+      "name": "tolerance",
+      "type": "integer"
+    },
+    {
+      "description": "Alias of find.",
+      "name": "type",
+      "type": "string"
+    },
+    {
+      "description": "Variable value.",
+      "name": "value",
+      "type": "any"
+    },
+    {
+      "description": "Condition for wait_until.",
+      "name": "wait_for",
+      "type": "string"
+    },
+    {
+      "description": "Poll budget for the if_* actions.",
+      "name": "wait_timeout",
+      "type": "string"
+    },
+    {
+      "description": "Condition guarding the step.",
+      "name": "when",
+      "type": "string"
+    },
+    {
+      "description": "{title,class} window selector.",
+      "name": "window",
+      "type": "object"
+    },
+    {
+      "description": "Primary x coordinate (target space).",
+      "name": "x",
+      "type": "any"
+    },
+    {
+      "description": "Secondary x (drag end).",
+      "name": "x2",
+      "type": "any"
+    },
+    {
+      "description": "Primary y coordinate (target space).",
+      "name": "y",
+      "type": "any"
+    },
+    {
+      "description": "Secondary y (drag end).",
+      "name": "y2",
+      "type": "any"
+    }
+  ]
+}

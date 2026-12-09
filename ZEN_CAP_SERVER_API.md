@@ -243,9 +243,16 @@ display can no longer inject into each other's clicks. Details:
 
 ### `GET /automation/actions` — learn the vocabulary
 
-The machine-readable catalog of every action, its fields, types, enums, defaults and
-example `data` payloads, plus the wire schema of a step. It is generated from the
-engine's own dispatch table, so it cannot be out of date.
+The machine-readable catalog of every action, its `category` (the editor palette's
+grouping: pointer, keyboard, waiting, vision, window, flow, system), its fields,
+types, enums, defaults and example `data` payloads, plus the wire schema of a
+step. Every action also carries the common `enabled` bool: `false` makes the
+engine skip the step without running it (the editor's checkbox), honoured
+alike in YAML scripts and in these request bodies. It is generated from
+`pkg/autodsl`'s tables — **the same `Catalog()` data the `cmd/autopad` GUI builds its
+property forms from**, so this endpoint and the editor cannot teach two dialects — and
+`TestDSLActionSetMatchesDispatcher` (root module) fails if that table and the engine's
+dispatch tables disagree, so it cannot be out of date.
 
 ```bash
 curl -s localhost:4444/automation/actions | jq -r '.actions[].action'
@@ -259,10 +266,12 @@ curl -s localhost:4444/automation/actions | jq '.actions[] | select(.action=="sc
     {
       "action": "scroll",
       "summary": "Scroll wheel clicks at a point (X buttons 4-7).",
+      "category": "pointer",
       "injects_input": true,
       "fields": [
         { "name": "direction", "type": "string", "description": "Scroll direction.", "required": true, "enum": ["up", "down", "left", "right"] },
-        { "name": "amount", "type": "integer", "description": "Ticks, clamped to 50.", "default": "3" }
+        { "name": "amount", "type": "integer", "description": "Ticks, clamped to 50.", "default": "3" },
+        { "name": "enabled", "type": "bool", "description": "false = the engine skips this step without running it (the editor's checkbox). Default true." }
       ]
     }
   ],
@@ -790,7 +799,7 @@ agent normally has to guess at: is this body even a script?
 curl -s -X POST $BASE/automation/validate -d '{"script":"Auto Save Shopee"}'
 # {"status":"success","ok":true,"script":"Auto Save Shopee","dir":"…/automations","steps":7}
 curl -s -X POST $BASE/automation/validate -d '{"steps":[{"action":"wait_until","wait_for":"window"}]}'
-# {"status":"error","ok":false,"steps":1,"error":"step 0: action \"wait_until\" needs at least one of window or image or text or color","code":"bad_request"}
+# {"status":"error","ok":false,"steps":1,"error":"step 0: action \"wait_until\" needs at least one of window or image or text or color or target","code":"bad_request"}
 ```
 
 | request | meaning |

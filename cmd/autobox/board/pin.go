@@ -5,38 +5,40 @@ import (
 	"fmt"
 	"image"
 	"math"
+
+	"autodsl"
 )
 
-// maxScaleFactor mirrors the engine's own refusal band:
-// pkg/automation/finder.go:189 declares `const maxScaleFactor = 4.0` and
-// checkScale (finder.go:196) rejects any resample factor outside
+// maxScaleFactor/minScaleFactor are the engine's own refusal band, forwarded
+// from pkg/autodsl/consts.go (MaxScaleFactor, plan step 6): checkScale
+// (pkg/automation/finder.go) rejects any resample factor outside
 // [1/maxScaleFactor, maxScaleFactor]. The fixture refuses the *same* band in
 // ResolveRender so an out-of-band pin is a loud error at pin time instead of
 // a permanent errPermanentMatch inside the engine later (FM3/FM17).
 const (
-	maxScaleFactor = 4.0
+	maxScaleFactor = autodsl.MaxScaleFactor
 	minScaleFactor = 1.0 / maxScaleFactor
 )
 
-// plausibleScaleMin/plausibleScaleMax mirror the ENGINE's *step-level* band:
-// pkg/automation/actions.go:1291-1292 declares
+// plausibleScaleMin/plausibleScaleMax are the ENGINE's *step-level* band,
+// forwarded from pkg/autodsl/consts.go (PlausibleScaleMin/Max, plan step 6):
 //
-//	plausibleScaleMin = 0.4
-//	plausibleScaleMax = 2.5
+//	PlausibleScaleMin = 0.4
+//	PlausibleScaleMax = 2.5
 //
 // and ExecContext.templateScale (actions.go:1301 — the function run.go's
 // scale path calls) rejects any factor outside it as a PERMANENT script error
 // (errPermanentMatch: every frame computes the same wrong factor, so the poll
 // loop fails fast rather than retrying). That refusal — not the wider matcher
 // band above — is what ViewPin.engine_scale_in_band means (§4.3: "false => the
-// engine WILL refuse (actions.go:1291)"), so it is the band the field is
+// engine WILL refuse (pkg/autodsl/consts.go)"), so it is the band the field is
 // computed against. The two bands are NESTED (0.25..4.0 ⊃ 0.4..2.5), which is
 // why the pin-time 400 (checkBand) and this flag can disagree: a factor of
 // 0.372 is pinnable and engine-refusable, and the ledger says so with
 // checks.scaleRefOutOfBand (warn) while scaleRefUnmatchable stays quiet.
 const (
-	plausibleScaleMin = 0.4
-	plausibleScaleMax = 2.5
+	plausibleScaleMin = autodsl.PlausibleScaleMin
+	plausibleScaleMax = autodsl.PlausibleScaleMax
 )
 
 // Fit values (§4.2). The zero value / empty string means engine_scale.
@@ -214,7 +216,7 @@ func NewPin(id string, src *PinImage, o PinOpts) (*Pin, error) {
 // Errors:
 //   - capture-dependent fits with captureW <= 0;
 //   - any resulting scale outside [1/maxScaleFactor, maxScaleFactor] — the
-//     engine's own refusal band (pkg/automation/finder.go:189) — the error
+//     engine's own refusal band (pkg/autodsl/consts.go) — the error
 //     names maxScaleFactor so the reader can grep it.
 func (p *Pin) ResolveRender(captureW int) error {
 	switch p.Fit {
@@ -254,7 +256,7 @@ func (p *Pin) ResolveRender(captureW int) error {
 // the engine uses so a NaN can never sneak through a range test).
 func (p *Pin) checkBand(f float64) error {
 	if !(f >= minScaleFactor && f <= maxScaleFactor) {
-		return fmt.Errorf("pin %q: scale %g is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [%g, %g] (pkg/automation/finder.go:189) — the engine would refuse this template, so the fixture refuses it at pin time", p.ID, f, minScaleFactor, maxScaleFactor)
+		return fmt.Errorf("pin %q: scale %g is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [%g, %g] (pkg/autodsl/consts.go) — the engine would refuse this template, so the fixture refuses it at pin time", p.ID, f, minScaleFactor, maxScaleFactor)
 	}
 	return nil
 }

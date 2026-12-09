@@ -70,7 +70,8 @@ func TestResolveRenderWholeFrame1to1(t *testing.T) {
 }
 
 // Row-4 gate, third clause: a scale outside 0.25..4.0 (the engine's own
-// refusal band, pkg/automation/finder.go:189) must be an error NAMING
+// refusal band, pkg/autodsl/consts.go MaxScaleFactor, enforced by checkScale)
+// must be an error NAMING
 // maxScaleFactor.
 func TestResolveRenderOutOfBandNamesMaxScaleFactor(t *testing.T) {
 	cases := []struct {
@@ -92,7 +93,7 @@ func TestResolveRenderOutOfBandNamesMaxScaleFactor(t *testing.T) {
 				t.Fatalf("ResolveRender(%d) = nil, want out-of-band error", tc.captureW)
 			}
 			if !strings.Contains(err.Error(), "maxScaleFactor") {
-				t.Errorf("error %q must name maxScaleFactor (finder.go:189 band)", err)
+				t.Errorf("error %q must name maxScaleFactor (autodsl/consts.go band)", err)
 			}
 		})
 	}

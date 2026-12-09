@@ -254,11 +254,11 @@ lab geometry (300×200 window at +120+520, sprite at client (60,100)) and pins b
 `round(112*300/682) = 49` px while the screen shows 112 px — the same guaranteed miss, mirrored.
 
 **Two bands — which one `engine_scale_in_band` reports.** The **OUTER** band is the matcher's own
-`checkScale` guard, `0.25..4.0` (`maxScaleFactor`, `pkg/automation/finder.go:189`): the FIXTURE
-refuses it at pin time with a 400 naming `maxScaleFactor` (`board/pin.go:17-18` mirrors it), so a
+`checkScale` guard, `0.25..4.0` (`MaxScaleFactor`, `pkg/autodsl/consts.go`): the FIXTURE
+refuses it at pin time with a 400 naming `maxScaleFactor` (`board/pin.go` mirrors it), so a
 pin whose factor is outside it never reaches the board at all. The **INNER** band is the
-step-level `0.4..2.5` (`plausibleScaleMin/Max`, `pkg/automation/actions.go:1291-1292`, applied by
-`templateScale` at `:1301`): that is what `ViewPin.engine_scale_in_band` reports, and what the
+step-level `0.4..2.5` (`PlausibleScaleMin/Max`, `pkg/autodsl/consts.go`, applied by
+`templateScale` at `actions.go:1301`): that is what `ViewPin.engine_scale_in_band` reports, and what the
 ENGINE refuses at run time — permanently, on every frame. The nesting is the point: a factor in
 `0.25..0.4` or `2.5..4.0` is pinnable but unrunnable, and `checks.scaleRefOutOfBand` (warn) is the
 light for that band while `scaleRefUnmatchable` stays quiet:
@@ -268,7 +268,7 @@ curl -s -XPOST http://127.0.0.1:4446/pins -d '{"id":"b","image":"autobox://imgs/
 # {"engine_scale":0.372,"engine_scale_in_band":false}  <- pinnable, and the engine WILL refuse it;
 #                                                        /health now carries scaleRefOutOfBand (warn)
 curl -s -XPOST http://127.0.0.1:4446/pins -d '{"id":"b2","image":"autobox://imgs/play_button.png","at":[10,760],"scale_ref_w":1860}'
-# 400 {"code":"bad_request","error":"pin \"b2\": scale 0.2 is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [0.25, 4] (pkg/automation/finder.go:189) — the engine would refuse this template, so the fixture refuses it at pin time"}
+# 400 {"code":"bad_request","error":"pin \"b2\": scale 0.2 is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [0.25, 4] (pkg/autodsl/consts.go) — the engine would refuse this template, so the fixture refuses it at pin time"}
 #      ^ the pin is named ONCE (the api wrapper used to repeat the `pin "b2":` the board error already carries)
 ```
 

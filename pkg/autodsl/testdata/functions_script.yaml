@@ -1,0 +1,24 @@
+# Fixture for K9(d): a `functions:` block in testdata. Before this file no
+# fixture had one, so the merged key-order walk in
+# TestNoOpEditKeepsCommentsAndKeyOrder never visited the functions mapping.
+# Authored in the encoder's shape (2-space indent, one space before an inline
+# comment, no blank lines), carrying both comment kinds: whole-line blocks
+# (visible to the old line-based counter) and inline comments on keys, values
+# and steps (invisible to it — the K9 gap).
+name: Functions Fixture
+steps:
+  - action: log
+    message: main path # inline on the main step's message value
+    label: start
+  # whole-line comment between the steps:
+  - action: log
+    message: call the helper
+    target: click_save # inline on the target value
+functions:
+  click_save:
+    - action: click
+      x: 10
+      y: 20 # inline on y inside the function body
+    # whole-line comment inside the function body
+    - action: wait
+      duration: 1s # inline on the duration value

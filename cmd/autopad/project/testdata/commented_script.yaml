@@ -1,0 +1,38 @@
+# NOTE: this file is a COPY of pkg/autodsl/testdata/commented_script.yaml (plan step 12).
+# It is duplicated on purpose so the pure autopad module stays self-contained: a nested
+# module cannot read a sibling module's testdata, and the Rows-vs-Flatten and delete/undo
+# tests want the fixture's typo/anchor/comment shapes. Keep the two copies identical.
+
+# Canonical fixture for the yaml.Node editing kernel (plan step 8b).
+# It is authored in the shape the yaml.v3 encoder emits, so
+# TestNoOpEncodeIsByteIdenticalOnCanonicalFixture can demand byte identity:
+# 2-space indent, one space before an inline comment, no blank lines.
+name: Commented Example
+target:
+  type: x11
+window:
+  class: zen-cap
+steps:
+  - action: log
+    message: starting the round # inline on the message value
+    label: start
+  # The next step is commented out, whole:
+  #- action: notify
+  #  title: "Success"
+  - action: loop
+    count: 3
+    steps:
+      - action: if_found
+        type: image
+        target: templates/save.png
+        similarty: 0.42
+        steps:
+          - action: click
+            x: -1
+            y: -1
+        else:
+          - action: wait
+            duration: 1s
+  - action: wait
+    duration: 2s
+    steps: []

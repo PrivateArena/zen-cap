@@ -121,6 +121,13 @@ func TestValidateSteps(t *testing.T) {
 		{Action: "scroll", Direction: "down", Amount: 3},
 		{Action: "wait_until", WaitFor: "window", Window: &WindowTarget{Title: "x"}},
 		{Action: "wait_until", WaitFor: "pixel", X: 1, Y: 2, Color: "#000000"},
+		// R3: the engine has ALWAYS accepted `target` as the alias for image
+		// (actions.go:1431) and for text (actions.go:1461); validation and the
+		// anyOf group used to refuse the shape anyway, so
+		// `wait_until: {wait_for: image, target: x.png}` was a dead step through
+		// the CLI while alive through a direct ExecuteStep. Documented now.
+		{Action: "wait_until", WaitFor: "image", Target: "x.png"},
+		{Action: "wait_until", WaitFor: "text", Target: "hello"},
 		{Action: "window", Mode: "fullscreen"},
 		{Action: "type", Text: "hello"},
 		{Action: "key", Keys: "ctrl-c"},

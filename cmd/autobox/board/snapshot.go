@@ -61,7 +61,7 @@ type PinView struct {
 	// scale_ref_w) — false means checks.pinNotAtEngineScale (error) fires.
 	AtEngineScale bool
 	// EngineScaleInBand: the engine's f is inside the plausibleScale band
-	// 0.4..2.5 (pkg/automation/actions.go:1291-1292, applied by templateScale
+	// 0.4..2.5 (pkg/autodsl/consts.go, applied by templateScale
 	// at actions.go:1301) — false means the engine WILL refuse this template,
 	// permanently, on every frame (FM17). NOT the matcher's wider
 	// 1/maxScaleFactor..maxScaleFactor band: the fixture already refuses that
@@ -171,7 +171,7 @@ func (b *Board) viewPin(p *Pin, geo Geometry, client Rect) PinView {
 	// engine scale (they are not painted at all).
 	pv.AtEngineScale = p.RenderW > 0 &&
 		p.RenderW == RecommendedRenderW(p.NaturalW, b.CaptureW, p.ScaleRefW)
-	// The ENGINE's refusal band (actions.go:1291-1292 plausibleScaleMin/Max),
+	// The ENGINE's refusal band (pkg/autodsl/consts.go plausibleScaleMin/Max),
 	// which is what this field promises (§4.3). The positive form is the
 	// NaN-safe one: every comparison against NaN is false, so `f >= lo &&
 	// f <= hi` reports "out of band" for a NaN or a zero scale instead of

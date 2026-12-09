@@ -1,0 +1,11 @@
+# Fixture with an anchored step and an alias of it (plan §10 F7).
+# steps[0] carries the anchor `pause`; steps[1] is an alias of it, so the GUI
+# row for steps[1] renders read-only and SetField refuses it.
+name: Alias Example
+steps:
+  - &pause
+    action: wait
+    duration: 5s
+  - *pause
+  - action: log
+    message: after the alias

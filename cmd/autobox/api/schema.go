@@ -48,7 +48,7 @@ type ViewPin struct {
 	RenderScale       float64    `json:"render_scale"`         // Render[0]/Natural[0]
 	EngineScale       float64    `json:"engine_scale"`         // capture_w/scale_ref_w
 	AtEngineScale     bool       `json:"at_engine_scale"`      // false => checks has pinNotAtEngineScale(error)
-	EngineScaleInBand bool       `json:"engine_scale_in_band"` // false => the engine WILL refuse (actions.go:1291)
+	EngineScaleInBand bool       `json:"engine_scale_in_band"` // false => the engine WILL refuse (pkg/autodsl/consts.go)
 	Visible           bool       `json:"visible"`              // additive (see above)
 	ClientRect        []int      `json:"client_rect"`          // [x,y,w,h] client px
 	Clipped           bool       `json:"clipped"`              // true => part of the pin is outside the client area

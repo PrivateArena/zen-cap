@@ -43,3 +43,19 @@ PKG_CONFIG_PATH="$FFMPEG_ROOT/lib/pkgconfig" \
 CGO_CFLAGS="-I$FFMPEG_ROOT/include" \
 CGO_LDFLAGS="-L$FFMPEG_ROOT/lib -Wl,-rpath,\$ORIGIN/ffmpeg8/lib -Wl,-rpath,$FFMPEG_ROOT/lib -Wl,--disable-new-dtags" \
 go build -o zen-cap .
+
+# autopad (cmd/autopad) is a NESTED module: the build above cannot see it, and
+# the CGO/pkg-config settings exported for the FFmpeg build above would be
+# inherited by it — which is exactly the failure plan F26 is about (a GUI
+# binary linked against libav, dying at exec on a box without the bundle). So
+# the three variables are cleared for it, the same rule cmd/autobox/box.sh and
+# cmd/autopad/pad.sh use (AGENTS.md "Autobox").
+#
+# Build and vet only. `go test` of pkg/autodsl deliberately does NOT live here:
+# this script runs under `set -e`, and a lint-fixture failure in the DSL test
+# suite must never block the operator's binary (plan F33). Tests belong to
+# `cmd/autopad/pad.sh test`, which runs all three module sets.
+cd "$SCRIPT_DIR/cmd/autopad"
+env -u CGO_CFLAGS -u CGO_LDFLAGS -u PKG_CONFIG_PATH go build ./...
+env -u CGO_CFLAGS -u CGO_LDFLAGS -u PKG_CONFIG_PATH go vet ./...
+echo "autopad built and vetted (nested module, ffmpeg env cleared)"

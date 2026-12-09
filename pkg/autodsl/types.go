@@ -1,4 +1,4 @@
-package automation
+package autodsl
 
 type WindowTarget struct {
 	Title string `json:"title,omitempty" yaml:"title,omitempty"`
@@ -20,7 +20,7 @@ type Step struct {
 	Confidence float64     `json:"confidence,omitempty" yaml:"confidence,omitempty"` // 0.0 - 1.0
 	// Similarity is the alias used by AUTOMATION_API.md and by the shipped
 	// example scripts. It was silently dropped before it was ever read, so a
-	// script that asked for 0.75 got the 0.90 default; matchThreshold resolves
+	// script that asked for 0.75 got the 0.90 default; MatchThreshold resolves
 	// the pair, `confidence` winning when both are present.
 	Similarity float64 `json:"similarity,omitempty" yaml:"similarity,omitempty"`
 	Then       string  `json:"then,omitempty" yaml:"then,omitempty"` // click, move, none
@@ -61,11 +61,19 @@ type Step struct {
 	Tolerance   int           `json:"tolerance,omitempty" yaml:"tolerance,omitempty"`
 
 	// Scripting extensions:
-	Label string                 `json:"label,omitempty" yaml:"label,omitempty"`
-	When  string                 `json:"when,omitempty" yaml:"when,omitempty"`
-	Name  string                 `json:"name,omitempty" yaml:"name,omitempty"`
-	Value interface{}            `json:"value,omitempty" yaml:"value,omitempty"`
-	Args  map[string]interface{} `json:"args,omitempty" yaml:"args,omitempty"`
+	Label string `json:"label,omitempty" yaml:"label,omitempty"`
+	When  string `json:"when,omitempty" yaml:"when,omitempty"`
+	// Enabled is the editor's checkbox (§5-D4): a step with `enabled: false`
+	// is skipped by the engine — the skip lives in pkg/automation/engine.go's
+	// executeStepWithControl, which logs and returns nil without interpolating
+	// or dispatching the step. nil (key absent) means ENABLED, so every script
+	// written before this field exists marshals and runs unchanged (the omitempty
+	// invariant asserted by TestNewStepFieldsStayUnwritten in
+	// pkg/automation/manager_test.go).
+	Enabled *bool                  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Name    string                 `json:"name,omitempty" yaml:"name,omitempty"`
+	Value   interface{}            `json:"value,omitempty" yaml:"value,omitempty"`
+	Args    map[string]interface{} `json:"args,omitempty" yaml:"args,omitempty"`
 
 	// Pointer gestures and waits (see AUTOMATION_API.md).
 	//
@@ -84,9 +92,17 @@ type Step struct {
 	ChunkRunes int `json:"chunk_runes,omitempty" yaml:"chunk_runes,omitempty"`
 }
 
-// matchThreshold resolves the visual match threshold for a step. Zero means the
+// IsEnabled reports whether the engine should run this step. nil (the key was
+// never written) means enabled — the two-state field distinguishes "absent"
+// from "explicitly false" exactly so old scripts keep their behaviour.
+// The consumer is pkg/automation/engine.go's executeStepWithControl.
+func (s Step) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+// MatchThreshold resolves the visual match threshold for a step. Zero means the
 // field was not set, so the caller keeps its own default.
-func (s Step) matchThreshold(def float64) float64 {
+func (s Step) MatchThreshold(def float64) float64 {
 	if s.Confidence > 0 {
 		return s.Confidence
 	}

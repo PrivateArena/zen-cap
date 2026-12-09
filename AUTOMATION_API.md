@@ -635,6 +635,9 @@ timeout: 10s           # default 10s
 | `text` | `text:` (or `target:`), optional `language:`/`model:`/`region:` | OCR reads the string |
 | `pixel` | `x:`, `y:`, `color:` (`#rrggbb`), optional `tolerance:` | the pixel matches |
 
+`target:` is accepted as the alias for `image` / `text`, whichever `wait_for` names (the same
+alias `ocr` documents for its `text`) — `wait_for: image, target: tpl.png` waits like `image: tpl.png`.
+
 > **A template must match the state worth acting on — not just something stable-looking.**
 > Two exhibit crops of the same claim plate live under `docs/examples/` (they document,
 > they are not referenced by any script), and both frames are committed under
@@ -917,6 +920,16 @@ y: 200
 when: "${counter} < 5"
 ```
 Supported operators: `<=`, `>=`, `==`, `!=`, `<`, `>` for numbers, booleans, and strings.
+
+### Disabling a step (`enabled`)
+Any step can carry `enabled: false` to make the engine skip it without running it — the persistent form of the editor's checkbox, off in the *script* rather than off in the variable state (that is what `when` is for). An absent key means enabled, so existing scripts are unaffected.
+```yaml
+- action: click
+  x: 100
+  y: 200
+  enabled: false   # skipped: the engine logs "Skipping step click (enabled: false)" and moves on
+```
+This applies to **both transports**: YAML scripts and `POST /automation/exec` / `/automation/run` request bodies honour it alike (`GET /automation/actions` advertises the field). Note the two documented consequences: a disabled step keeps its `label`, so a `goto` to it still resolves and resumes at the *next* step; and the run trace records the skipped step as a success, exactly as the `when` skip does today.
 
 ### Control Flow Jumps (`label` and `goto`)
 You can define custom execution labels and jump to them conditionally or unconditionally, enabling loops, retries, and custom branches.

@@ -226,8 +226,8 @@ func TestDepthUnsupported(t *testing.T) {
 
 func TestScaleRefBands(t *testing.T) {
 	// f = capture_w/scale_ref_w against the engine bands:
-	// plausibleScale 0.4..2.5 (actions.go:1291-1292), matcher 0.25..4.0
-	// (finder.go:189). The matcher band CONTAINS the plausible band, so
+	// plausibleScale 0.4..2.5 (pkg/autodsl/consts.go), matcher 0.25..4.0
+	// (pkg/autodsl/consts.go). The matcher band CONTAINS the plausible band, so
 	// 0.3 trips scaleRefOutOfBand ONLY and 0.1 trips BOTH.
 	for _, tc := range []struct {
 		name            string

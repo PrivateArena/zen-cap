@@ -115,7 +115,7 @@ separate facts. The agent contract is `cmd/autobox/README.md`; the short version
 
 - Build the fixture, never the parent's binary: `cd cmd/autobox && env -u CGO_CFLAGS -u CGO_LDFLAGS -u PKG_CONFIG_PATH go build -o out/autobox .`
   (`./box.sh build` is that line). **Never `go build` into `./zen-cap`** — that is `run.sh`'s watched
-  file; `box.sh service` *copies* it to `out/zen-cap` and runs the copy. `run.env:32` excludes `cmd`
+  file; `box.sh service` *copies* it to `out/zen-cap` and runs the copy. `run.env:36` excludes `cmd`
   from the watcher, so an autobox edit does not restart the live service — do not "verify" by restarting it.
 - Driver, from `cmd/autobox`: `./box.sh build up down status health geometry pins events wait compare shot exec run service e2e wmcheck clean`;
   Xvfb lifecycle `./xvfb.sh up|status|down` (`:99`, 1280x800x24; a non-24 depth is refused).
@@ -135,6 +135,54 @@ separate facts. The agent contract is `cmd/autobox/README.md`; the short version
 - `.scratch/xvfb-lab` stays as the historical harness its findings are cited from, and it is stale in one
   known way: `lab.sh:40` points `SAVE_PNG` at `automations/templates/save.png`, which does not exist —
   `save_december_crop.png` (112×20) is the file that stands in for it.
+
+## Autopad (YAML script editor)
+
+`cmd/autopad` is a second nested Go module (`module autopad`, Gio): the desktop editor for
+`automations/*.yaml`. Its forms and warnings are generated from `pkg/autodsl` — module `autodsl`, a
+**third** nested module (pure Go + `yaml.v3`) that holds the automation *language*: `Step`/`Script`, the
+29-action catalog, validation, the lint, and the comment-preserving `yaml.Node` editing. The operator
+contract is `cmd/autopad/README.md`; the agent facts:
+
+- Three modules, three test commands. `cd pkg/autodsl && env -u DISPLAY go test -count=1 ./...` and
+  `cd cmd/autopad && env -u DISPLAY go test -count=1 ./...` are headless and need the ffmpeg vars
+  **cleared** (`env -u CGO_CFLAGS -u CGO_LDFLAGS -u PKG_CONFIG_PATH`). The root set needs AGENTS.md's
+  four exports and `-p 1`. `cd cmd/autopad && ./pad.sh test` runs all three and prints the display each
+  used; measured: `ok autodsl`, `ok autopad / autopad/project / autopad/ui`, root all `ok`, ending
+  `all three sets green (root set ran -p 1, all sets with DISPLAY unset)`.
+- **A nested module is invisible to `./...`.** Root `go test ./...` does NOT run `pkg/autodsl`'s own
+  tests — that is why the *contract* tests (catalog golden, legacy-message golden, the ast read audit)
+  live in `pkg/automation` and `cmd/autobox`, which the root/`box.sh` sets do run. A test that exists only
+  under `pkg/autodsl/` runs when a command names that module — `pad.sh test` does; `go test ./...` at the
+  root does not.
+- **Editing `pkg/autodsl` restarts the live service — intended.** It is zen-cap's code; `run.sh`'s
+  watcher rebuilds `zen-cap service` from it about 6 s later (§ "Dev loop"). `cmd/**` is excluded
+  (`run.env:36`) and so is `automations/` (P1, same line) — the last one is what makes autopad's
+  Ctrl+S unable to bounce the service. Before P1 the watcher *did* watch the scripts: `run.env`'s old
+  `RUN_WATCH_EXCLUDE_FILE="yaml"` matched nothing and the value is still split unquoted, so the
+  directory entry is the one that holds.
+- **`pkg/autodsl` is the single source for the YAML contract.** A new step field goes in
+  `pkg/autodsl/catalog.go` **and** must be a field the action actually reads —
+  `TestCatalogDocumentsEveryFieldTheActionReads` (root module, `pkg/automation/catalog_reads_audit_test.go`)
+  parses the handler with `go/ast` and refuses a documented-but-unread or read-but-undocumented field, so
+  the form, the lint and `GET /automation/actions` cannot drift from the engine. The GUI renders the
+  result for free; nothing in `cmd/autopad` hand-writes a field list.
+- **The script-level kernel door is `Source.SetScriptField(wire, v)`** (`pkg/autodsl/source.go:1433`,
+  used by `project.Document.SetScriptField` for `name`, `window.*`, `target.*`). Do not loosen
+  `SetField`'s `Ref` contract to reach the root mapping: `lookup` refusing a zero `Ref` is what stops a
+  step write from landing on the script and vice versa. The script path shares the same guards
+  (orphan/rollback, null⇒promotion, merged-parent refusal) by way of `setDotted`/`clearDotted` taking an
+  owner phrase, not a `Ref`.
+- **The variable syntax is `${name}`, not `{{name}}`.** `pkg/automation/eval.go:9` `varRegex` is the
+  authority. The catalog once advertised `{{name}}` in `var.summary`, which would have taught every
+  generated form a syntax the engine does not implement; both catalog goldens caught it **because they
+  run in the root module** (`pkg/automation/catalog_golden_test.go`), not in `pkg/autodsl` — the
+  argument for putting contract tests where `go test ./...` reaches.
+- Never `go build` into `./zen-cap` (the watched file); autopad builds into `cmd/autopad/out/`. `pad.sh
+  run` opens a window on `$DISPLAY` and is a human verb — the agent-safe probe is `./pad.sh selftest`
+  (`selftest ok`, rc 0, no window, plan F34). `./build.sh` now builds *and vets* `cmd/autopad` after the
+  zen-cap build, and deliberately does not test `pkg/autodsl` there (plan F33: `set -e` would let a
+  lint-fixture failure block the operator's binary).
 
 ## Image-match / click testing under Xvfb
 

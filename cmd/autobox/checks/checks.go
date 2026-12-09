@@ -20,12 +20,13 @@
 // (sandbox.CheckInput) is adapted to these types by row 28's run.go wiring —
 // see RunView, which consumes the same *board.View the Checker receives.
 //
-// Engine facts quoted in messages are cross-referenced but NEVER imported
-// (different module); the locators were re-verified against the tree when
+// Engine facts quoted in messages are cross-referenced; the shared numeric
+// bands are now IMPORTED from pkg/autodsl (plan step 6) instead of mirrored,
+// the locators were re-verified against the tree when
 // this file was written:
 //
-//   - plausibleScaleMin/Max = 0.4/2.5 — pkg/automation/actions.go:1291-1292
-//   - maxScaleFactor = 4.0 (band [1/4.0, 4.0]) — pkg/automation/finder.go:189
+//   - plausibleScaleMin/Max = 0.4/2.5 — pkg/autodsl/consts.go (PlausibleScale*)
+//   - maxScaleFactor = 4.0 (band [1/4.0, 4.0]) — pkg/autodsl/consts.go (MaxScaleFactor)
 //   - templateScale — pkg/automation/actions.go:1301
 //   - visibleClip (black paste for the off-screen part) — pkg/target/x11.go:168
 //   - largest-match window selection — pkg/automation/windows.go:319-321
@@ -38,6 +39,7 @@ import (
 	"strings"
 
 	"autobox/board"
+	"autodsl"
 )
 
 // Level values for Check.Level. sandbox.stampChecks treats "" as "warn";
@@ -48,15 +50,15 @@ const (
 	LevelInfo  = "info"
 )
 
-// Engine band constants, mirroring (not importing) the parent. Each mirrors
-// the engine fact named in its comment; the locators were verified against
-// the current tree (see package doc).
+// Engine band constants, forwarded from pkg/autodsl/consts.go (plan step 6):
+// the same numbers the engine refuses with, one source across modules. Only
+// the fixture-local heuristic below stays a literal here.
 const (
-	plausibleScaleMin = 0.4  // pkg/automation/actions.go:1291 plausibleScaleMin
-	plausibleScaleMax = 2.5  // pkg/automation/actions.go:1292 plausibleScaleMax
-	maxScaleFactor    = 4.0  // pkg/automation/finder.go:189 maxScaleFactor
-	minScaleFactor    = 0.25 // 1/maxScaleFactor, checkScale's lower edge (finder.go:199)
-	minTemplateDimPx  = 8    // row 22: "<8 px min dim" after scale
+	plausibleScaleMin = autodsl.PlausibleScaleMin // the engine's step-level band
+	plausibleScaleMax = autodsl.PlausibleScaleMax
+	maxScaleFactor    = autodsl.MaxScaleFactor // the matcher's resample band
+	minScaleFactor    = 1.0 / maxScaleFactor   // checkScale's lower edge
+	minTemplateDimPx  = 8                      // row 22: "<8 px min dim" after scale
 	// depth/BPP allow-list: xwindow.New refuses everything outside
 	// {(24,32),(32,32)} (plan row 14, FM30).
 )
@@ -510,7 +512,7 @@ func checkDepthUnsupported(f facts) []Check {
 
 // checkScaleRefOutOfBand (warn, FM17) — the engine's templateScale refuses
 // f = capture_w/scale_ref_w outside plausibleScaleMin..plausibleScaleMax =
-// 0.4..2.5 PERMANENTLY (pkg/automation/actions.go:1291-1292): every frame
+// 0.4..2.5 PERMANENTLY (pkg/autodsl/consts.go): every frame
 // computes the same wrong factor. The negated comparison form mirrors
 // checkScale so a NaN can never pass a range test (finder.go:196 comment).
 func checkScaleRefOutOfBand(f facts) []Check {
@@ -537,7 +539,8 @@ func checkScaleRefOutOfBand(f facts) []Check {
 
 // checkScaleRefUnmatchable (warn, FM17) — checkScale's outer band
 // [1/maxScaleFactor, maxScaleFactor] = [0.25, 4.0]
-// (pkg/automation/finder.go:189, checkScale :196-199). It is strictly
+// (pkg/autodsl/consts.go MaxScaleFactor, applied by checkScale in
+// pkg/automation/finder.go). It is strictly
 // wider than the plausibleScale band above, so this check firing means the
 // resample the engine would attempt is not even a "resized mirror" — the
 // scale_ref number is simply wrong. 0.3 fires ONLY scaleRefOutOfBand (it is
@@ -556,7 +559,7 @@ func checkScaleRefUnmatchable(f facts) []Check {
 			ID:    "scaleRefUnmatchable",
 			Level: LevelWarn,
 			Pin:   p.ID,
-			Msg: fmt.Sprintf("pin %q: factor capture_w/scale_ref_w = %d/%d = %.3f is outside the matcher band [1/maxScaleFactor, maxScaleFactor] = [%g, %g] — checkScale rejects the resample outright, this is not a resized mirror but a wrong number (pkg/automation/finder.go:189)",
+			Msg: fmt.Sprintf("pin %q: factor capture_w/scale_ref_w = %d/%d = %.3f is outside the matcher band [1/maxScaleFactor, maxScaleFactor] = [%g, %g] — checkScale rejects the resample outright, this is not a resized mirror but a wrong number (pkg/autodsl/consts.go)",
 				p.ID, f.captureW, p.ScaleRefW, sc, minScaleFactor, maxScaleFactor),
 			Hint: "the scale_ref_w to pass is the width of the capture this crop's pixels are natural in (§4.1); compare ViewPin.scale_ref_w with GET /geometry.capture_w and fix the spec",
 		})
@@ -590,7 +593,7 @@ func checkTemplateTooSmallAfterScale(f facts) []Check {
 			Pin:   p.ID,
 			Msg: fmt.Sprintf("pin %q: the template the engine searches is %dx%d px after scaling (natural %dx%d x factor %.3f = capture_w %d/scale_ref_w %d) — below the %d px minimum dimension, a match there is noise",
 				p.ID, tw, th, nw, nh, p.EngineScale, f.captureW, p.ScaleRefW, minTemplateDimPx),
-			Hint: "crop less tightly or raise the pin's rendered size toward capture width (smaller scale_ref_w for the same crop, §4.1); the engine's own guard is checkScale (pkg/automation/finder.go:189)",
+			Hint: "crop less tightly or raise the pin's rendered size toward capture width (smaller scale_ref_w for the same crop, §4.1); the engine's own guard is checkScale (pkg/autodsl/consts.go)",
 		})
 	}
 	return out

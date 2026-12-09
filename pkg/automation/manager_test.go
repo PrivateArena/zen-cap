@@ -121,7 +121,7 @@ func TestNewStepFieldsStayUnwritten(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal %q: %v", script.Name, err)
 		}
-		for _, key := range []string{"direction", "amount", "clicks", "click_gap", "wait_for", "no_activate", "chunk_runes"} {
+		for _, key := range []string{"direction", "amount", "clicks", "click_gap", "wait_for", "no_activate", "chunk_runes", "enabled"} {
 			if strings.Contains(string(out), key+":") && !strings.Contains(string(before), key+":") {
 				t.Errorf("marshalling %q emits %q, which the source file never had:\n%s", script.Name, key, out)
 			}

@@ -37,7 +37,8 @@ zen-cap/
 ├── pkg/av/                  FFmpeg A/V (input device, encoder, muxer, scaler, audio device)
 ├── pkg/recorder/            Screen+audio recorder orchestrator
 ├── pkg/annotation/          Drawing annotator + command model + overlay renderer (X11)
-├── pkg/automation/          Script engine, step execution, image/text finding
+├── pkg/automation/          Script engine, step execution, image/text finding (types now live in pkg/autodsl)
+├── pkg/autodsl/             NESTED MODULE (module autodsl): the script language — types, catalog, validation, lint, yaml.Node editing
 ├── pkg/target/              Target abstraction (X11, ADB, VNC, WDA, VFB)
 ├── pkg/display/             Display interface + X11 implementation
 ├── pkg/magnifier/           Fullscreen zoom + lens magnifier service
@@ -47,8 +48,15 @@ zen-cap/
 ├── pkg/prompt/              Prompt definition loading + skill content resolution
 ├── pkg/hotkey/              X11 hotkey chord manager
 ├── pkg/browser_bridge/      HTTP client for browser AI chat API
-└── go.mod                   Module: zen-cap, Go 1.24
+├── cmd/autobox/             NESTED MODULE (module autobox): X11 automation fixture, see its README
+├── cmd/autopad/             NESTED MODULE (module autopad): Gio GUI editor for automations/*.yaml
+└── go.mod                   Module: zen-cap, Go 1.24 (require + replace autodsl => ./pkg/autodsl)
 ```
+
+A nested module is invisible to the parent's `./...`: `go test ./...` at the root does not run
+`pkg/autodsl`'s or `cmd/autopad`'s own tests (`cmd/autopad/pad.sh test` runs all three sets), which is
+why the *contract* tests for the DSL — catalog golden, legacy validation golden, the ast read audit —
+live in `pkg/automation`, where the root suite does reach them.
 
 ## Component Roles
 
@@ -101,12 +109,12 @@ zen-cap/
 | `pkg/annotation/overlay/overlay.go` | X11 annotation overlay: fullscreen compositing, event translation | ~419 | `NewX11Overlay(ann, cfg OverlayConfig) *X11Overlay`, `Start() error`, `Stop()`, `WaitDone() error` |
 | `pkg/annotation/overlay/render_loop.go` | Render loop goroutine | ~24 | `runRenderLoop()` |
 | `pkg/annotation/overlay/x11util.go` | X11 pixel upload, ARGB visual find, alpha compositing | ~162 | `findARGBVisual(screen) (Visualid, byte)`, `alphaOver(base, layer) *image.RGBA` |
-| `pkg/automation/types.go` | Step, Script, TargetConfig types | ~76 | `struct Step`, `struct Script`, `struct TargetConfig` |
+| `pkg/automation/types.go` | Alias shim: `Step`, `Script`, `WindowTarget`, `TargetConfig` are now `= autodsl.*` (the structs moved to `pkg/autodsl/types.go`) | ~26 | `type Step = autodsl.Step`, `type Script = autodsl.Script` |
 | `pkg/automation/engine.go` | Script execution engine: sequential steps, goto, stop, conditionals | ~523 | `RunScript(script Script, cfg *Config, scriptDir string, abortChan chan struct{}, logger func) error` |
 | `pkg/automation/actions.go` | Step executors: click, move, type, key, wait, find-image, find-text, OCR, window, clipboard, file, command | ~649 | `ExecuteStep(step Step, ctx *ExecContext) error` |
 | `pkg/automation/eval.go` | Variable interpolation, expression evaluation, condition parser | ~216 | `Interpolate(str, vars) string`, `evaluateCondition(cond, vars) (bool, error)`, `InterpolateStep(step, vars) Step` |
 | `pkg/automation/finder.go` | Image template matching (SAD), OCR text finding, region parsing | ~343 | `FindImage(haystack, needle, threshold) (int, int, float64, error)`, `FindText(img, ocrAddr, lang, text) (int, int, float64, error)` |
-| `pkg/automation/manager.go` | Automation script CRUD manager (YAML files) | ~159 | `NewManager(dirPath) (*Manager, error)`, `Save() error`, `GetAll() []Script`, `Add(script) error` |
+| `pkg/automation/manager.go` | Automation script CRUD manager (YAML files); reads through the bounded `autodsl.ReadFile` and logs a file it cannot parse instead of skipping it silently | ~193 | `NewManager(dirPath) (*Manager, error)`, `Save() error`, `GetAll() []Script`, `Add(script) error` |
 | `pkg/automation/picker.go` | X11 popup picker for automation scripts | ~385 | `ShowPicker(mgr *Manager, cfg *Config) error` |
 | `pkg/target/target.go` | Target abstraction interface + factory | ~94 | `interface Target { Screenshot, Click, Move, Type, Key, Scroll, Close }`, `New(cfg Config, windowID uint32) (Target, error)` |
 | `pkg/target/x11.go` | X11 target: screenshot, mouse/key input via XTest | ~290 | `NewX11Target(cfg, windowID) (*X11Target, error)` |
@@ -143,6 +151,57 @@ zen-cap/
 | `pkg/hotkey/chord.go` | X11 hotkey chord manager: register, start, dispatch | ~110 | `NewChordManager(X) *ChordManager`, `Register(hotkey, callback)`, `Start()` |
 | `pkg/browser_bridge/client.go` | HTTP client for browser AI chat endpoint | ~66 | `CallChat(ctx, endpoint, provider, message, paths) (string, error)` |
 
+### Automation language module — `pkg/autodsl/` (nested module `autodsl`, pure Go + yaml.v3)
+
+The script *language*, shared by the engine (`zen-cap`), the fixture (`cmd/autobox`) and the editor
+(`cmd/autopad`). No cgo, no FFmpeg, no `zen-cap/...` import — that is what lets the GUI build with the
+CGO variables cleared. Edited from the root module's point of view: it is zen-cap source, so a change here
+rebuilds and restarts the live service (`run.sh` watches `pkg/`, not `cmd/`).
+
+| File / Module | Role | LOC | Key Exports (with signatures) |
+|---|---|---|---|
+| `pkg/autodsl/types.go` | The wire types (moved out of `pkg/automation`): `Step`, `Script`, `WindowTarget`, `TargetConfig`, tags unchanged | ~139 | `struct Step`, `struct Script`, `(s Step) IsEnabled() bool`, `(s Step) MatchThreshold(def float64) float64` |
+| `pkg/autodsl/consts.go` | Single source for every numeric bound the language carries: the file-size cap, **both scale bands**, the target bounds | ~92 | `PlausibleScaleMin/Max` (0.4/2.5, the step band), `MaxScaleFactor` (4.0, the resample band), `MaxScriptFileBytes`, `MinTemplateWidth`, `TargetTypeNames() []string` |
+| `pkg/autodsl/catalog.go` | The machine-readable action contract: what `GET /automation/actions` answers and what the GUI's forms are generated from | ~637 | `Catalog() []ActionSpec`, `ActionSpecFor(name) (ActionSpec, bool)`, `ActionInjectsInput(name) bool`, `Categories() []string`, `Actions() []string`, `StepSchema() []FieldSpec`, `CatalogJSON() ([]byte, error)` (`pkg/automation.LookupAction` is the root-module face) |
+| `pkg/autodsl/validate.go` | Validation (moved from `pkg/automation/catalog.go`): errors only, emitted in the historical order because that order is the wire contract | ~272 | `ValidateScript(s Script) Diagnostics`, `ValidateSteps(steps []Step) Diagnostics` |
+| `pkg/autodsl/keys.go` | The rule the decoder cannot express: keys present in the node tree that no field reads (`unknown_key` error / `ignored_field` warning, with a Levenshtein suggestion) | ~351 | `StrictKeys(node *yaml.Node, action string) Diagnostics` |
+| `pkg/autodsl/lint.go` | Authoring-time pass over a script + a base dir; **an Error only where the engine itself refuses** (the header states the discipline) | ~1385 | `Lint(s Script, baseDir string, opts LintOptions) Diagnostics`, `Check(src []byte, baseDir string, opts LintOptions) (Script, Diagnostics, error)` |
+| `pkg/autodsl/diag.go` | Structured findings: `Ref` + `ListIndex` + `Path` + `Line`, and the legacy message rebuilt from them | ~408 | `struct Diagnostic`, `type Diagnostics []Diagnostic` (+`.Errors()/.Warnings()/.Infos()`), `Legacy(d) string`, `allCodes` |
+| `pkg/autodsl/source.go` | The comment-preserving editor: `yaml.Node` tree in, bytes out; every write guard (orphaned anchors, alias/merged read-only, Ref→node index) | ~2558 | `Parse(src) (*Source, Diagnostics, error)`, `(s) Decode/Rows/Keys/BranchState/SetField/ClearField/InsertStep/DeleteStep/MoveStepIn/ReorderStep/LineOf/Encode/ReflowNotes`, **`SetScriptField/ClearScriptField/ScriptNode`** (the script-level door; `SetField` keeps its Ref contract) |
+| `pkg/autodsl/ref.go` | Positional step identity (the YAML has no ids): parse, walk, flatten, resolve, and re-anchor after an external rewrite | ~550 | `ParseRef(s) (Ref, error)`, `Walk(s, fn)`, `Flatten(s) []Ref`, `Resolve(s, r) (Step, bool)`, `Align(old, new Script, r Ref) Ref` |
+| `pkg/autodsl/step_fields.go` | The GUI's only text→node path, per-kind, `${}`-aware | ~691 | `FieldNames()`, `FieldsForAction(a)`, `ActionReadsField(a, wire) bool`, `FieldKind/FieldKindForAction`, `ParseFieldValue(wire, spec, raw) (*yaml.Node, Diagnostics)`, `DurationParseIsStrict(a, wire)` |
+| `pkg/autodsl/interp.go` | The exact `${name}` field set the engine substitutes in (ast-pinned against `pkg/automation/eval.go`) | ~71 | `Interpolable() map[string]bool` |
+| `pkg/autodsl/scalecheck.go` | The scale verdict the engine would reach, proven against `(*ExecContext).templateScale` and `finder.checkScale` | ~206 | `CheckScale(scaleRef, naturalW, captureW int) ScaleVerdict`, `TemplateNaturalSize(path)` |
+| `pkg/autodsl/bounds.go` | `target:` bounds check, messages verbatim from `target_validate.go` | ~51 | `ValidateTargetBounds(tc TargetConfig) error` |
+| `pkg/autodsl/region.go` | The `region:` mini-language SYNTAX (the geometry stays in `pkg/automation/finder.go`) | ~129 | `ParseRegionSyntax(s) (Region, error)`, `(r Region) ToPixels(hW, hH int) (x, y, w, h int)` |
+| `pkg/autodsl/scripts.go` | Script listing/loading with the bounded read (P2): `automation-list`, the picker and `cmd/autopad` all go through it | ~275 | `ReadFile(path) ([]byte, error)`, `ListStoredScripts(dir)`, `LoadScript(which, dir)`, `SanitizeFileName(name)` |
+
+### Script editor — `cmd/autopad/` (nested module `autopad`, Gio)
+
+An editor, never a runner: it validates and writes YAML and touches no screen, no pointer, no service.
+`cmd/autopad/README.md` is the operator contract; the build/test driver is `cmd/autopad/pad.sh`.
+
+| File / Module | Role | LOC | Key Exports (with signatures) |
+|---|---|---|---|
+| `cmd/autopad/main.go` | Flags (`--dir --file --config --theme --selftest --version`), the single window, `app.Main()`; a config, workspace or document failure becomes a status message and the window still opens — but a **window-driver** failure exits 1 with a message (`env -u DISPLAY ./out/autopad --dir …` → rc 1), and that message blames *wayland* even when the problem is X11 (Gio reports the first driver error, `os_x11.go`): an operator with a bad `$DISPLAY` should check `$DISPLAY`, not the compositor | ~254 | `runSelftest() error` (the `--selftest` path: one frame, no window) |
+| `cmd/autopad/project/config.go` | Persisted UI state + the automation-dir hunt, without importing `pkg/config` (that would drag cgo) | ~281 | `LoadConfig(path) (*Config, []string, error)`, `(*Config) Save(path)`, `DefaultConfigPath()`, `DetectAutomationDir(cliFlag, cwd)` |
+| `cmd/autopad/project/workspace.go` | The `automations/` directory as the editor sees it: script list (via `autodsl.ListStoredScripts`), template list, collision-free new path | ~123 | `OpenWorkspace(dir)`, `(*Workspace) Scripts/Images/NewPath` |
+| `cmd/autopad/project/document.go` | One open script: node tree + derived `Script` + `Rows` + diagnostics + save state + undo stack. Owns every editing decision; `ui/` only renders | ~788 | `OpenDocument(path, dirHint)`, `(*Document) Save/SaveForce/SaveOverwrite/Reload/ExternalChange/Rows/Recheck/Apply/Undo/Redo/SetField/SetEnabled/InsertAfter/ParseScriptField/SetScriptField/TemplateOf/ReflowNotes`, `ErrConflict` |
+| `cmd/autopad/project/ops.go` | The undo stack: bounded (200), each `Op` holds `Ref`s and knows its inverse | ~406 | `type Op interface{ Apply(*Document) error; Undo(*Document) error; Describe() string; Target() autodsl.Ref }`, `NewInsertOp/NewDeleteOp/NewMoveOp/NewSetFieldOp/NewToggleEnabledOp` |
+| `cmd/autopad/project/template.go` | Template facts, containment checked **before** any read, bounded read (AGENTS.md's allocation rule) | ~98 | `InspectTemplate(baseDir, ref) TemplateInfo`, `ScaleCard(t, scaleRef, captureW) autodsl.ScaleVerdict` |
+| `cmd/autopad/project/isolation.go` | The import-graph guard that makes plan F26 impossible | ~63 | `importedModules(root string) (map[string]bool, error)` (test asserts: no `zen-cap/...`) |
+| `cmd/autopad/ui/theme.go` | Palette + spacing + `selects.Style`; the only file in the module allowed a colour literal | ~266 | `Palette`, `PaletteNames()`, `ResolveTheme(name)`, `Tint`, `(Palette) Faded/Dim/Selected/Hover` |
+| `cmd/autopad/ui/app.go` | The window: toolbar, three panes, problems dock, status overlay, dialogs, key map, external-change poll | ~1059 | `New(cfg, cfgPath, ws) *UI`, `(*UI) Update(gtx) bool`, `(*UI) Layout(gtx)`, `(*UI) Open(path) error` |
+| `cmd/autopad/ui/palette.go` | Grouped, filtered action list; click inserts after the selection | ~447 | `paletteGroups(all, filter, collapsed)`, the "moves the pointer"/`x11` chips |
+| `cmd/autopad/ui/sequence.go` | The step list: `#n`, the `enabled` checkbox, ▲▼⎘✕+after, severity chip, `goto` arrows, Alt↑/↓ | ~683 | `(*UI) sequencePane`, `labelIndex`, `gotoTarget`, `duplicateOp` |
+| `cmd/autopad/ui/inspector.go` + `fields.go` | The generated property form: catalog order, unknown keys visible and editable, commit on Enter/focus-out | ~1111 | `fieldRows(spec, keys)`, `kindFor`, `(*UI) syncInspectors`, `(*UI) fieldRow`, `(*UI) commitField` |
+| `cmd/autopad/ui/scalecard.go` | The scale card: crop size from the PNG header, editable capture width, factor → rendered px → band chip | ~210 | `(*UI) scaleCardFacts(r)`, `scaleVerdictLine(v)` (the `×0.545 → 61 px · ok` form) |
+| `cmd/autopad/ui/problems.go` | The Problems dock: sorted Error→Warning→Info, click selects the row and jumps the source pane | ~394 | `sortDiagnostics(ds)`, `(*UI) jumpToProblems(r) bool` |
+| `cmd/autopad/ui/source.go` | Read-only mirror of `Encode()` (Ctrl+Alt+S, persisted); re-set only when the bytes changed, so typing never steals the caret | ~248 | `(*UI) sourcePane(gtx)`, `(*UI) refreshSource()`, `(*UI) focusSourceLine(line)`, `(*UI) toggleSourcePane()` |
+| `cmd/autopad/ui/scriptmeta.go` | Script-level fields (`name`, `window.*`, `target.*`) rendered from `TargetConfig`'s yaml tags; out-of-range numbers never commit | ~407 | `(*UI) metaPane(gtx)`; the parse gate is `project.(*Document) ParseScriptField` |
+| `cmd/autopad/ui/split.go` | The two draggable pane dividers | ~133 | `(*Splitter) Layout(gtx, *frac)`, `clampFraction` |
+| `cmd/autopad/pad.sh` | build / run / test / vet / tidy / selftest / help — every go command with the FFmpeg env cleared | ~136 | `./pad.sh test` = the three module sets, printing the display each used |
+
 ## Cross-References
 
 | File | Called by / calls | Why it's central |
@@ -153,6 +212,7 @@ zen-cap/
 | `pkg/annotation/annotator.go` | Called by: `annotation/overlay/overlay.go`, `pkg/capture/annotate.go`. Calls: HandleEvent, GetLayer, GetComposite | Central event-driven drawing engine for both capture annotation and recording overlay modes |
 | `pkg/magnifier/magnifier.go` | Called by: `service.go`, `pkg/magnifier/capture.go`, `pkg/magnifier/hotkeys.go`. Calls: Start, lensLoop, fullscreenLoop | Orchestrates the fullscreen zoom and lens magnifier service with independent event/render loops |
 | `pkg/target/adb.go` | Called by: `pkg/target/target.go` (factory), `pkg/automation/actions.go`. Calls: Screenshot, Click, Move, Type, Key | One of five target backends; ADB is the primary mobile automation target with the most complex protocol logic |
+| `pkg/autodsl/` | Called by: `pkg/automation/*` (engine, catalog, scripts, manager), `api_automation.go`, `cmd/autobox` (scale bands), `cmd/autopad` (everything). Calls: nothing outside itself + yaml.v3 | The script-language kernel: one table answers `GET /automation/actions`, the validator, the lint and the GUI's forms. Being a nested module it is invisible to the root `./...`; being zen-cap source, editing it restarts the live service through the watcher |
 
 ## Key Architectural Patterns
 
@@ -182,7 +242,10 @@ zen-cap/
 | Modify recording pipeline | `pkg/recorder/recorder.go` (Start/Stop/run), `pkg/av/device.go` (input), `pkg/av/encoder.go` (codec), `pkg/av/muxer.go` (output) |
 | Change magnifier behavior | `pkg/magnifier/magnifier.go` (modes + event loop), `pkg/magnifier/capture.go` (capture strategy), `pkg/magnifier/overlay.go` (window) |
 | Add annotation tool | `pkg/annotation/types.go` (Tool enum), `pkg/annotation/annotator.go` (HandleEvent dispatch), `pkg/annotation/draw.go` (render) |
-| Change automation script format | `pkg/automation/types.go` (Step/Script structs), `pkg/automation/engine.go` (execution), `pkg/automation/eval.go` (interpolation) |
+| Change automation script format | `pkg/autodsl/types.go` (Step/Script structs), `pkg/autodsl/catalog.go` (what each action documents), `pkg/automation/engine.go` (execution), `pkg/automation/eval.go` (interpolation) |
+| Change the automation YAML contract | `pkg/autodsl` (types, catalog, validation, lint — the GUI, `GET /automation/actions` and the CLI all read these tables), then `pkg/automation/catalog_golden_test.go` re-baselines |
+| Change the script editor's UI | `cmd/autopad/ui/` (panes, `theme.go` colours), `cmd/autopad/project/` (anything that decides what to write), `cmd/autopad/README.md` |
+| Edit a script without reading the .md | `cmd/autopad/pad.sh run` (operator) — or `cmd/autopad/README.md` for the contract the editor enforces |
 
 ## Dependencies
 
@@ -224,5 +287,6 @@ zen-cap/
 
 | Command | Purpose |
 |---|---|
-| `build.sh` | Build zen-cap binary - DO NOT BUILD WITHOUT RUNNING THIS FILE, IT IS REQUIRED TO BUILD ffmpeg with the binary. |
+| `build.sh` | Build zen-cap binary - DO NOT BUILD WITHOUT RUNNING THIS FILE, IT IS REQUIRED TO BUILD ffmpeg with the binary. Also builds and vets the `cmd/autopad` module with the CGO/pkg-config variables cleared (it does NOT test `pkg/autodsl`: `set -e` there would let a lint-fixture failure block the operator's binary) |
+| `cmd/autopad/pad.sh` | The script editor's own driver: `build run test vet tidy selftest help`. `test` runs the three module sets (`pkg/autodsl`, `cmd/autopad`, root `-p 1`) headless and prints the display each used; `selftest` is the agent-safe probe, `run` the operator's |
 

@@ -1,0 +1,575 @@
+[
+  {
+    "name": "valid step list",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "valid script",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_until image via target",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_until text via target",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "unknown action",
+    "err": "step 0: unknown action: nope (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "unknown action keeps case",
+    "err": "step 0: unknown action: NoPe (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "empty action",
+    "err": "step 0: missing action",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "empty action after a good step",
+    "err": "step 1: missing action",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 1,
+    "has_step_index": true
+  },
+  {
+    "name": "bare if_pixel names the first declared field",
+    "err": "step 0: action \"if_pixel\" requires \"x\" (Pixel x.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_pixel with x names y",
+    "err": "step 0: action \"if_pixel\" requires \"y\" (Pixel y.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_pixel with x y names color",
+    "err": "step 0: action \"if_pixel\" requires \"color\" (#rrggbb expected colour.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "type without text",
+    "err": "step 0: action \"type\" requires \"text\" (The literal text.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "key without keys",
+    "err": "step 0: action \"key\" requires \"keys\" (The chord.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "scroll without direction",
+    "err": "step 0: action \"scroll\" requires \"direction\" (Scroll direction.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "window without mode",
+    "err": "step 0: action \"window\" requires \"mode\" (What to do.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "file without target",
+    "err": "step 0: action \"file\" requires \"target\" (File path.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "find_image without image",
+    "err": "step 0: action \"find_image\" requires \"image\" (Template PNG path (relative to the script or automation dir).)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_window without window",
+    "err": "step 0: action \"if_window\" requires \"window\" ({title,class} selector.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "var without name",
+    "err": "step 0: action \"var\" requires \"name\" (Variable name.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "goto without target",
+    "err": "step 0: action \"goto\" requires \"target\" (Label to jump to.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "run without command",
+    "err": "step 0: action \"run\" requires \"command\" (The command line.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_found without find or type",
+    "err": "step 0: action \"if_found\" needs at least one of find or type",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_found find but no value",
+    "err": "step 0: action \"if_found\" needs at least one of image or text or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_found nothing at all",
+    "err": "step 0: action \"if_found\" needs at least one of find or type",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "ocr without text or target",
+    "err": "step 0: action \"ocr\" needs at least one of text or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "wait_until without a selector",
+    "err": "step 0: action \"wait_until\" needs at least one of window or image or text or color or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "wait_until window inherits the script window",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_until window_gone inherits the script window",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "nested wait_until inherits",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_until in else inherits",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "nested wait_until without a script window",
+    "err": "step 0: in loop steps: step 0: action \"wait_until\" needs at least one of window or image or text or color or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "wait_until image does not inherit",
+    "err": "step 0: action \"wait_until\" needs at least one of window or image or text or color or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "wait_until with its own window",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_for banana",
+    "err": "step 0: action \"wait_until\": \"wait_for\" must be one of window, window_gone, image, text, pixel, got \"banana\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_window bad mode",
+    "err": "step 0: action \"if_window\": \"mode\" must be one of absent, not_exists, got \"vanish\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "then explode",
+    "err": "step 0: action \"find_image\": \"then\" must be one of click, move, none, got \"explode\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "scroll bad direction",
+    "err": "step 0: action \"scroll\": \"direction\" must be one of up, down, left, right, got \"sideways\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "window bad mode",
+    "err": "step 0: action \"window\": \"mode\" must be one of activate, close, minimize, maximize, fullscreen, restore, raise, lower, geometry, got \"teleport\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "if_found bad find",
+    "err": "step 0: action \"if_found\": \"find\" must be one of image, text, ocr, got \"smell\"",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "file mode absent is allowed",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "required beats anyOf beats enum",
+    "err": "step 0: action \"if_found\" needs at least one of image or text or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "required wins over enum",
+    "err": "step 0: action \"if_window\" requires \"window\" ({title,class} selector.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "bad step in loop steps",
+    "err": "step 0: in loop steps: step 0: unknown action: nope (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "bad step in if_found else",
+    "err": "step 0: in if_found else: step 0: action \"type\" requires \"text\" (The literal text.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "bad step in loop inside loop",
+    "err": "step 0: in loop steps: step 0: in loop steps: step 0: action \"if_pixel\" requires \"x\" (Pixel x.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "deep nesting loop to if_found else",
+    "err": "step 1: in loop steps: step 0: in if_found else: step 1: action \"if_pixel\" requires \"x\" (Pixel x.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 1,
+    "has_step_index": true
+  },
+  {
+    "name": "first bad step wins across siblings",
+    "err": "step 0: in loop steps: step 0: unknown action: nope (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "bad step under the second top-level step",
+    "err": "step 1: in loop steps: step 0: unknown action: bogus (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 1,
+    "has_step_index": true
+  },
+  {
+    "name": "empty action in a nested else",
+    "err": "step 0: in if_found else: step 0: in loop steps: step 0: missing action",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "target vfb_width too big",
+    "err": "target: vfb_width 99999 is outside 64..7680 px (the virtual display Xvfb allocates up front)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target vfb_height too big",
+    "err": "target: vfb_height 9000 is outside 64..4320 px (the virtual display Xvfb allocates up front)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target scale below floor",
+    "err": "target: scale 0.001 is outside 0.05..4 (it resizes every capture of the run)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target scale NaN",
+    "err": "target: scale NaN is not a non-negative number",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target serial too long",
+    "err": "target: target serial is 257 bytes, over the 256-byte bound (these strings reach exec argv and socket dials)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target port out of range",
+    "err": "target: port 70000 is not a TCP port (1..65535)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "target bounds win over a bad step",
+    "err": "target: vfb_width 99999 is outside 64..7680 px (the virtual display Xvfb allocates up front)",
+    "nil": false,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "valid target with a bad step",
+    "err": "step 0: unknown action: nope (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "target at the documented bounds is accepted",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "function body is validated (was: functions are not validated)",
+    "err": "in fn:worker steps: step 0: unknown action: definitely_not_an_action (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "valid function body",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "bad step nested in a function body",
+    "err": "in fn:worker steps: step 0: in loop steps: step 0: in if_found else: step 0: action \"if_pixel\" requires \"x\" (Pixel x.)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "top-level problem wins over a function body",
+    "err": "step 0: unknown action: nope (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "function bodies report in sorted name order",
+    "err": "in fn:a_worker steps: step 0: unknown action: a_bad (see GET /automation/actions)",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "wait_until in a function inherits the script window",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  },
+  {
+    "name": "wait_until in a function without a script window",
+    "err": "in fn:worker steps: step 0: action \"wait_until\" needs at least one of window or image or text or color or target",
+    "nil": false,
+    "run_error": true,
+    "code": "bad_request",
+    "step_index": 0,
+    "has_step_index": true
+  },
+  {
+    "name": "call to an absent function is not a validation error",
+    "err": "",
+    "nil": true,
+    "run_error": false,
+    "step_index": 0,
+    "has_step_index": false
+  }
+]

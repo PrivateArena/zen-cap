@@ -12,11 +12,11 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	xdraw "golang.org/x/image/draw"
 
+	"autodsl"
 	"zen-cap/pkg/capture"
 )
 
@@ -36,8 +36,9 @@ type needlePixel struct {
 // "is this the same picture".
 const (
 	// defaultImageConfidence is the threshold used when a step sets neither
-	// `confidence` nor `similarity`.
-	defaultImageConfidence = 0.90
+	// `confidence` nor `similarity`. The value is single-sourced in
+	// pkg/autodsl/consts.go (DefaultImageConfidence); this is a forwarding const.
+	defaultImageConfidence = autodsl.DefaultImageConfidence
 
 	// minStructuredStd is the per-channel standard deviation a template must have
 	// before correlation carries any information. A flat swatch has no structure to
@@ -184,21 +185,21 @@ func chooseMatch(d MatchDetail, err error, nd MatchDetail, nerr error) (MatchDet
 	}
 }
 
-// maxScaleFactor is the widest resample a template may ask for, in either direction. A
-// capture more than 4x off is not a resized mirror, it is a wrong number in the script.
-const maxScaleFactor = 4.0
+// The former local 4.0 resample bound is gone: the value is single-sourced in
+// pkg/autodsl/consts.go as MaxScaleFactor (checkScale and scaleImage below use
+// it directly — no local copy).
 
-// checkScale reports whether a resample is plausible: within maxScaleFactor of 1:1, at
-// least a pixel on each axis, and small enough to fit the frame it will be searched in.
-// It is checked *before* the resample exists, so an impossible request costs nothing.
-// Every rejection is a permanent one (see errPermanentMatch): the same factor fails the
-// same way on the next frame.
+// checkScale reports whether a resample is plausible: within autodsl.MaxScaleFactor
+// of 1:1, at least a pixel on each axis, and small enough to fit the frame it will
+// be searched in. It is checked *before* the resample exists, so an impossible
+// request costs nothing. Every rejection is a permanent one (see errPermanentMatch):
+// the same factor fails the same way on the next frame.
 func checkScale(haystack, needle image.Image, f float64) error {
 	// The negated form is deliberate: every comparison against NaN is false, so the
 	// usual `f < lo || f > hi` test lets NaN through, and a MatchDetail.Scale of NaN
 	// makes json.Marshal of the step data fail ("could not encode step data").
-	if !(f >= 1/maxScaleFactor && f <= maxScaleFactor) {
-		return permanentMatchErrf("template scale %.3f is outside %.2f..%.2f: check scale_ref", f, 1/maxScaleFactor, maxScaleFactor)
+	if !(f >= 1/autodsl.MaxScaleFactor && f <= autodsl.MaxScaleFactor) {
+		return permanentMatchErrf("template scale %.3f is outside %.2f..%.2f: check scale_ref", f, 1/autodsl.MaxScaleFactor, autodsl.MaxScaleFactor)
 	}
 	nb := needle.Bounds()
 	// Compare the size scaleImage will actually produce: it rounds, so a 100 px template
@@ -223,7 +224,7 @@ func checkScale(haystack, needle image.Image, f float64) error {
 // stays masked. Callers screen f with checkScale first.
 func scaleImage(src image.Image, f float64) image.Image {
 	b := src.Bounds()
-	if !(1/maxScaleFactor <= f && f <= maxScaleFactor) {
+	if !(1/autodsl.MaxScaleFactor <= f && f <= autodsl.MaxScaleFactor) {
 		// Last line of defence: never allocate on a factor nobody vetted.
 		f = 1
 	}
@@ -764,6 +765,13 @@ func FindText(img image.Image, ocrAddr, lang, targetText string) (int, int, floa
 
 // ParseRegion parses region definitions and returns absolute bounds (x, y, w, h) inside haystack coordinates.
 //
+// The GRAMMAR and the half-grid arithmetic live in pkg/autodsl
+// (ParseRegionSyntax for the names, Region.ToPixels for the uneven halves,
+// plan steps 6 and the hardening pass): which names are shorthands, what the
+// half-grid coordinates mean, and what counts as an `x,y,w,h` box. What stays
+// HERE is everything that needs the haystack: the refusals below and the exact
+// error messages the tools and tests quote.
+//
 // A numeric region that names a box with no intersection with the capture, or a
 // non-positive extent, is a script error and is refused here rather than clamped away:
 // silently searching a 1 px sliver made a typo'd region cost the whole timeout and
@@ -772,62 +780,25 @@ func FindText(img image.Image, ocrAddr, lang, targetText string) (int, int, floa
 // documented behaviour for a box that hangs off one edge.
 func ParseRegion(regionStr string, hW, hH int) (int, int, int, int, error) {
 	orig := regionStr
-	regionStr = strings.TrimSpace(strings.ToUpper(regionStr))
-	// The left/top halves are hW/2 (hH/2) wide, the right/bottom ones take the remainder,
-	// so an odd-sized capture has no unreachable edge pixel: with hW/2 for both halves,
-	// x = hW-1 (and the last row) was only searchable through FULL.
-	lw, rw := hW/2, hW-hW/2
-	th, bh := hH/2, hH-hH/2
-	switch regionStr {
-	case "FULL", "SCREEN":
-		// Documented since the start as "full"; it used to fall through to the
-		// x,y,w,h parser and fail with a strconv error.
-		return 0, 0, hW, hH, nil
-	case "TL":
-		return 0, 0, lw, th, nil
-	case "TR":
-		return lw, 0, rw, th, nil
-	case "BL":
-		return 0, th, lw, bh, nil
-	case "BR":
-		return lw, th, rw, bh, nil
-	case "HL":
-		return 0, 0, lw, hH, nil
-	case "HR":
-		return lw, 0, rw, hH, nil
-	case "HT":
-		return 0, 0, hW, th, nil
-	case "HB":
-		return 0, th, hW, bh, nil
+	r, err := autodsl.ParseRegionSyntax(regionStr)
+	if err != nil {
+		return 0, 0, 0, 0, err
 	}
-
-	// Try parsing "x,y,w,h" format
-	parts := strings.Split(regionStr, ",")
-	if len(parts) == 4 {
-		var x, y, w, h int
-		var err error
-		if x, err = strconv.Atoi(strings.TrimSpace(parts[0])); err != nil {
-			return 0, 0, 0, 0, err
-		}
-		if y, err = strconv.Atoi(strings.TrimSpace(parts[1])); err != nil {
-			return 0, 0, 0, 0, err
-		}
-		if w, err = strconv.Atoi(strings.TrimSpace(parts[2])); err != nil {
-			return 0, 0, 0, 0, err
-		}
-		if h, err = strconv.Atoi(strings.TrimSpace(parts[3])); err != nil {
-			return 0, 0, 0, 0, err
-		}
-		if w <= 0 || h <= 0 {
-			return 0, 0, 0, 0, fmt.Errorf("invalid region %q: extent %dx%d, want positive width and height (capture is %dx%d)", orig, w, h, hW, hH)
-		}
-		if x >= hW || y >= hH || x+w <= 0 || y+h <= 0 {
-			return 0, 0, 0, 0, fmt.Errorf("invalid region %q: does not intersect the %dx%d capture", orig, hW, hH)
-		}
-		return x, y, w, h, nil
+	// The uneven-halves rule (left/top half = hW/2, right/bottom = the
+	// remainder, so an odd capture has no unreachable edge pixel) is
+	// autodsl.Region.ToPixels — the ONE copy, shared with the parity test and
+	// step 19's scale card.
+	x, y, w, h := r.ToPixels(hW, hH)
+	if r.Shorthand {
+		return x, y, w, h, nil // the shorthands always land inside the capture
 	}
-
-	return 0, 0, 0, 0, fmt.Errorf("invalid region format: %q", regionStr)
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid region %q: extent %dx%d, want positive width and height (capture is %dx%d)", orig, w, h, hW, hH)
+	}
+	if x >= hW || y >= hH || x+w <= 0 || y+h <= 0 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid region %q: does not intersect the %dx%d capture", orig, hW, hH)
+	}
+	return x, y, w, h, nil
 }
 
 // regionIsWhole reports whether a parsed region covers the entire image, i.e. whether

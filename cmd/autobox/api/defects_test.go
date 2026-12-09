@@ -114,7 +114,7 @@ func TestPinnableButEngineRefusableScaleIsVisible(t *testing.T) {
 		t.Errorf("engine_scale = %v, want %v", vp.EngineScale, float64(testW)/float64(scaleRefW))
 	}
 	if vp.EngineScaleInBand {
-		t.Errorf("engine_scale_in_band = true for f=%.3f; the engine's plausibleScale band is 0.4..2.5 (actions.go:1291-1292), so this pin WILL be refused", vp.EngineScale)
+		t.Errorf("engine_scale_in_band = true for f=%.3f; the engine's plausibleScale band is 0.4..2.5 (pkg/autodsl/consts.go), so this pin WILL be refused", vp.EngineScale)
 	}
 	var h Health
 	e.mustStatus2(http.MethodGet, "/health", nil, http.StatusOK, &h)
@@ -219,7 +219,7 @@ func TestPostPinBandErrorNamesThePinOnce(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("status %d want 400: %s", code, raw)
 	}
-	wantBody := `pin "b2": scale 0.2 is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [0.25, 4] (pkg/automation/finder.go:189) — the engine would refuse this template, so the fixture refuses it at pin time`
+	wantBody := `pin "b2": scale 0.2 is outside the engine's maxScaleFactor band [1/maxScaleFactor, maxScaleFactor] = [0.25, 4] (pkg/autodsl/consts.go) — the engine would refuse this template, so the fixture refuses it at pin time`
 	if errBody.Error != wantBody {
 		t.Errorf("error message:\n got %q\nwant %q", errBody.Error, wantBody)
 	}
