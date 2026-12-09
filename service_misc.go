@@ -19,6 +19,11 @@ func (s *serviceState) runSignalHandler(sigChan chan os.Signal, ch *serviceChann
 				s.activeRec.Stop()
 			}
 			s.recMu.Unlock()
+			// Screens this daemon started for a request are its children and lead
+			// their own process groups, so nothing else will stop them: exiting
+			// without this leaves an X server nobody owns. Synchronous, because the
+			// exit below does not wait for a goroutine.
+			displayPool.StopAll()
 			os.Exit(0)
 		case syscall.SIGUSR1:
 			fmt.Println("Received SIGUSR1: Triggering screenshot...")

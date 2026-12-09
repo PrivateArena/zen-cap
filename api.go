@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +22,7 @@ import (
 	"zen-cap/pkg/capture"
 	"zen-cap/pkg/config"
 	"zen-cap/pkg/pipeline"
+	"zen-cap/pkg/virtualdisplay"
 )
 
 type ScreenshotOptions struct {
@@ -34,6 +34,27 @@ type ScreenshotOptions struct {
 	Title    string `json:"title"`
 	Launch   string `json:"launch"`
 	ClipMode string `json:"clip_mode"`
+
+	// LaunchTimeout bounds the wait for a launched program's window, in seconds.
+	// 0 means the default; a program that needs longer than the default says so
+	// here instead of being reported as missing.
+	LaunchTimeout float64 `json:"launch_timeout"`
+
+	// Settle is how long to wait after the window was found, in seconds, before
+	// the pixels are read. A program is mapped before it paints, so the first
+	// frame of a launch is usually blank, and a blank frame in a vision loop is a
+	// wrong answer rather than a fast one.
+	//
+	// Omitted: wait until the frame stops being one flat colour (launched apps
+	// only), up to a few seconds. Zero: grab immediately. Positive: wait exactly
+	// that long and grab once.
+	Settle *float64 `json:"settle"`
+
+	// KillAfter stops whatever this request started once the capture is done - the
+	// launched program's process group, and a virtual display this request created.
+	// It applies to the failure path too, so a loop that keeps failing does not
+	// accumulate apps and screens.
+	KillAfter bool `json:"kill_after"`
 	// Delay is the countdown before the grab, in seconds (0.5 = 500ms). Like the
 	// hotkey flow, an "interactive" region/window request counts down *after* the
 	// selection so the caller can watch a transient UI appear inside it.
@@ -45,7 +66,34 @@ type ScreenshotOptions struct {
 	// means the daemon's own $DISPLAY. Without it, a request that launches a
 	// program and a request that looks for its window could not be aimed at the
 	// same screen, which is the normal shape of a headless sandbox.
+	//
+	// It also accepts "xvfb" (or "xvfb:1280x800", "xvfb:1280x800x24"), which asks
+	// for a screen this program starts, owns and can stop again: see
+	// pkg/virtualdisplay.
 	Display string `json:"display"`
+}
+
+// captureOutcome is what a capture answers beyond the file name: the window it
+// looked at and the processes it started, so the caller can verify what it is
+// being shown and clean up afterwards. Every field but Path is additive, and the
+// two pids mean different things:
+//
+//	pid        - the program this request launched (empty when nothing was launched);
+//	             kill it by its process group, which is the same number
+//	window_pid - the _NET_WM_PID of the window that was captured, 0 when the
+//	             toolkit does not publish one (plenty do not)
+type captureOutcome struct {
+	Path            string `json:"path"`
+	PID             int    `json:"pid,omitempty"`
+	WindowID        string `json:"window_id,omitempty"`
+	WindowPID       int    `json:"window_pid,omitempty"`
+	WindowClass     string `json:"window_class,omitempty"`
+	WindowTitle     string `json:"window_title,omitempty"`
+	MatchedBy       string `json:"matched_by,omitempty"`
+	Display         string `json:"display,omitempty"`
+	VirtualDisplay  bool   `json:"virtual_display,omitempty"`
+	KilledApp       bool   `json:"killed_app,omitempty"`
+	StoppedVDisplay bool   `json:"stopped_virtual_display,omitempty"`
 }
 
 type CollaborateRequest struct {
@@ -96,7 +144,6 @@ func startAPIServer(cfg *config.Config) {
 	if cfg.APIAddress == "" {
 		cfg.APIAddress = "localhost:4444"
 	}
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("/screenshot", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -113,6 +160,18 @@ func startAPIServer(cfg *config.Config) {
 			http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		for _, v := range []struct {
+			name    string
+			seconds float64
+		}{
+			{"launch_timeout", opts.LaunchTimeout},
+			{"settle", settleOrDefault(opts.Settle)},
+		} {
+			if _, err := requestSeconds(v.seconds, cfg.APIMaxRunDurationSeconds, v.name); err != nil {
+				http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 		// Same rule as the automation API: a relative output path may not walk out of
 		// output_dir. Checked before the capture, so the answer is 400, not a 500 after
 		// a file was written somewhere nobody approved.
@@ -123,7 +182,7 @@ func startAPIServer(cfg *config.Config) {
 			}
 		}
 
-		path, err := captureScreenshotWithOptions(opts, cfg)
+		out, err := captureScreenshotWithOptions(opts, cfg)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -131,11 +190,17 @@ func startAPIServer(cfg *config.Config) {
 			return
 		}
 
-		resp := map[string]interface{}{"status": "success", "path": path}
+		// The shape of the answer is the outcome struct's, so a field added there
+		// cannot be forgotten here.
+		resp := map[string]interface{}{}
+		if b, merr := json.Marshal(out); merr == nil {
+			_ = json.Unmarshal(b, &resp)
+		}
+		resp["status"] = "success"
 		if opts.Inline {
 			// The file was just written, so reading it back is cheaper than keeping a
 			// second encoder alive in the capture path — and it is the same bytes.
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(out.Path)
 			switch {
 			case err != nil:
 				resp["inline_error"] = err.Error()
@@ -249,34 +314,141 @@ func requestDelay(seconds float64, cfg *config.Config) (time.Duration, error) {
 	return time.Duration(seconds * float64(time.Second)), nil
 }
 
-func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (string, error) {
+// displayPool owns the X servers this program starts for a request that asked
+// for a screen of its own. Package level because the next request is a
+// different goroutine and may want the same screen back.
+var displayPool = virtualdisplay.NewPool()
+
+// captureScreenshotWithOptions takes the one frame the request asked for and
+// answers what it looked at.
+//
+// The order matters and is the whole tool: start the screen if one was asked
+// for, start the program if one was named, find its window, let it paint, grab,
+// then release what this request started (kill_after). Each step reports its own
+// failure, because "window not found" made a crash, a slow start, a toolkit that
+// publishes no pid and a display with no screen look like one problem.
+// settleOrDefault unwraps the tri-state settle for validation: "not said" is the
+// same as no wait as far as a range check is concerned.
+func settleOrDefault(settle *float64) float64 {
+	if settle == nil {
+		return 0
+	}
+	return *settle
+}
+
+func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (res captureOutcome, err error) {
 	delay, err := requestDelay(opts.Delay, cfg)
 	if err != nil {
-		return "", err
+		return res, err
+	}
+	limit := cfg.APIMaxRunDurationSeconds
+	launchTimeout := defaultLaunchTimeout
+	if opts.LaunchTimeout != 0 {
+		d, err := requestSeconds(opts.LaunchTimeout, limit, "launch_timeout")
+		if err != nil {
+			return res, err
+		}
+		if d > 0 {
+			launchTimeout = d
+		}
+	}
+	var settle *float64
+	if opts.Settle != nil {
+		d, err := requestSeconds(*opts.Settle, limit, "settle")
+		if err != nil {
+			return res, err
+		}
+		s := d.Seconds()
+		settle = &s
 	}
 
 	var windowID uint32
 	var interactive bool
 	var windowSelect bool
+	var app *launchedApp
+	var existing map[uint32]bool
 	x, y, w, h := -1, -1, 0, 0
 
-	xu, err := automation.Connect(opts.Display)
+	display := strings.TrimSpace(opts.Display)
+	var screen *virtualdisplay.Lease
+	if virtualdisplay.IsVirtualSpec(display) {
+		if opts.Region == "interactive" || opts.Window == "interactive" {
+			// An on-screen pick needs a pointer and a human. On a screen this
+			// request started there is nobody, and the request would sit waiting for
+			// a click until its client gave up - with the screen left behind.
+			return res, fmt.Errorf("display %q is a headless screen this request starts, and %q needs someone to draw the selection: capture an explicit region or window, or use a display somebody can see", display, "interactive")
+		}
+		if err := virtualdisplay.Available(); err != nil {
+			return res, err
+		}
+		lease, err := displayPool.Acquire(display)
+		if err != nil {
+			return res, err
+		}
+		screen = lease
+		display = lease.Display().Name
+		res.Display, res.VirtualDisplay = display, true
+	}
+	if display == "" {
+		display = os.Getenv("DISPLAY")
+	}
+	res.Display = display
+
+	// kill_after releases everything this request started, on the failure path
+	// too: a loop that keeps failing must not accumulate apps and screens. The
+	// screen goes after the app, and only if no other request is on it.
+	defer func() {
+		if app != nil && opts.KillAfter {
+			if kerr := app.stop(stopGrace); kerr != nil {
+				fmt.Printf("[API] kill launched %q: %v\n", app.cmdline, kerr)
+			} else {
+				res.KilledApp = true
+			}
+		}
+		if screen == nil {
+			return
+		}
+		stopped, kerr := screen.Done(opts.KillAfter)
+		if kerr != nil {
+			fmt.Printf("[API] release virtual display %s: %v\n", screen.Display().Name, kerr)
+		}
+		res.StoppedVDisplay = stopped
+	}()
+
+	xu, err := automation.Connect(display)
 	if err != nil {
-		return "", fmt.Errorf("failed to connect to X: %w", err)
+		return res, fmt.Errorf("failed to connect to X display %q: %w", display, err)
 	}
 	defer xu.Conn().Close()
 
-	if opts.Launch != "" || opts.PID > 0 || opts.Class != "" || opts.Title != "" {
-		winID, err := resolveAndActivateWindow(xu, opts.Display, opts.PID, opts.Class, opts.Title, opts.Launch)
+	if opts.Launch != "" {
+		// Recorded before the program starts: a window that was already here is not
+		// the one the launched program owns, however well its title matches.
+		existing = windowSnapshot(xu)
+		app, err = launchApp(display, opts.Launch)
 		if err != nil {
-			return "", err
+			return res, err
 		}
-		windowID = winID
+		fmt.Printf("[API] Launched %q (pid %d, process group %d) on display %s. Waiting up to %s for its window...\n",
+			opts.Launch, app.pid, app.pgid, display, launchTimeout)
+	}
+
+	if opts.Launch != "" || opts.PID > 0 || opts.Class != "" || opts.Title != "" {
+		cands := windowCandidates(opts.PID, opts.Class, opts.Title, app, existing)
+		info, matchedBy, err := waitForWindow(xu, cands, launchTimeout, app, true)
+		if err != nil {
+			return res, err
+		}
+		windowID = info.ID
+		fillWindow(&res, info, matchedBy)
+		if app != nil {
+			res.PID = app.pid
+		}
 	} else if opts.Window != "" {
 		if opts.Window == "active" {
 			activeWinID, err := ewmh.ActiveWindowGet(xu)
 			if err != nil {
-				return "", fmt.Errorf("failed to get active window: %w", err)
+				return res, fmt.Errorf("failed to get active window: %w", err)
 			}
 			windowID = uint32(activeWinID)
 		} else if opts.Window == "interactive" {
@@ -288,11 +460,12 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 				windowID = id
 			} else {
 				// Try matching as title or class name directly
-				winID, err := resolveAndActivateWindow(xu, opts.Display, 0, opts.Window, opts.Window, "")
+				info, matchedBy, err := resolveWindow(xu, 0, opts.Window, opts.Window, defaultLaunchTimeout)
 				if err != nil {
-					return "", fmt.Errorf("failed to find window matching %q: %w", opts.Window, err)
+					return res, fmt.Errorf("failed to find window matching %q: %w", opts.Window, err)
 				}
-				windowID = winID
+				windowID = info.ID
+				fillWindow(&res, info, matchedBy)
 			}
 		}
 	} else if opts.Region != "" {
@@ -301,7 +474,7 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 		} else {
 			_, err := fmt.Sscanf(opts.Region, "%d,%d,%d,%d", &x, &y, &w, &h)
 			if err != nil {
-				return "", fmt.Errorf("invalid region format X,Y,W,H: %w", err)
+				return res, fmt.Errorf("invalid region format X,Y,W,H: %w", err)
 			}
 		}
 	}
@@ -314,12 +487,12 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 		outputPath = filepath.Join(cfg.OutputDir, outputPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-		return "", fmt.Errorf("failed to create output directory: %w", err)
+		return res, fmt.Errorf("failed to create output directory: %w", err)
 	}
 
 	var chosenAction string
 	capCfg := capture.CaptureConfig{
-		Display:         opts.Display,
+		Display:         display,
 		X:               x,
 		Y:               y,
 		Width:           w,
@@ -331,13 +504,20 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 		Delay:           delay,
 	}
 
-	img, err := capture.CaptureScreen(capCfg)
+	// A program started for this request gets the chance to paint before the frame
+	// is taken; a screenshot of a window that has not drawn yet is not an early
+	// answer, it is a wrong one.
+	paintWait := time.Duration(0)
+	if app != nil {
+		paintWait = defaultPaintWait
+	}
+	img, err := captureSettled(capCfg, settle, paintWait)
 	if err != nil {
-		return "", err
+		return res, err
 	}
 
 	if err := capture.SavePNG(img, outputPath); err != nil {
-		return "", err
+		return res, err
 	}
 
 	absPath, err := filepath.Abs(outputPath)
@@ -357,100 +537,99 @@ func captureScreenshotWithOptions(opts ScreenshotOptions, cfg *config.Config) (s
 		Chosen:   chosen,
 	})
 
-	return absPath, nil
+	res.Path = absPath
+	return res, nil
 }
 
-// resolveAndActivateWindow optionally starts launchCmd and waits for its window.
+// resolveAndActivateWindow finds the window a request means, raises it, and hands
+// back its id. It is the front door for the automation run's target selector,
+// which needs the id and nothing else; captureScreenshotWithOptions goes to
+// resolveWindow because it also reports what it matched.
 //
 // display is the screen the child is started on and the one searched afterwards.
 // They must be the same screen: "launch" + "display" used to start the app on the
 // daemon's display and then look for its window on the requested one, which cannot
 // ever be found.
 func resolveAndActivateWindow(xu *xgbutil.XUtil, display string, pid int, class string, title string, launchCmd string) (uint32, error) {
-	var spawnedPID int
+	var app *launchedApp
+	var existing map[uint32]bool
 	if launchCmd != "" {
-		// Run it through a shell so a quoted argument survives: "scrcpy
-		// --window-title 'Pixel 3a'" used to be split on every space, which reached
-		// the program as four arguments and a truncated title. The command is then
-		// exec'd, so the process started here becomes the program itself and
-		// _NET_WM_PID still identifies it (a plain shell wrapper would leave the
-		// window owned by a child of the pid being waited on).
-		shell := "bash"
-		if _, err := exec.LookPath(shell); err != nil {
-			shell = "sh"
-			if _, err2 := exec.LookPath(shell); err2 != nil {
-				return 0, fmt.Errorf("no shell available to launch %q", launchCmd)
-			}
-		}
-		line := launchCmd
-		if !strings.ContainsAny(line, ";|&") && !strings.HasPrefix(line, "exec ") {
-			line = "exec " + line
-		}
-		cmd := exec.Command(shell, "-c", line)
-		if display != "" {
-			// The child inherits this daemon's environment, so without this an app
-			// asked for on ":55" appears on the daemon's display instead — and the
-			// window search then runs on ":55", so it can never be found.
-			cmd.Env = append(os.Environ(), "DISPLAY="+display)
-		}
-		if err := cmd.Start(); err != nil {
-			return 0, fmt.Errorf("failed to launch application: %w", err)
-		}
-		spawnedPID = cmd.Process.Pid
-		// Reap it: nothing here ever waited, so every launched program that exited
-		// left a zombie child on a long-lived daemon.
-		go func() { _ = cmd.Wait() }()
-		shown := display
-		if shown == "" {
-			shown = os.Getenv("DISPLAY")
-		}
-		fmt.Printf("[API] Launched %q (PID %d) on display %s. Waiting for its window...\n",
-			launchCmd, spawnedPID, shown)
-	}
-
-	if pid == 0 && class == "" && title == "" {
-		// Nothing but the process we just started: find the window it owns.
-		pid = spawnedPID
-	}
-
-	// Matching itself belongs to automation.FindWindow — MappedOnly, deliberately:
-	// this path may still RAISE AND FOCUS what it finds, but activation cannot be
-	// trusted to map a minimized window. RaiseAndFocus (window_ops.go) asks the WM
-	// via _NET_ACTIVE_WINDOW and falls back to SetInputFocus — which only moves
-	// focus, never maps — and nothing here verifies the window became viewable
-	// (activateAndRaiseWindow just waits activateSettleDelay). So binding a
-	// minimized match could still leave a run clicking its stale geometry; a miss
-	// is the honest answer. That is why the same function is shared with the HTTP
-	// run, so /screenshot, an HTTP run and a YAML `window:` selector cannot name
-	// three different windows for the same string (this function used to walk the
-	// raw window list and take the first substring match, which on a display
-	// without a window manager can be a toolkit's InputOnly helper window). This
-	// function keeps only what is specific to it: launching, waiting for the app to
-	// map, and raising.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		info, err := automation.FindWindow(xu, class, title, pid)
-		if err == nil {
-			_ = activateAndRaiseWindow(xu, info.ID)
-			return info.ID, nil
-		}
-		// A failed ENUMERATION (dead connection, X I/O error) is not a miss:
-		// polling a broken connection for the whole 5 s window answered "window
-		// not found" while the truth was "the X server is gone". Surface it now;
-		// the caller's retry (and the HTTP 404) must not pretend otherwise.
-		if errors.Is(err, automation.ErrWindowEnumeration) {
+		// What is on the screen before the program starts is what must not be
+		// mistaken for it afterwards.
+		existing = windowSnapshot(xu)
+		a, err := launchApp(display, launchCmd)
+		if err != nil {
 			return 0, err
 		}
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+		app = a
+		fmt.Printf("[API] Launched %q (pid %d, process group %d) on display %s. Waiting up to %s for its window...\n",
+			launchCmd, app.pid, app.pgid, orDefault(display, os.Getenv("DISPLAY")), runWindowWait)
 	}
+	info, _, err := resolveWindowWithApp(xu, pid, class, title, app, existing, runWindowWait, true, true)
+	if err != nil {
+		return 0, err
+	}
+	return info.ID, nil
+}
 
-	if spawnedPID > 0 && pid == 0 && class == "" && title == "" {
-		return 0, fmt.Errorf("timeout waiting for window with PID %d", spawnedPID)
+// resolveWindow is the selector for a window that is already there: a class or
+// title fragment named by a request that started no program.
+func resolveWindow(xu *xgbutil.XUtil, pid int, class, title string, timeout time.Duration) (automation.WindowInfo, string, error) {
+	return resolveWindowWithApp(xu, pid, class, title, nil, nil, timeout, true, false)
+}
+
+// resolveWindowWithApp is the shared wait: poll until a candidate names a mapped
+// window, then optionally raise it.
+//
+// Matching itself belongs to automation.FindWindow — MappedOnly, deliberately:
+// this path may still RAISE AND FOCUS what it finds, but activation cannot be
+// trusted to map a minimized window. RaiseAndFocus (window_ops.go) asks the WM
+// via _NET_ACTIVE_WINDOW and falls back to SetInputFocus — which only moves
+// focus, never maps — and nothing here verifies the window became viewable
+// (activateAndRaiseWindow just waits activateSettleDelay). So binding a minimized
+// match could still leave a run clicking its stale geometry; a miss is the honest
+// answer. That is why the same function is shared with the HTTP run, so
+// /screenshot, an HTTP run and a YAML `window:` selector cannot name three
+// different windows for the same string (this function used to walk the raw
+// window list and take the first substring match, which on a display without a
+// window manager can be a toolkit's InputOnly helper window).
+//
+// A program that was started for the request and whose window never appears is
+// stopped again (killOnMiss): the caller got nothing from it, and leaving it
+// running is how a retry loop ends up with five copies of the app and no way to
+// tell which one a screenshot came from.
+func resolveWindowWithApp(xu *xgbutil.XUtil, pid int, class, title string, app *launchedApp, existing map[uint32]bool, timeout time.Duration, activate, killOnMiss bool) (automation.WindowInfo, string, error) {
+	info, matchedBy, err := waitForWindow(xu, windowCandidates(pid, class, title, app, existing), timeout, app, activate)
+	if err != nil {
+		if killOnMiss && app != nil {
+			if kerr := app.stop(stopGrace); kerr != nil {
+				fmt.Printf("[API] stop launched %q after a miss: %v\n", app.cmdline, kerr)
+			}
+		}
+		return automation.WindowInfo{}, "", err
 	}
-	return 0, fmt.Errorf("window not found (pid=%d, class=%q, title=%q)", pid, class, title)
+	return info, matchedBy, nil
+}
+
+// fillWindow records on the answer which window the pixels came from, so a
+// caller that asked for "the app I just launched" can see that it got the app it
+// asked for and not the terminal it asked from.
+func fillWindow(res *captureOutcome, info automation.WindowInfo, matchedBy string) {
+	res.WindowID = info.IDHex
+	if res.WindowID == "" {
+		res.WindowID = fmt.Sprintf("0x%x", info.ID)
+	}
+	res.WindowPID = info.PID
+	res.WindowClass = orDefault(info.Class, info.Instance)
+	res.WindowTitle = info.Title
+	res.MatchedBy = matchedBy
+}
+
+func orDefault(v, fallback string) string {
+	if v != "" {
+		return v
+	}
+	return fallback
 }
 
 // activateSettleDelay is longer than the engine's clickSettleDelay on purpose: this path
@@ -465,8 +644,10 @@ const activateSettleDelay = 250 * time.Millisecond
 func activateAndRaiseWindow(xu *xgbutil.XUtil, winID uint32) error {
 	if err := automation.RaiseAndFocus(xu, winID); err != nil {
 		// Historically best effort: a WM that refuses focus must not fail a request
-		// whose window was found. Reported instead of swallowed.
-		fmt.Printf("[API] activate 0x%x: %v (continuing without focus)\n", winID, err)
+		// whose window was found. Reported to the caller, which puts it in the log
+		// next to the request it belongs to, and returned so a capture can say that
+		// the frame it took was never raised.
+		return fmt.Errorf("activate 0x%x: %w (continuing without focus)", winID, err)
 	}
 	time.Sleep(activateSettleDelay)
 	return nil

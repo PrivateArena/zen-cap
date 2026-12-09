@@ -68,9 +68,13 @@ Takes a screenshot according to target parameters, raises/focuses the window if 
   "class": "firefox",                  // Focus and capture window matching WM_CLASS
   "title": "GitHub",                   // Focus and capture window matching Title
   "launch": "firefox --new-window",    // Command to launch if the targeted window isn't open yet
-  "display": ":55",                     // X display to work on; default = the daemon's $DISPLAY
+  "display": ":55",                     // X display to work on; default = the daemon's $DISPLAY.
+                                         // "xvfb" (or "xvfb:1280x800") = start a headless screen for this call
   "clip_mode": "none",                 // Post-capture clipboard action: "image", "path", "ocr", "translate", "none"
   "delay": 2,                          // Seconds to wait before the grab (0.5 = 500ms), max api_max_run_duration_seconds
+  "launch_timeout": 10,                // Seconds to wait for a launched program's window (default 10)
+  "settle": 1,                         // Seconds to let the app paint after its window appears (see below)
+  "kill_after": false,                 // true = stop what this request started once the capture is done
   "inline": false                      // true = also return the PNG as base64 in the response
 }
 ```
@@ -89,6 +93,31 @@ HUD) gets captured: select the area, then summon the UI while the counter runs.
 }
 ```
 
+A capture that resolved a window also answers what it looked at, so the caller can
+verify it got the app it asked for and can clean up afterwards:
+
+```json
+{
+  "status": "success",
+  "path": "/tmp/screenshot.png",
+  "pid": 4242,                              // the program THIS request launched; kill its process group
+  "window_id": "0x400001",
+  "window_pid": 0,                          // the window's _NET_WM_PID; 0 when the toolkit publishes none
+  "window_class": "autopad",
+  "window_title": "autopad — Auto_Slide_Daily_Shopee.yaml",
+  "matched_by": "program name \"autopad\"",  // which lookup won
+  "display": ":98",
+  "virtual_display": true,                   // this request started the screen
+  "killed_app": true,                       // kill_after: the app was stopped
+  "stopped_virtual_display": true           // kill_after: the screen was stopped too
+}
+```
+
+`pid` and `window_pid` are different numbers and mean different things: the first
+is the process the request started, the second is what the window claims owns it.
+A toolkit that sets no `_NET_WM_PID` (a Gio app, a raw X client) reports
+`window_pid: 0`, which is why a launched app is not found by pid alone.
+
 With `"inline": true` the response additionally carries `base64`, `encoding`, `mime`,
 `bytes` and `truncated` (true, with no `base64`, when the image exceeds
 `api_max_inline_bytes` — the file is written either way).
@@ -96,12 +125,55 @@ With `"inline": true` the response additionally carries `base64`, `encoding`, `m
 #### Response (Error - 500 Internal Server Error)
 ```json
 {
-  "error": "window not found (pid=0, class=\"firefox\", title=\"\")"
+  "error": "no window matched launched pid=4242, program name \"brokenui\" after 1.6s (launched \"/tmp/brokenui\": pid 4242 exited (exit status 127); last stderr: bash: line 1: /tmp/brokenui: No such file or directory); the program this request launched exited, so no window can appear: fix the command or the startup error above, then ask again"
 }
 ```
 
-A `delay` that is negative or longer than `api_max_run_duration_seconds` is rejected
-with `400 Bad Request` before anything is captured.
+A `delay`, `settle` or `launch_timeout` that is negative or longer than
+`api_max_run_duration_seconds` is rejected with `400 Bad Request` before anything
+is captured.
+
+#### Launching a program and looking at it
+
+`"launch"` starts the program, waits for its window, lets it paint, and captures
+that window. It is the shape a UI debugging loop takes, so the three waits are
+separate knobs — `delay` counts down before the grab (and draws a countdown box
+that is removed first), `launch_timeout` bounds the search for the window, and
+`settle` is the paint wait:
+
+| `settle` | behaviour |
+|---|---|
+| omitted | grab, and if the frame is one flat colour grab again, up to 4 s. A program is mapped before it draws anything, so the first frame of a launch is usually blank. |
+| `0` | grab immediately. |
+| `1.5` | wait 1.5 s, then grab once. |
+
+The window is looked for by, in order: the selector the request named
+(`class`/`title`/`pid`), the pid of the launched program, then the program's own
+name against `WM_CLASS` and the title. The last step is what makes
+`{"launch": "/path/to/autopad"}` work with no `class` and no `title`: plenty of
+toolkits publish no `_NET_WM_PID`, so a launched app whose window is only findable
+by pid is not findable at all.
+
+When nothing matches, the answer says which of the real causes it was — a program
+that died on startup (with the last lines of its stderr), a program that is still
+starting, or a display whose windows have other names (they are listed) — and the
+launched program is stopped again if `kill_after` was set, so a failing loop does
+not stack up apps.
+
+A launched program is started in its own process group, which is what lets
+`kill_after` take its helpers with it and what keeps a Ctrl+C aimed at this
+daemon from stopping an app a request is looking at.
+
+#### `"display": "xvfb"` — a screen this program owns
+
+`":55"` names a screen somebody else started and reaps. `"xvfb"` asks for one
+this daemon starts on a free display number (`:97`..`:199`) and can stop again:
+`kill_after` releases the app *and* the screen, while leaving `kill_after` out
+keeps both for the next request, which reuses the same screen for the same
+geometry. Geometry defaults to 1280x800x24; `"xvfb:1920x1080"` says otherwise.
+Without a window manager the window search falls back to enumerating the root
+window's children, so nothing extra has to be running for a capture to work. If
+Xvfb is not installed the answer says so instead of timing out.
 
 > This endpoint runs the **capture pipeline** (clipboard, upload, LLM, annotation
 > overlay) according to your `after_capture_tasks`. For a bare capture with no
@@ -605,9 +677,15 @@ starts the mirror on a virtual display and finds it. Two details matter:
 - It is then `exec`'d, so the started process *is* the program and `_NET_WM_PID`
   matching still works. If the command contains shell syntax (`;`, `|`, `&&`) it is
   not `exec`'d, and the window is then owned by a child of the pid the API waited on —
-  pass `class` or `title` in that case, which is also how you address an app that
-  does not set `_NET_WM_PID` at all (any raw X client, anything on a bare `Xvfb`).
+  pass `class` or `title` in that case. The same goes for an app that does not set
+  `_NET_WM_PID` at all (any raw X client, a Gio app, anything on a bare `Xvfb`) —
+  though the search also tries the launched program's own name against `WM_CLASS`
+  and the title, so `{"launch":"/path/to/autopad"}` finds its window unaided. See
+  [Launching a program and looking at it](#launching-a-program-and-looking-at-it).
 - The child is reaped; launched programs no longer accumulate as zombies.
+- It is started in its own process group, and a program whose window never appears
+  is stopped again: the caller got nothing from it, and five copies of an app is
+  the normal outcome of a retry loop that leaves them running.
 
 ### `POST /automation/run` — start it and walk away
 

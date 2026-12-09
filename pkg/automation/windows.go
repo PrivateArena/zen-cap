@@ -213,10 +213,20 @@ func SetWindowListingForTest(mapped, unmapped func(*xgbutil.XUtil) ([]WindowInfo
 // that is not on screen has no trustworthy geometry, and a caller that hides
 // that fact is telling a geometry lie on the run's behalf.
 func resolveWindowSel(xu *xgbutil.XUtil, sel *WindowTarget, pid int, policy WindowPolicy) (WindowInfo, bool, error) {
+	return resolveWindowExcept(xu, sel, pid, policy, nil)
+}
+
+// resolveWindowExcept is the selector with a set of window ids ruled out. The
+// caller that just launched a program uses it to ask a question the selector
+// alone cannot: which window is the one that APPEARED, not which window best
+// matches the name. A maximized terminal whose title contains the program's name
+// is a better match by area than the app that was just started, and it was there
+// first.
+func resolveWindowExcept(xu *xgbutil.XUtil, sel *WindowTarget, pid int, policy WindowPolicy, except map[uint32]bool) (WindowInfo, bool, error) {
 	if xu == nil {
 		return WindowInfo{}, false, fmt.Errorf("X connection is nil")
 	}
-	best, found, err := matchListing(xu, sel, pid, false)
+	best, found, err := matchListing(xu, sel, pid, false, except)
 	if err != nil {
 		// The enumeration failed: do NOT fall through to the unmapped pass or to
 		// the not-found message — a dead connection answering "no window
@@ -228,7 +238,7 @@ func resolveWindowSel(xu *xgbutil.XUtil, sel *WindowTarget, pid int, policy Wind
 		return best, false, nil
 	}
 	if policy == AllowMinimized {
-		best, found, err := matchListing(xu, sel, pid, true)
+		best, found, err := matchListing(xu, sel, pid, true, except)
 		if err != nil {
 			return WindowInfo{}, false, err
 		}
@@ -251,7 +261,7 @@ func resolveWindowSel(xu *xgbutil.XUtil, sel *WindowTarget, pid int, policy Wind
 // listing error "like the old lookupSelector", which is how a dead X
 // connection was reported as a plain selector miss and retried until the
 // timeout expired.)
-func matchListing(xu *xgbutil.XUtil, sel *WindowTarget, pid int, allowUnmapped bool) (WindowInfo, bool, error) {
+func matchListing(xu *xgbutil.XUtil, sel *WindowTarget, pid int, allowUnmapped bool, except map[uint32]bool) (WindowInfo, bool, error) {
 	list := mappedListing
 	if allowUnmapped {
 		list = unmappedListing
@@ -260,7 +270,7 @@ func matchListing(xu *xgbutil.XUtil, sel *WindowTarget, pid int, allowUnmapped b
 	if err != nil {
 		return WindowInfo{}, false, fmt.Errorf("%w: %v", ErrWindowEnumeration, err)
 	}
-	best, ok := selectWindow(windows, sel, pid)
+	best, ok := selectWindow(windows, sel, pid, except)
 	return best, ok, nil
 }
 
@@ -279,6 +289,16 @@ func matchListing(xu *xgbutil.XUtil, sel *WindowTarget, pid int, allowUnmapped b
 // AllowMinimized; if you are tempted to add a third behaviour, add a policy.
 func FindWindow(xu *xgbutil.XUtil, class, title string, pid int) (WindowInfo, error) {
 	info, _, err := resolveWindowSel(xu, &WindowTarget{Title: title, Class: class}, pid, MappedOnly)
+	return info, err
+}
+
+// FindWindowExcept is FindWindow with window ids ruled out. It exists for the
+// "launch a program and show me its window" request: every window that was
+// already on the screen when the program was started is not its window, however
+// well its title matches the name that was launched. Same listing, same
+// largest-area rule, same MappedOnly policy.
+func FindWindowExcept(xu *xgbutil.XUtil, class, title string, pid int, except map[uint32]bool) (WindowInfo, error) {
+	info, _, err := resolveWindowExcept(xu, &WindowTarget{Title: title, Class: class}, pid, MappedOnly, except)
 	return info, err
 }
 
@@ -302,11 +322,16 @@ func ListWindowsIncludingUnmapped(xu *xgbutil.XUtil) ([]WindowInfo, error) {
 // selectWindow applies the one selection rule the whole program shares: among the
 // windows a listing considers real (pkg/display already removed InputOnly helper
 // windows and zero-size ones), take the largest match rather than the first.
-// pid > 0 with no text selector means "whatever this process owns".
-func selectWindow(windows []WindowInfo, sel *WindowTarget, pid int) (WindowInfo, bool) {
+// pid > 0 with no text selector means "whatever this process owns". `except`
+// removes ids from the running, which is how "the window that appeared after I
+// launched the program" is asked.
+func selectWindow(windows []WindowInfo, sel *WindowTarget, pid int, except map[uint32]bool) (WindowInfo, bool) {
 	var best WindowInfo
 	bestArea := -1
 	for _, w := range windows {
+		if _, skip := except[w.ID]; skip {
+			continue
+		}
 		if pid > 0 && w.PID != pid {
 			continue
 		}

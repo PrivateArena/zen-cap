@@ -40,6 +40,7 @@ zen-cap/
 ├── pkg/automation/          Script engine, step execution, image/text finding (types now live in pkg/autodsl)
 ├── pkg/autodsl/             NESTED MODULE (module autodsl): the script language — types, catalog, validation, lint, yaml.Node editing
 ├── pkg/target/              Target abstraction (X11, ADB, VNC, WDA, VFB)
+├── pkg/virtualdisplay/      Managed Xvfb screens a request can own (Pool, Lease, free display numbers)
 ├── pkg/display/             Display interface + X11 implementation
 ├── pkg/magnifier/           Fullscreen zoom + lens magnifier service
 ├── pkg/snippet/             Text snippet manager, picker, smart types (time, emoji, IP, prompt)
@@ -66,7 +67,8 @@ live in `pkg/automation`, where the root suite does reach them.
 |---|---|---|---|
 | `main.go` | CLI entry: dispatches to runCLI, handleService, handleScreenshot, handleRecord | ~7 | `main()` |
 | `cli.go` | Flag parsing and dispatch | ~105 | `runCLI()`, `printUsage()` |
-| `api.go` | HTTP API server: screenshot, collaborate, config | ~329 | `startAPIServer(cfg *Config)`, `captureScreenshotWithOptions(opts ScreenshotOptions, cfg *Config) (string, error)` |
+| `api.go` | HTTP API server: screenshot, collaborate, config | ~655 | `startAPIServer(cfg *Config)`, `captureScreenshotWithOptions(opts ScreenshotOptions, cfg *Config) (captureOutcome, error)`, `resolveAndActivateWindow`, `resolveWindow` |
+| `api_launch.go` | The launch-and-look-at-it half of `/screenshot`: start a program, find the window that appeared, wait for the first painted frame, stop it again | ~590 | `launchApp(display, cmd) (*launchedApp, error)`, `(*launchedApp) stop(grace)`, `SelectorName(cmd) string`, `windowCandidates(...) []windowCandidate`, `waitForWindow(...)`, `captureSettled(cfg, settle *float64, ceiling)`, `frameIsFlat(image.Image) bool`, `requestSeconds(s float64, limit int, name)` |
 | `service.go` | Main service loop: hotkey dispatch to all capture/record/snippet/automation/magnifier loops | ~408 | `handleService() error` |
 | `service_state.go` | Shared service state + marked-area struct | ~46 | `struct serviceState`, `struct MarkedArea` |
 | `service_channels.go` | Channel hub for service goroutines | ~47 | `struct serviceChannels`, `newServiceChannels() *serviceChannels` |
@@ -122,6 +124,7 @@ live in `pkg/automation`, where the root suite does reach them.
 | `pkg/target/vnc.go` | VNC/RFB target: raw framebuffer, pointer/key events | ~447 | `NewVNCTarget(cfg) (*VNCTarget, error)` |
 | `pkg/target/wda.go` | iOS WebDriverAgent target: HTTP to WDA REST API | ~226 | `NewWDATarget(cfg) (*WDATarget, error)` |
 | `pkg/target/vfb.go` | Xvfb virtual framebuffer target (wraps scrcpy + X11) | ~151 | `NewVFBTarget(cfg) (*VFBTarget, error)` |
+| `pkg/virtualdisplay/virtualdisplay.go` | Managed Xvfb screens for capture: pick a free display, start it, hand it out by geometry, stop it again | ~440 | `NewPool() *Pool`; `(*Pool) Acquire(spec string) (*Lease, error)`; `(*Lease) Done(stop bool) (bool, error)`; `IsVirtualSpec(display string) bool`; `ParseSpec`; `Available() error` |
 | `pkg/magnifier/config.go` | Magnifier config: mode, lens shape, zoom, hotkeys | ~132 | `struct Config`, `DefaultConfig() Config`, `Normalize()` |
 | `pkg/magnifier/magnifier.go` | Magnifier service: fullscreen zoom + lens mode, event loop | ~451 | `NewService(cfg Config) *Service`, `Start() error`, `Stop()`, `CaptureCurrentView() *image.RGBA` |
 | `pkg/magnifier/capture.go` | Screen capture via MIT-SHM or XGetImage fallback | ~251 | `newCapturer(xu, maxW, maxH) capturer` |

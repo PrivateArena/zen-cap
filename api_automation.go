@@ -346,7 +346,12 @@ func (t TargetSelector) raise(xu *xgbutil.XUtil, id uint32) {
 	if t.NoActivate || id == 0 {
 		return
 	}
-	activateAndRaiseWindow(xu, id)
+	if err := activateAndRaiseWindow(xu, id); err != nil {
+		// The window was found and the run proceeds; a window manager that
+		// refuses focus is reported, not swallowed, because the click that follows
+		// lands wherever the pointer and the focus actually are.
+		fmt.Printf("[API] %v\n", err)
+	}
 }
 
 // hasWindowSelector reports whether the request named a window at all. Every
