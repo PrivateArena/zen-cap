@@ -10,6 +10,7 @@
 package project
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,8 +101,21 @@ func LoadConfig(path string) (*Config, []string, error) {
 		}
 		return nil, nil, err
 	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		// A file someone TOUCHED is a blank sheet, not a parse failure — the same
+		// verdict inspectConfigFile reaches (ownerBlank), so the two layers cannot
+		// disagree about the same bytes. Save will fill it in.
+		return c, append(notes, fmt.Sprintf("%s is empty; using defaults", path)), nil
+	}
 	if err := json.Unmarshal(data, c); err != nil {
 		return nil, nil, fmt.Errorf("project: config %s is not valid JSON: %w", path, err)
+	}
+	// A file that names not ONE autopad key is a config.json belonging to
+	// something else. ResolveConfig skips those, but --config can still point
+	// here — so say that every value is about to start at its default instead of
+	// letting a foreign file look like it was respected.
+	if keys, err := jsonKeySet(data); err == nil && len(keys) > 0 && !keys.namesAutopad() {
+		notes = append(notes, fmt.Sprintf("%s names no autopad setting; every value starts at its default", path))
 	}
 	c.Theme = strings.TrimSpace(c.Theme)
 	if c.Theme == "" {
@@ -132,11 +146,29 @@ func clampFloat(v, lo, hi, def float64, what string, notes []string) (float64, [
 	return v, notes
 }
 
-// Save writes the config as JSON, atomically (tmp + rename) with mode 0600 —
-// this file lives in the user's home and the app owns its whole directory.
+// Save writes the config as JSON, atomically (unique tmp + fsync + rename) with
+// mode 0600. Because the whole struct is marshalled, any key this program does
+// not model is erased by a write — so the target is inspected FIRST and a file
+// that is not autopad's, or does not parse, is refused by name: the portable
+// search can land on zen-cap's service config, and a zoom keypress must never
+// turn that file into a few lines of autopad settings.
+//
+// Two autopad instances sharing one settings file are unsynchronised: each holds
+// its own struct, so the last writer's splits, theme and last_script win whole.
+// Nothing merges the two files, and the inspect-then-rename window is not closed
+// against a third process creating a foreign config.json in between — the next
+// press re-inspects, so the exposure is one write wide.
 func (c *Config) Save(path string) error {
 	if path == "" {
 		return errors.New("project: Save needs a config path")
+	}
+	switch own, err := inspectConfigFile(path); {
+	case err != nil:
+		return fmt.Errorf("project: cannot check %s before writing: %w", path, err)
+	case own == ownerTheirs:
+		return fmt.Errorf("project: %s names no autopad setting (it belongs to another program); refusing to overwrite it", path)
+	case own == ownerBroken:
+		return fmt.Errorf("project: %s is not valid JSON; refusing to overwrite it (fix or delete the file)", path)
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -147,35 +179,42 @@ func (c *Config) Save(path string) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	// A UNIQUE temp name: two autopad instances sharing one folder must not have
+	// one rename the other's half-written file out from under it.
+	tmp, err := os.CreateTemp(dir, ConfigFileName+".tmp*")
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	name := tmp.Name()
+	defer os.Remove(name) // a no-op once the rename below has happened
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
+	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	// CreateTemp is 0600 by construction on Unix; say it out loud for the
+	// platforms where the umask decides.
+	if err := os.Chmod(name, 0600); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // DefaultConfigPath is $XDG_CONFIG_HOME/autopad/config.json, falling back to
-// $HOME/.config/autopad/config.json (the XDG base rule).
+// $HOME/.config/autopad/config.json (the XDG base rule). It is the LAST
+// candidate ResolveConfig tries, and the one a plain `--config`-less run lands
+// on when nothing is writable beside the binary.
 func DefaultConfigPath() string {
 	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
-		return filepath.Join(x, "autopad", "config.json")
+		return filepath.Join(x, "autopad", ConfigFileName)
 	}
-	return filepath.Join(os.Getenv("HOME"), ".config", "autopad", "config.json")
+	return filepath.Join(os.Getenv("HOME"), ".config", "autopad", ConfigFileName)
 }
 
 // DetectAutomationDir answers "which automations directory does this session
@@ -219,12 +258,19 @@ func DetectAutomationDir(cliFlag, cwd string) (string, error) {
 		return abs, nil
 	}
 	var candidates []string
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "config.json"))
+	// The same folder BinaryDir names — resolved symlinks, temp-folder fallback —
+	// first, so the file that supplies automation_dir is searched for by the same
+	// rule as the file that supplies the theme; then the literal directory of
+	// os.Executable(), which is where a launcher link's sibling lives.
+	if bin, err := BinaryDir(); err == nil {
+		candidates = append(candidates, filepath.Join(bin, ConfigFileName))
 	}
-	candidates = append(candidates, filepath.Join(cwd, "config.json"))
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), ConfigFileName))
+	}
+	candidates = append(candidates, filepath.Join(cwd, ConfigFileName))
 	for d := filepath.Dir(cwd); ; d = filepath.Dir(d) {
-		candidates = append(candidates, filepath.Join(d, "config.json"))
+		candidates = append(candidates, filepath.Join(d, ConfigFileName))
 		if p := filepath.Dir(d); p == d {
 			break // filesystem root
 		}

@@ -133,6 +133,7 @@ type UI struct {
 	// toolbar / dialog widgets (one owner: the frame; one widget per button
 	// per dialog — a shared Clickable would answer for two buttons):
 	newBtn, saveBtn, undoBtn, redoBtn                widget.Clickable
+	zoomBtn                                          widget.Clickable
 	reflowOKBtn, reflowCancelBtn                     widget.Clickable
 	reloadBtn, overwriteBtn, conflictCancelBtn       widget.Clickable
 	forceOKBtn, forceCancelBtn                       widget.Clickable
@@ -571,12 +572,13 @@ func (u *UI) scheduleRepaint(gtx layout.Context, changed bool) {
 }
 
 // ---------------------------------------------------------------------------
-// key map (plan §7): Ctrl+S, Ctrl+Z, Ctrl+Y, Ctrl+N, Alt+↑/↓, Delete, "/",
-// Esc. Nothing else — the plan's list, verbatim.
+// key map (plan §7): Ctrl+S, Ctrl+Z, Ctrl+Y, Ctrl+N, Ctrl+=/Ctrl+-/Ctrl+0,
+// Alt+↑/↓, Delete, "/", Esc. Nothing else — the plan's list plus the text-size
+// chords (zoom.go).
 // ---------------------------------------------------------------------------
 
 func (u *UI) keyFilters() []event.Filter {
-	return []event.Filter{
+	return append([]event.Filter{
 		key.Filter{Name: "S", Required: key.ModCtrl},
 		// Ctrl+Alt+S needs its OWN filter: key matching REJECTS extra
 		// modifiers (io/input/key.go, Matching), so Required:ModCtrl alone
@@ -594,7 +596,11 @@ func (u *UI) keyFilters() []event.Filter {
 		key.Filter{Name: key.NameDeleteBackward},
 		key.Filter{Name: "/"},
 		key.Filter{Name: key.NameEscape},
-	}
+	},
+		// The text-size chords (Ctrl with = + - _ 0, both spellings of each pair)
+		// are listed once, in zoom.go, where their handler lives.
+		zoomFilters()...,
+	)
 }
 
 // handleKeys drains the key queue and acts. Passing the filters here is also
@@ -697,6 +703,22 @@ func (u *UI) handleKey(gtx layout.Context, ke key.Event) bool {
 			u.status = ""
 		}
 		return true
+	default:
+		// The text-size chords: Ctrl with = + - _ 0. NO editorFocused() gate: a
+		// Ctrl+chord is not something a text field swallows, and a field too small
+		// to read is the reason the operator reaches for them. The NAMES live in
+		// zoomFor (ui/zoom.go) — the switch does not repeat the list, which is what
+		// keeps registration, routing and mapping one fact in one place
+		// (TestEveryZoomChordIsRegisteredAndMapped walks zoomKeys through here).
+		//
+		// The modifier test is EQUALITY, not Contain: the router already rejects
+		// Ctrl+Alt+= (io/input/key.go, Matching), and repeating the rule here means
+		// the handler and the filter can never disagree about whose chord it is.
+		if ke.Modifiers == key.ModCtrl || ke.Modifiers == key.ModCtrl|key.ModShift {
+			if _, ok := zoomFor(ke.Name); ok {
+				return u.handleZoomKey(ke.Name)
+			}
+		}
 	}
 	return false
 }
@@ -1032,15 +1054,19 @@ func (u *UI) moveSel(delta int) {
 	}
 }
 
-// saveConfig persists cfg (splits, theme) after a user change. A failure is
-// said out loud but never blocks the editor.
-func (u *UI) saveConfig() {
+// saveConfig persists cfg (splits, theme, font zoom) after a user change. A
+// failure is said out loud and returned, because a caller that is about to
+// report SUCCESS (announceZoom) must not overwrite the error with its own
+// message; callers that do not report anything ignore the value.
+func (u *UI) saveConfig() error {
 	if u.cfgPath == "" {
-		return
+		return nil // nothing to write to (--selftest, a headless test)
 	}
 	if err := u.cfg.Save(u.cfgPath); err != nil {
 		u.setStatus("could not save the config: "+err.Error(), autodsl.SeverityError)
+		return err
 	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,6 +1159,8 @@ func (u *UI) toolbar(gtx layout.Context) layout.Dimensions {
 				layout.Rigid(layout.Spacer{Width: Space.MD}.Layout),
 				layout.Rigid(u.docBadge),
 				layout.Flexed(1, flexedSpace),
+				layout.Rigid(u.zoomReadout),
+				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
 				layout.Rigid(u.filterField),
 			)
 		})

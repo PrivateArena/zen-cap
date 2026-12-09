@@ -36,7 +36,7 @@ import (
 var (
 	dirFlag    = flag.String("dir", "", "automation directory to edit (default: detected, see project.DetectAutomationDir)")
 	fileFlag   = flag.String("file", "", "script to open at startup (default: the config's last_script)")
-	configFlag = flag.String("config", "", "config file (default: $XDG_CONFIG_HOME/autopad/config.json)")
+	configFlag = flag.String("config", "", "config file (default: config.json beside the binary, then the cwd, then $XDG_CONFIG_HOME/autopad)")
 	themeFlag  = flag.String("theme", "", "theme name, overriding the config (see --list-themes)")
 	selftest   = flag.Bool("selftest", false, "build the model, lay out one frame headless, print 'selftest ok', exit — NEVER opens a window")
 	versionFl  = flag.Bool("version", false, "print the version line and exit")
@@ -63,9 +63,14 @@ func main() {
 	// operator must always get a window they can read the error in, and the
 	// config's own notes (a clamped zoom, an unknown theme) are said out
 	// loud the same way (the gio-design "say the fallback" rule).
-	cfgPath := *configFlag
-	if cfgPath == "" {
-		cfgPath = project.DefaultConfigPath()
+	// The portable search (project/configpath.go): config.json beside the binary
+	// wins, then the cwd, then $XDG_CONFIG_HOME/autopad. Whatever file is read is
+	// the one a change is written back to, so the operator can move the folder and
+	// keep the settings — and a config.json that belongs to zen-cap (the repo
+	// root has one) is named and skipped, never overwritten.
+	cfgPath, cfgWhere, cfgNotes := project.ResolveConfigPath(*configFlag)
+	for _, n := range cfgNotes {
+		fmt.Fprintf(os.Stderr, "autopad: %s\n", n)
 	}
 	cfg, notes, err := project.LoadConfig(cfgPath)
 	if err != nil {
@@ -92,6 +97,18 @@ func main() {
 	}
 
 	u := ui.New(cfg, cfgPath, ws)
+	// Where the settings live is the first thing the operator needs when they
+	// wonder which file a Ctrl+= just rewrote. The problems pane shows a note
+	// only while NO script is open, so the terminal gets it as well — pad.sh run
+	// is a foreground command.
+	fmt.Fprintf(os.Stderr, "autopad: settings %s (%s)\n", cfgPath, cfgWhere)
+	u.Note("settings "+cfgPath+" ("+cfgWhere+")", autodsl.SeverityInfo)
+	// Two kinds of note. The resolver's are explanations of a CHOICE (a folder it
+	// skipped, a layer portable.dat removed) — info. LoadConfig's are values it
+	// repaired or a file it refused — the operator should look at those.
+	for _, n := range cfgNotes {
+		u.Note(n, autodsl.SeverityInfo)
+	}
 	for _, n := range notes {
 		u.Note(n, autodsl.SeverityWarning)
 	}

@@ -42,9 +42,31 @@ it would change today is recorded in the comment above `tidy()` in `pad.sh`.
 The editor finds the scripts the same way the CLI does: `--dir` wins, else the `automation_dir` key of
 a `config.json` (beside the binary, in the cwd, then every ancestor of the cwd — so launching it from
 `cmd/autopad` finds the repo root's `config.json` and therefore `/media/jang/home/Deve/zen-cap/automations`),
-else `<cwd>/automations` (`project/config.go:199` `DetectAutomationDir`, pinned by
-`TestDetectAutomationDirPrecedence`). Config lives in `$XDG_CONFIG_HOME/autopad/config.json`
-(`project/config.go:174` `DefaultConfigPath`).
+else `<cwd>/automations` (`project/config.go` `DetectAutomationDir`, pinned by
+`TestDetectAutomationDirPrecedence`).
+
+**Settings are portable: `config.json` beside the binary.** The search order is the one zen-def and
+zen-ufw use — beside the executable, then the working directory, then
+`$XDG_CONFIG_HOME/autopad/config.json` (`project/configpath.go` `ResolveConfig`; `--config` overrides
+the whole search). Whatever file was read is the one a change is written back to, so moving the folder
+moves the settings; with no file anywhere, the first location that can be *written* is the target, which
+is the binary's own folder on a normal install (`TestResolveConfigWithNoFileTargetsTheBinaryFolder`).
+A `go run` binary lives in a temp folder, so its settings come from the working directory instead
+(`BinaryDir`, `TestBinaryDirEscapesTheTempFolder`).
+
+The guard that makes this safe in *this* repository: zen-cap has its own `config.json` at the repo root
+(the service's hotkeys, recorder, transform_rules) and that root is a plausible cwd. A candidate is read
+or written only when it names at least one key autopad writes; zen-cap's file is named in a startup note,
+skipped, and refused by `Save` (`TestResolveConfigSkipsAFileThatIsNotAutopads`,
+`TestTheRepoRootConfigIsRecognisedAsForeign`). A `config.json` that does not parse is treated the same
+way: autopad starts on defaults and will not overwrite it.
+
+**`portable.dat` pins the folder.** An existing `config.json` outranks an absent one, so a machine that
+already has `~/.config/autopad/config.json` keeps using it. Drop an empty `portable.dat` beside the
+binary and the user directory is then neither read nor written — the settings live beside the executable
+and nothing else, which is what "copy the folder, keep the settings" means
+(`TestPortableLockKeepsTheSettingsBesideTheBinary`). The startup line on stderr always names the file in
+use: `autopad: settings /path/to/out/config.json (beside the binary)`.
 
 **The env rule.** The two pure modules (`pkg/autodsl`, `cmd/autopad`) build and test with the FFmpeg
 variables *cleared*; the root set needs AGENTS.md's four exports:
@@ -148,7 +170,18 @@ Keys: `Ctrl+S` save · `Ctrl+Shift+S` save anyway, behind a card that counts the
 source pane (persisted) · `Ctrl+Z` undo (the field's own undo while a text box has the caret) ·
 `Ctrl+Y` redo · `Ctrl+N` new script (it reuses a template nobody has touched) · `Alt+↑/↓` move the
 selected step, and the selection follows the row it moved · `Delete` delete it · `/` focus the palette
-filter · `Esc` close a menu / a dialog / clear the status (`ui/app.go` `keyFilters`).
+filter · `Esc` close a menu / a dialog / clear the status · `Ctrl+=` / `Ctrl+-` / `Ctrl+0` the size of
+the whole interface (`ui/app.go` `keyFilters`, `ui/zoom.go`).
+
+**The text size is the interface size.** `Ctrl+=` (also `Ctrl++`) grows, `Ctrl+-` shrinks, `Ctrl+0` goes
+back to the desktop's own size; the toolbar's `ZOOM` readout shows the number and clicking it does what
+`Ctrl+0` does. Both spellings of each pair are registered because a printable key arrives as the
+character it produces, and the chords work while the caret is in a field and while a dialog is up — they
+are chords no text field wants. Each press steps 10% inside 70%–200% (`project.FontZoomStep`, the same
+band `font_zoom` is clamped to on load), scales the frame's metric (`ui/theme.go` `zoomed`, applied by
+`Layout`) so every dp inset, row height and column grows with the glyphs, and is written to the settings
+file at once — a press at either end moves nothing and writes nothing, so holding the key down cannot
+rewrite the file every repeat (`TestZoomPressAtTheEdgeWritesNothing`).
 
 Two guards stand in front of lost work, both as Stacked cards: **switching scripts** (the toolbar
 select or `Ctrl+N`) while the document is dirty asks *Save and switch / Discard / Cancel*, and Cancel
@@ -224,8 +257,10 @@ Each one is a way a green editor means something other than what you think.
 ```
 main.go            flags (--dir --file --config --theme --selftest --version), the one window, app.Main()
 pad.sh             build run test vet tidy selftest help — every go command with the ffmpeg env cleared
-project/           no Gio: Config, Workspace, Document (node tree + save + diagnostics), Op stack, TemplateInfo
-ui/                theme, app shell, palette, sequence, inspector+fields, scalecard, problems, source, scriptmeta
+project/           no Gio: Config (+ its portable path in configpath.go, its zoom band in zoom.go),
+                   Workspace, Document (node tree + save + diagnostics), Op stack, TemplateInfo
+ui/                theme, app shell, palette, sequence, inspector+fields, scalecard, problems, source,
+                   scriptmeta, and the Ctrl chord that sizes the window (zoom.go)
 ```
 
 * `ARCHITECTURE_PLAN_autopad-gui-script-editor.md` — the plan: §0 the execution log (what changed and
