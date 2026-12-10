@@ -185,6 +185,191 @@ func chooseMatch(d MatchDetail, err error, nd MatchDetail, nerr error) (MatchDet
 	}
 }
 
+// scaleLadder lists the template sizes FindImageAutoScale tries: spaced geometrically
+// from autodsl.AutoScaleMin to AutoScaleMax, minus the factors the caller already
+// matched at. Those are dropped within 2%, because a resample that rounds to the same
+// pixel size is the same pass and would only re-report a score we already have.
+func scaleLadder(skip ...float64) []float64 {
+	var out []float64
+	for f := float64(autodsl.AutoScaleMin); f <= float64(autodsl.AutoScaleMax)*(1+1e-9); f *= autodsl.AutoScaleRatio {
+		r := math.Round(f*1000) / 1000
+		drop := false
+		for _, s := range skip {
+			if s > 0 && math.Abs(r-s) <= 0.02*s {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// FindImageAutoScale searches a ladder of template sizes and keeps the best score, for
+// the case scale_ref cannot express: a crop whose *original* frame width is unknown (a
+// screenshot of a scaled preview, a copy from another monitor, a phone mirrored at a
+// size nobody wrote down). `skip` names the factors the caller already matched at —
+// normally 1 and the declared scale — so the sweep adds work instead of repeating it.
+//
+// Cost is bounded, because a step that never matches runs this on every probe: the
+// ladder is ~13 rungs (autodsl.AutoScaleRatio) measured on a coarse grid
+// (autodsl.AutoScaleStride), then the winner, its neighbours and four golden-section
+// probes inside its bracket at full resolution — about 20 passes over the frame, most of
+// them cheap. Measured on the synthetic plate: a sweep costs roughly ten exact passes.
+//
+// A size that cannot fit the frame is skipped, not an error: the next rung may fit, and
+// only "nothing in the band could even be tried" is worth failing the step for. The
+// miss error is deliberately NOT an errPermanentMatch — it is a score, and the poller is
+// allowed to keep asking on the next frame.
+//
+// The returned MatchDetail carries the winning Scale, which is the number a script
+// author pins as scale_ref once the answer stops changing.
+func FindImageAutoScale(haystack, needle image.Image, threshold float64, skip ...float64) (MatchDetail, error) {
+	return autoScaleSearch(haystack, needle, threshold, skip, nil)
+}
+
+// ScaleProbe is one measurement of the auto-scale search: the template resampled by
+// Scale, matched against the frame, and what the score was made of. Coarse says the
+// number came from the ladder's coarse grid (a ranking, cheap) rather than a
+// full-resolution pass (a decision), which is the difference between "a size near
+// here" and "click here".
+type ScaleProbe struct {
+	Scale  float64 `json:"scale_f"`
+	Score  float64 `json:"score"`
+	Colour float64 `json:"colour_score"`
+	Corr   float64 `json:"correlation_score"`
+	// X, Y is the centre of the match in frame space — where a click would land.
+	X      int  `json:"x_center"`
+	Y      int  `json:"y_center"`
+	Coarse bool `json:"coarse,omitempty"` // measured on the coarse grid
+	Fits   bool `json:"fits,omitempty"`   // the size could exist in this frame at all
+	// RenderedW/RenderedH: the pixel size the template actually became at that factor.
+	// Two factors a few percent apart often render to the same size, which is why the
+	// report lists sizes rather than factors, and why `template-check` says
+	// "the size actually tried" next to the factor.
+	RenderedW int `json:"rendered_w"`
+	RenderedH int `json:"rendered_h"`
+}
+
+// FindImageAutoScaleTrace is FindImageAutoScale plus every size it measured, which is
+// what `zen-cap template-check` prints so a script author can see the shape of the
+// score-vs-size curve instead of one number.
+func FindImageAutoScaleTrace(haystack, needle image.Image, threshold float64, skip []float64) (MatchDetail, []ScaleProbe, error) {
+	var trace []ScaleProbe
+	d, err := autoScaleSearch(haystack, needle, threshold, skip, &trace)
+	return d, trace, err
+}
+
+func autoScaleSearch(haystack, needle image.Image, threshold float64, skip []float64, trace *[]ScaleProbe) (MatchDetail, error) {
+	record := func(p ScaleProbe) {
+		if trace != nil {
+			*trace = append(*trace, p)
+		}
+	}
+
+	// measure resamples the template by f and matches it. A false second value means f
+	// is a size this frame cannot hold — the pre-allocation guard of checkScale still
+	// runs before any resample exists (AGENTS.md), it just does not end the search here.
+	measure := func(f float64, coarse bool) (MatchDetail, bool) {
+		stride := 0
+		if coarse {
+			stride = autodsl.AutoScaleStride
+		}
+		if !(f > 0) {
+			record(ScaleProbe{Scale: f, Fits: false})
+			return MatchDetail{}, false
+		}
+		if err := checkScale(haystack, needle, f); err != nil {
+			record(ScaleProbe{Scale: f, Fits: false, Coarse: coarse})
+			return MatchDetail{}, false
+		}
+		scaled := scaleImage(needle, f)
+		d, _ := findImage(haystack, scaled, 0, stride)
+		d.Scale = f
+		sb := scaled.Bounds()
+		record(ScaleProbe{Scale: f, Score: d.Score, Colour: d.ColourScore, Corr: d.Correlation,
+			X: d.X, Y: d.Y, Coarse: coarse, Fits: true, RenderedW: sb.Dx(), RenderedH: sb.Dy()})
+		return d, true
+	}
+
+	// fits/scores are parallel slices in ladder order: the neighbour of the winning rung
+	// is the bracket the true size is inside, so those indices must never be confused
+	// with the extra measurements the refinement adds.
+	var fits []float64
+	var cands []MatchDetail
+	for _, f := range scaleLadder(skip...) {
+		if d, ok := measure(f, true); ok {
+			fits = append(fits, f)
+			cands = append(cands, d)
+		}
+	}
+	if len(fits) == 0 {
+		hb := haystack.Bounds()
+		return MatchDetail{Scale: 1}, fmt.Errorf("no template size in %.2f..%.2f fits the %dx%d frame: the crop is too big for the area being searched",
+			autodsl.AutoScaleMin, autodsl.AutoScaleMax, hb.Dx(), hb.Dy())
+	}
+	bestIdx := func() int {
+		b := 0
+		for i := range cands {
+			if cands[i].Score > cands[b].Score {
+				b = i
+			}
+		}
+		return b
+	}
+
+	// The rung the coarse grid likes best is a starting point, not the answer: the rungs
+	// are AutoScaleRatio apart and the score curve is steep (AGENTS.md: 0.05 off the
+	// right factor costs more than 0.2 of score), so the peak between two rungs is
+	// searched for. Two stages, both at full resolution, because they decide the click:
+	// the winner's neighbours (the coarse grid can rank adjacent sizes wrongly), then a
+	// golden-section search inside the bracket the winner sits in.
+	w := bestIdx()
+	lo, hi := fits[w]/autodsl.AutoScaleRatio, fits[w]*autodsl.AutoScaleRatio
+	if w > 0 {
+		lo = fits[w-1]
+	}
+	if w+1 < len(fits) {
+		hi = fits[w+1]
+	}
+	consider := func(f float64) float64 {
+		d, ok := measure(f, false)
+		if !ok {
+			return -1
+		}
+		cands = append(cands, d)
+		return d.Score
+	}
+	for _, i := range []int{w - 1, w, w + 1} {
+		if i >= 0 && i < len(fits) {
+			consider(fits[i])
+		}
+	}
+	const phi = 0.6180339887
+	c, dd := lo+(1-phi)*(hi-lo), lo+phi*(hi-lo)
+	fc, fd := consider(c), consider(dd)
+	for i := 0; i < 3; i++ {
+		if fc >= fd {
+			hi, dd, fd = dd, c, fc
+			c = lo + (1-phi)*(hi-lo)
+			fc = consider(c)
+		} else {
+			lo, c, fc = c, dd, fd
+			dd = lo + phi*(hi-lo)
+			fd = consider(dd)
+		}
+	}
+
+	best := cands[bestIdx()]
+	if best.Score < threshold {
+		return best, fmt.Errorf("best match score %.4f at template scale x%.3f is below threshold %.4f (colour %.4f, correlation %.4f)",
+			best.Score, best.Scale, threshold, best.ColourScore, best.Correlation)
+	}
+	return best, nil
+}
+
 // The former local 4.0 resample bound is gone: the value is single-sourced in
 // pkg/autodsl/consts.go as MaxScaleFactor (checkScale and scaleImage below use
 // it directly — no local copy).
@@ -271,19 +456,22 @@ func areaScale(src image.Image, b image.Rectangle, dst *image.RGBA) *image.RGBA 
 	for y := db.Min.Y; y < db.Max.Y; y++ {
 		// The source rows this destination row covers, in float source coordinates.
 		ry0 := float64(sb.Min.Y) + float64(y-db.Min.Y)*syf
-		ry1 := float64(sb.Min.Y) + float64(y-db.Min.Y+1)*syf
+		// The trailing edge is clamped to the source: n*(m/float64(n)) is not reliably m
+		// in float64, and an overshoot of 4e-15 makes ceil() admit one row PAST the source.
+		ry1 := math.Min(float64(sb.Min.Y)+float64(y-db.Min.Y+1)*syf, float64(sb.Max.Y))
 		for x := db.Min.X; x < db.Max.X; x++ {
 			rx0 := float64(sb.Min.X) + float64(x-db.Min.X)*sxf
-			rx1 := float64(sb.Min.X) + float64(x-db.Min.X+1)*sxf
+			rx1 := math.Min(float64(sb.Min.X)+float64(x-db.Min.X+1)*sxf, float64(sb.Max.X))
 			var r, g, bl, al, wsum float64
-			// A row/column is included only where the coverage weights are positive,
-			// which also keeps sy/sx inside sb without extra clamping.
-			for sy := int(math.Floor(ry0)); sy < int(math.Ceil(ry1)); sy++ {
+			// A row/column is included only where its coverage weight is positive, and
+			// the loop bounds refuse the row past the source even if a float edge ever
+			// escaped the clamp above.
+			for sy := int(math.Floor(ry0)); sy < int(math.Ceil(ry1)) && sy < sb.Max.Y; sy++ {
 				wy := math.Min(ry1, float64(sy+1)) - math.Max(ry0, float64(sy))
 				if wy <= 0 {
 					continue
 				}
-				for sx := int(math.Floor(rx0)); sx < int(math.Ceil(rx1)); sx++ {
+				for sx := int(math.Floor(rx0)); sx < int(math.Ceil(rx1)) && sx < sb.Max.X; sx++ {
 					wx := math.Min(rx1, float64(sx+1)) - math.Max(rx0, float64(sx))
 					w := wx * wy
 					if w <= 0 {
@@ -298,6 +486,12 @@ func areaScale(src image.Image, b image.Rectangle, dst *image.RGBA) *image.RGBA 
 				}
 			}
 			o := dst.PixOffset(x, y)
+			if wsum <= 0 {
+				// Unreachable while f <= 1 (every destination pixel then covers at least
+				// one source pixel). Dividing by zero would paint NaN, which quantizes to a
+				// wrong colour instead of saying anything.
+				continue
+			}
 			dst.Pix[o] = quantizeChannel(r / wsum)
 			dst.Pix[o+1] = quantizeChannel(g / wsum)
 			dst.Pix[o+2] = quantizeChannel(bl / wsum)
@@ -331,6 +525,14 @@ func toRGBA(src image.Image, b image.Rectangle) *image.RGBA {
 }
 
 func FindImageDetail(haystack, needle image.Image, threshold float64) (MatchDetail, error) {
+	return findImage(haystack, needle, threshold, 0)
+}
+
+// findImage is the matcher. stride > 0 forces the coarse pass's grid step; 0 keeps the
+// historical size-based choice (1, or 3 above 500 px on either axis). The auto-scale
+// sweep passes AutoScaleStride: ranking candidate template sizes does not need the
+// exact pixel, and the whole ladder has to fit inside one probe's budget.
+func findImage(haystack, needle image.Image, threshold float64, stride int) (MatchDetail, error) {
 	hBounds := haystack.Bounds()
 	nBounds := needle.Bounds()
 
@@ -352,10 +554,13 @@ func FindImageDetail(haystack, needle image.Image, threshold float64) (MatchDeta
 	rgbaHaystack, isRGBA := haystack.(*image.RGBA)
 	maxPotentialSAD := float64(255 * 3 * len(pixels))
 
-	// Performance optimization: downsample/skip steps for larger haystacks to find coarse match
-	step := 1
-	if hW > 500 || hH > 500 {
-		step = 3
+	step := stride
+	if step == 0 {
+		step = 1
+		// Performance optimization: downsample/skip steps for larger haystacks to find coarse match
+		if hW > 500 || hH > 500 {
+			step = 3
+		}
 	}
 
 	// The coarse pass keeps its best few distinct positions, not only the single

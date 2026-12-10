@@ -1247,3 +1247,51 @@ func TestDecodeAlwaysComesFromTheTree(t *testing.T) {
 		t.Error("LineOf of an unresolvable Ref must be 0")
 	}
 }
+
+// TestPercentCoordinateDecodesAsAString is the YAML half of resolveCoord: the script writes
+// `x: 58%` without quotes, and the loader has to hand the engine a string that still
+// carries the percent sign (an integer Step.X would silently drop the whole idea, and a
+// float would turn "58%" into a parse error at load time instead of at the step).
+func TestPercentCoordinateDecodesAsAString(t *testing.T) {
+	var s Script
+	err := yaml.Unmarshal([]byte(`
+name: lane
+steps:
+  - action: drag
+    x: 58%
+    y: 80%
+    x2: "58%"
+    y2: ${lane}%
+`), &s)
+	if err != nil {
+		t.Fatalf("a percentage coordinate must decode into Step.X/Y (interface{}): %v", err)
+	}
+	st := s.Steps[0]
+	for _, c := range []struct {
+		name string
+		got  interface{}
+		want string
+	}{
+		{"x (bare YAML scalar)", st.X, "58%"},
+		{"y (bare YAML scalar)", st.Y, "80%"},
+		{"x2 (quoted)", st.X2, "58%"},
+		{"y2 (variable plus the sign)", st.Y2, "${lane}%"},
+	} {
+		if got, ok := c.got.(string); !ok || got != c.want {
+			t.Errorf("%s: %#v, want the string %q", c.name, c.got, c.want)
+		}
+	}
+	// And the script stays legal: a share of the frame is one of the two written forms of a
+	// coordinate, not something the loader or the validator should complain about.
+	out, err := yaml.Marshal(s)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	_, diags, err := Check(out, "", LintOptions{})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if n := len(diags.Errors()); n > 0 {
+		t.Errorf("percentage coordinates reported %d errors: %v", n, diags)
+	}
+}

@@ -151,14 +151,24 @@ var buttonField = FieldSpec{
 	Default:     "left",
 }
 
+// The two scale fields are documented in three action lists each, and the wording is
+// not free: the lint (lintScaleFields), the engine (templateScale) and a script author
+// reading the HTTP catalog must be told the same band and the same failure mode. One
+// pair of consts, so they cannot drift apart.
+const (
+	scaleRefFieldDoc = "Width (px) the template was cropped from: the template is resampled to the current capture width, so --max-size / -r stop deciding whether it can be found. The factor (capture width / scale_ref) must be inside 0.4–2.5, and the resampled template must fit the image it is searched in; either being false is a script error and the step fails immediately instead of polling to its timeout and reporting 'not found'."
+
+	autoScaleFieldDoc = "true = when the exact (or scale_ref-resampled) pass misses, re-measure the crop at every size of a fixed ladder (x0.5 to x2.0, ~x1.12 apart) and take the best score. Use it when you know what the button looks like but not at what size the crop was taken; use scale_ref when you do know, because a known factor is exact where a sweep is a search. A miss pays the ladder on every probe; a hit costs nothing extra. The size that won is logged, returned in the step data and reported by `zen-cap template-check`. Widens false positives: a plate that must stay below threshold at 1:1 can clear it at another size, so keep the region narrow."
+)
+
 var actionDocs = map[string]docEntry{
 	// --- pointer and keyboard: the actions deny_api_input refuses ---
 	"click": {
 		category: "pointer",
 		summary:  "Click at a point (defaults to the previous match, else the centre of the target).", injectsInput: true,
 		fields: []FieldSpec{
-			coordField("x", "Client-area x; omit to use the last match."),
-			coordField("y", "Client-area y; omit to use the last match."),
+			coordField("x", "Client-area x; pixels, or a share of the frame like '58%'; omit to use the last match."),
+			coordField("y", "Client-area y; pixels, or a share of the frame like '80%'; omit to use the last match."),
 			buttonField,
 			field("clicks", "integer", "Press/release pairs at one warp: 2 is a real double-click.", "default=1"),
 			field("click_gap", "string", "Gap between repeats; a duration like \"40ms\".", "default=40ms"),
@@ -184,8 +194,8 @@ var actionDocs = map[string]docEntry{
 		category: "pointer",
 		summary:  "Press, move through interpolated points, release. Start equals end means a long press.", injectsInput: true,
 		fields: []FieldSpec{
-			coordField("x", "Start x."), coordField("y", "Start y."),
-			coordField("x2", "End x; defaults to x."), coordField("y2", "End y; defaults to y."),
+			coordField("x", "Start x; pixels, or a share of the frame like '58%'."), coordField("y", "Start y; pixels, or a share like '80%'."),
+			coordField("x2", "End x; defaults to x; pixels or a share like '58%'."), coordField("y2", "End y; defaults to y; pixels or a share."),
 			field("duration", "string", "Total gesture time, so targets that track movement see motion.", "default=300ms"),
 			buttonField,
 		},
@@ -231,10 +241,11 @@ var actionDocs = map[string]docEntry{
 			field("image", "string", "Template path, for wait_for image."),
 			field("target", "string", "Alias for image/text, depending on wait_for."),
 			field("scale_ref", "int", "Width (px) the template was cropped from (see `find_image`): the factor it implies is checked against the plausible band and a bad one fails the step at once."),
+			field("auto_scale", "bool", "Sweep template sizes after a miss (see `find_image`)."),
 			field("text", "string", "Text to look for, for wait_for text."),
 			field("confidence", "float", "Match threshold for wait_for image.", "default=0.9"),
 			field("similarity", "float", "Alias of confidence."),
-			coordField("x", "Pixel x, for wait_for pixel."), coordField("y", "Pixel y, for wait_for pixel."),
+			coordField("x", "Pixel x, for wait_for pixel: pixels, or a share of the frame like '58%'."), coordField("y", "Pixel y, for wait_for pixel: pixels or a share."),
 			field("color", "string", "#rrggbb, for wait_for pixel."),
 			field("tolerance", "integer", "Per-channel colour distance.", "default=0"),
 			field("region", "string", "Restrict the search area (see `screenshot`)."),
@@ -269,7 +280,8 @@ var actionDocs = map[string]docEntry{
 			field("similarity", "float", "Alias of confidence."),
 			field("timeout", "string", "Search budget.", "default=10s"),
 			field("region", "string", "Restrict the search area."),
-			field("scale_ref", "int", "Width (px) the template was cropped from: the template is resampled to the current capture width, so --max-size / -r stop deciding whether it can be found. The factor (capture width / scale_ref) must be inside 0.4–2.5, and the resampled template must fit the image it is searched in; either being false is a script error and the step fails immediately instead of polling to its timeout and reporting 'not found'."),
+			field("scale_ref", "int", scaleRefFieldDoc),
+			field("auto_scale", "bool", autoScaleFieldDoc),
 			field("then", "string", "Act on the match immediately.", "click|move|none", "default=none"),
 			field("offset_x", "integer", "x offset applied to a `then` action."),
 			field("offset_y", "integer", "y offset applied to a `then` action."),
@@ -390,7 +402,8 @@ var actionDocs = map[string]docEntry{
 			field("target", "string", "Alias of image/text: the value to look for when neither names it."),
 			field("confidence", "float", "Image match threshold.", "default=0.9"),
 			field("similarity", "float", "Alias of confidence."),
-			field("scale_ref", "int", "Width (px) the template was cropped from: the template is resampled to the current capture width, so --max-size / -r stop deciding whether it can be found. The factor (capture width / scale_ref) must be inside 0.4–2.5, and the resampled template must fit the image it is searched in; either being false is a script error and the step fails immediately instead of polling to its timeout and reporting 'not found'."),
+			field("scale_ref", "int", scaleRefFieldDoc),
+			field("auto_scale", "bool", autoScaleFieldDoc),
 			field("wait_timeout", "string", "Search budget."),
 			field("region", "string", "Restrict the search area."),
 			field("language", "string", "OCR language override, for find text/ocr."),
@@ -473,8 +486,8 @@ func StepSchema() []FieldSpec {
 // stepFieldDocs fills in the one-line meaning of a Step field for the schema
 // dump; an empty string is tolerable, an unknown field name is not (the test).
 var stepFieldDocs = map[string]string{
-	"action": "What to do; see `actions`.", "x": "Primary x coordinate (target space).",
-	"y": "Primary y coordinate (target space).", "x2": "Secondary x (drag end).",
+	"action": "What to do; see `actions`.", "x": "Primary x coordinate in the target space: pixels, or a share of the frame written like '58%' (a place on the phone, not a pixel count). `window: geometry` uses root pixels.",
+	"y": "Primary y coordinate in the target space: pixels, or a share of the frame written like '80%'. `window: geometry` uses root pixels.", "x2": "Secondary x (drag end).",
 	"y2": "Secondary y (drag end).", "button": "Pointer button.", "text": "Literal text payload.",
 	"keys": "Key chord.", "duration": "Duration string, e.g. 500ms, 2s.",
 	"image": "Template image path.", "timeout": "Deadline for this step.",
@@ -484,9 +497,10 @@ var stepFieldDocs = map[string]string{
 	"offset_y":   "Offset applied to a `then` action; height for `window: geometry`.",
 	"relative":   "Interpret coordinates relative to the last match.",
 	"output":     "Output file path.", "region": "Capture/search region.",
-	"inline":    "Return the captured PNG as base64 in the step data (`screenshot`), capped by api_max_inline_bytes (the cap is measured on the base64 text, which is 4/3 of the file).",
-	"scale_ref": "Width (px) an image template was cut at; the matcher resamples it to the current capture width, so mirror/window size stops deciding whether a match is possible. A factor outside 0.4–2.5 is refused as a script error, not searched at 1:1.",
-	"command":   "Shell command for `run`.", "mode": "Sub-operation selector.",
+	"inline":     "Return the captured PNG as base64 in the step data (`screenshot`), capped by api_max_inline_bytes (the cap is measured on the base64 text, which is 4/3 of the file).",
+	"scale_ref":  "Width (px) an image template was cut at; the matcher resamples it to the current capture width, so mirror/window size stops deciding whether a match is possible. A factor outside 0.4–2.5 is refused as a script error, not searched at 1:1.",
+	"auto_scale": "true = after a miss, the matcher sweeps template sizes (x0.5 to x2.0) and keeps the best score: for a crop whose original size is unknown or changed. Costs a sweep per probe on a miss, nothing on a hit; the winning size is reported so it can be pinned as scale_ref.",
+	"command":    "Shell command for `run`.", "mode": "Sub-operation selector.",
 	"title": "Notification title.", "message": "Notification or log text.",
 	"count": "Loop iterations.", "steps": "Nested step list.", "find": "What if_found looks for.",
 	"forever": "Loop until aborted (unbounded `loop`).",

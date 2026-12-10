@@ -133,7 +133,7 @@ const (
 	CodeScaleNoRef = "scale_no_ref"
 	// CodeScaleOutOfBand: the factor `scale_ref` implies for the expected
 	// capture width is one (*ExecContext).templateScale fails the step on
-	// (actions.go:1302), or the resampled template cannot fit the frame
+	// (actions.go:1294), or the resampled template cannot fit the frame
 	// (finder.go's checkScale). Error because both are permanent errors at
 	// run time, not a quiet miss.
 	CodeScaleOutOfBand = "scale_out_of_band"

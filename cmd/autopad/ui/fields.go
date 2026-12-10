@@ -66,7 +66,7 @@ func sectionOf(wire string, unknown bool) string {
 		return secIdentity
 	case "on_error", "on_error_fn", "retry_count", "retry_delay", "retry_delay_ms", "retries":
 		return secControl
-	case "timeout_ms", "timeout", "match_threshold", "scale_ref", "region", "target", "host", "port", "display":
+	case "timeout_ms", "timeout", "match_threshold", "scale_ref", "auto_scale", "region", "target", "host", "port", "display":
 		return secAdvanced
 	}
 	if unknown {

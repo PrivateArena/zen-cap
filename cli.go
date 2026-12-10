@@ -95,6 +95,12 @@ func runCLI() {
 		if err := handleAutomationRun(os.Args[2:]); err != nil {
 			log.Fatalf("Automation run failed: %v", err)
 		}
+	case "template-check":
+		// Read-only diagnosis of a template against one live frame: no input, no
+		// pipeline. Exit non-zero when the crop was not found, so a wrapper can ask.
+		if err := handleTemplateCheck(os.Args[2:]); err != nil {
+			log.Fatalf("Template check failed: %v", err)
+		}
 	default:
 		fmt.Printf("Unknown subcommand: %s\n", subcommand)
 		printUsage()
@@ -118,5 +124,6 @@ func printUsage() {
 	fmt.Println("  automation-picker Open the native X11 Automation Picker GUI")
 	fmt.Println("  automation-run    Run one automation script headless: <name|path.yaml> [--display :55] [--loop] [--quiet]")
 	fmt.Println("  automation-list   List stored scripts and say whether each would run [-all] [-json]")
+	fmt.Println("  template-check    Measure a template image against one live frame (no input, no pipeline)")
 	fmt.Println("  windows           List windows a run could address (same data as GET /automation/windows)")
 }

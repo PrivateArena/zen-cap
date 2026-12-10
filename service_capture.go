@@ -106,6 +106,7 @@ func (s *serviceState) runRegionScreenshotLoop(ch <-chan struct{}) {
 				return
 			}
 			fmt.Printf("Region screenshot saved successfully to %s\n", filename)
+			templateHint(filename, img)
 
 			absPath, err := filepath.Abs(filename)
 			if err != nil {
@@ -164,6 +165,7 @@ func (s *serviceState) runWindowScreenshotLoop(ch <-chan struct{}) {
 				return
 			}
 			fmt.Printf("Window screenshot saved successfully to %s\n", filename)
+			templateHint(filename, img)
 
 			absPath, err := filepath.Abs(filename)
 			if err != nil {

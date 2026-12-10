@@ -128,7 +128,7 @@ separate facts. The agent contract is `cmd/autobox/README.md`; the short version
   `/events/wait?since=`, `/pins/{id}` and `/health.checks`.
 - Scale: `render_w = round(natural_w * capture_w / scale_ref_w)` — the 112-px crop with
   `scale_ref_w: 682` in a 372-px board renders **61**, the 372-wide plate renders **372** (1:1); pass the
-  pin's `scale_ref_w` as the step's `scale_ref`. `pkg/automation/finder.go:408` returns the match
+  pin's `scale_ref_w` as the step's `scale_ref`. `pkg/automation/finder.go:614` returns the match
   **CENTRE**, so a zone is declared at the measured top-left and its centre is where `click x:-1 y:-1` lands.
 - Headless as everything else: `cd cmd/autobox && env -u DISPLAY go test ./...` — the `-run Live` files
   skip on an empty `$DISPLAY` and on `:0`/`:0.0`; run them for real on `:99` after `./xvfb.sh up`.
@@ -215,6 +215,47 @@ step reported success" and "the click actually landed" are separate facts. Use
   `TestTemplateScaleUsesTheFrameNotTheRegion`). A letterboxed window does skew it: force
   `--window-width`/`--window-height` and the client area stops being the video, so `au_run`
   sets only `--max-size`.
+- A step coordinate is pixels **or a share of the frame**: `x: 58%`, `y: 80%` resolve
+  against `Target.ScreenSize` in `resolveCoord` (`pkg/automation/eval.go`), which every
+  pointer and pixel action reads through (`resolvePoint` in `actions.go`). Percentages are
+  how a script names a *place on the phone* — the lane between the chat column and the
+  buttons, four fifths down — without knowing the mirror's width today. `window: geometry`
+  stays root pixels (it moves a window, not a pointer). Pinned by
+  `TestDragPercentSurvivesAResizedMirror` and measured on the autobox board.
+- `auto_scale: true` is the version of `scale_ref` for a crop whose source width is
+  unknown. After the exact (or declared) pass misses, `FindImageAutoScale`
+  (`pkg/automation/finder.go`) re-measures the template at every rung of a x0.5..x2.0
+  ladder (`autodsl.AutoScale*`), ranked on a coarse grid and then narrowed by golden
+  section, and keeps the best. It costs ~10 exact passes on a miss and nothing on a hit,
+  so the exact pass still runs first — and a wrong rung costs real score (x1.387 against a
+  true x1.40 scored 0.82 there, `TestAutoScaleFindsACropOfUnknownSize`), which is why the
+  refinement exists. It widens false positives: a state that must stay under the threshold
+  at 1:1 can clear it at another size, so it is opt-in per step, never a default.
+- `au_check` shows the mirror window's CLIENT rectangle, unscaled, because that is the
+  picture a window-scoped run captures (`au_mirror_rect` in `../zen-bashrc/src/32_automation.sh`
+  asks `zen-cap windows` for the rect; xwininfo is the fallback). A region crop dragged over
+  that preview is therefore already at capture scale and matches with no `scale_ref`. The
+  version it replaced grabbed the whole 560x1120 virtual screen and scaled it to 900 px, so
+  the phone was drawn at x0.80 of its real size and every template cut from it was silently
+  the wrong size — which is the same bug as `scale_ref` misspelled, but introduced by the
+  *viewer*. `au_run` now also sizes the Xvfb screen from the desktop height, so the mirror
+  fills the height instead of hanging off it. The contract is the printed
+  `Mirror window is 464x955 at 0,0` line, never the `--max-size` that produced it.
+- `zen-cap template-check` (root `check_template.go` + `pkg/automation/template_check.go`)
+  is how a template gets diagnosed or made, and it uses the engine's own matcher, so it
+  cannot disagree with a run. `template-check crop.png -d :55 -class scrcpy` prints the
+  score of every size tried, where the click would land, and the `scale_ref:` to pin;
+  `-cut X,Y,W,H -o templates/x.png` crops the LIVE frame, which puts the crop at the
+  capture's scale by construction. A crop taken out of the `au_check` ffplay preview is at
+  the *preview's* scale, not the mirror's — the usual reason a fresh template scores 0.72
+  at every threshold.
+- A sub-24 px crop carries colour, not picture. The number is `autodsl.MinTemplateWidth`
+  (the `scale_too_small` lint chip, the `template-check` note, and the service's
+  `templateHint` all read it from there). A 15x12 fragment of the reward plate was the
+  real case: its best score anywhere in the x0.5..x2.0 band stayed under 0.75 while the
+  same plate as a 52x16 crop of the label correlates at 0.98 on its own frame
+  (`TestAutoScaleFindsACropOfUnknownSize` shows the shape of the curve). Cut the label,
+  text included, not a piece of it.
 - Keep the mirror big enough to read. Scale correction cannot invent detail: at a 326 px
   window the plate text itself is gone, and no factor recovers what the encoder threw
   away — the corrected score stayed below any usable threshold. On a 1024x768

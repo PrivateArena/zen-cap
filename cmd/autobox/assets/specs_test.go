@@ -212,7 +212,7 @@ func TestMirror560SpecRendersTheMirrorWidth(t *testing.T) {
 	// The crop sits on the plate's own copy of the same artwork: plate source
 	// (279,170) — the TOP-LEFT of the 61x11 rect whose CENTRE (309,175) is where
 	// zen-cap's own FindImageScaled puts the match (score 0.9060, corr 0.9281;
-	// MatchDetail.X/Y = cx+nW/2, pkg/automation/finder.go:408) — mapped by
+	// MatchDetail.X/Y = cx+nW/2, pkg/automation/finder.go:614) — mapped by
 	// render_w/natural_w == 560/372.
 	want := board.MapRect(board.Rect{X: 279, Y: 170}, plate.RenderScale(), image.Point{})
 	t.Logf("plate source (279,170) maps to client (%d,%d); december_crop at (%d,%d)",
@@ -288,7 +288,7 @@ func assertClipped(t *testing.T, b *board.Board, want map[string]int) {
 //	scale=0.5455 BEST pos=(309,175) score=0.9060 corr=0.9281
 //	scale=1.0000 BEST pos=(315,175) score=0.3862 corr=0.1840   (the §4.1 "1:1 miss")
 //
-// d.X/d.Y IS the match CENTRE in capture px — pkg/automation/finder.go:408
+// d.X/d.Y IS the match CENTRE in capture px — pkg/automation/finder.go:614
 // returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}` — so the 61x11 rect this
 // match covers starts at (309-30, 175-5) = (279,170), and setFound/`click
 // x:-1 y:-1` click the CENTRE. The plate is pinned at [0,40] at 1:1, so the

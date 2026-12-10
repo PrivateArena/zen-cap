@@ -227,7 +227,7 @@ because the artwork it now matches is the fixture's own 61×11 paint sitting on 
 copy — not the plate file. Expect the live score to be *higher* than the plate-only 0.9060; the pair
 that matters for the rule is 0.9060 vs 0.3862.
 
-**The engine anchor (the #1 trap).** `pkg/automation/finder.go:408` builds the match as
+**The engine anchor (the #1 trap).** `pkg/automation/finder.go:614` builds the match as
 `MatchDetail{X: cx + nW/2, Y: cy + nH/2}`: the found point is the match **CENTRE**, and
 `setFound`/`click x:-1 y:-1`/`then: click` click *that*. Verified on the live board — the step
 reported `x:309 y:215` and the fixture logged the press at client `(309,215)`. Consequence, and the

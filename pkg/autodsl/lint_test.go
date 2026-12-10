@@ -377,6 +377,10 @@ func TestLintScaleNoRef(t *testing.T) {
 		// reference: scale_no_ref is a fact about the step alone.
 		{"unresolved path still reports the missing reference", []Step{findImage("templates/${m}.png", 0)}, true},
 		{"absolute path outside the script dir still reports it", []Step{findImage("/tmp/whatever.png", 0)}, true},
+		// auto_scale is the other way to survive an unknown crop size, so the 1:1
+		// wording must not fire on it (the frame is searched at a ladder of sizes).
+		{"find_image with auto_scale", []Step{{Action: "find_image", Image: "templates/crop.png", AutoScale: true}}, false},
+		{"if_found image with auto_scale", []Step{{Action: "if_found", Type: "image", Image: "templates/crop.png", AutoScale: true}}, false},
 		// A ${…} in scale_ref cannot decode (the field is an int), so the
 		// decoded Script says "0" and the plain Lint path has no way to know
 		// why: Check reports the cause (Check reports it as uninterpolable and

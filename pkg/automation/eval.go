@@ -2,7 +2,9 @@ package automation
 
 import (
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -197,6 +199,70 @@ func InterpolateStep(step Step, vars map[string]interface{}) Step {
 		step.Y2 = Interpolate(s, vars)
 	}
 	return step
+}
+
+// coordExtent is the size a percentage coordinate is measured against: the target's own
+// picture, which is the same space a click is injected in (Target.ScreenSize is client
+// space for a window-scoped run, screen space for a screen-scoped one, and already in
+// template pixels for a scaled backend). 0,0 means "nobody told me", and resolveCoord
+// refuses to guess.
+func (ctx *ExecContext) coordExtent(isX bool) int {
+	if ctx == nil || ctx.Target == nil {
+		return 0
+	}
+	w, h := ctx.Target.ScreenSize()
+	if isX {
+		return w
+	}
+	return h
+}
+
+// resolveCoord turns one coordinate field into a pixel.
+//
+// Two forms, because a script's geometry is usually a PLACE, not a number. A plain number
+// is a pixel, exactly as it always was. A string ending in "%" is a share of the frame the
+// run is pointed at, so a swipe that starts "four fifths down the phone, in the lane right
+// of the chat column" is `y: 80%, x: 58%` and still means that place when the mirror is
+// 373 px instead of 464 — the same reason region shorthands and scale_ref exist.
+//
+// `${var}` is substituted first, so "5${n}%" and `${lane}%` work; the result must then look
+// like a coordinate, or the step fails. A percentage that silently read as -1 (the old
+// getIntField behaviour for anything it cannot parse) would move a pointer to the last
+// match or off the edge, which is the kind of wrong that costs a reward claim.
+func resolveCoord(ctx *ExecContext, v interface{}, isX bool, def int) (int, error) {
+	if v == nil {
+		return def, nil
+	}
+	s, isString := v.(string)
+	if !isString || !strings.HasSuffix(strings.TrimSpace(Interpolate(s, ctx.vars())), "%") {
+		return getIntField(v, ctx.vars(), def), nil
+	}
+	text := strings.TrimSpace(Interpolate(s, ctx.vars()))
+	num := strings.TrimSpace(strings.TrimSuffix(text, "%"))
+	pct, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return def, fmt.Errorf("coordinate %q is not a pixel count or a percentage: write 320, or 58, or 58%%", text)
+	}
+	if pct < 0 || pct > 100 {
+		return def, fmt.Errorf("coordinate %q: a percentage is between 0%% and 100%% of the frame", text)
+	}
+	extent := ctx.coordExtent(isX)
+	if extent <= 0 {
+		return def, fmt.Errorf("coordinate %q needs a target with a known size: the run has no frame to take %s%% of", text, num)
+	}
+	// 100% is the LAST pixel, not one past it: the extent is a count, and a coordinate
+	// equal to it is outside the window (x11 says so, and a scrcpy click that lands on the
+	// root window under the mirror does something nobody asked for).
+	return int(math.Round(float64(extent-1) * pct / 100)), nil
+}
+
+// vars is the nil-safe accessor resolveCoord needs: a bare ExecContext in a test has no
+// variable map, and Interpolate must not panic over it.
+func (ctx *ExecContext) vars() map[string]interface{} {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Variables
 }
 
 // getIntField converts interface{} coordinate inputs to integers.

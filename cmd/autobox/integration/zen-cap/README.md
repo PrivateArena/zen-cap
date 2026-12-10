@@ -32,7 +32,7 @@ built zen-cap binary; without it, e2e prints the reason and exits 0. The e2e is
 The step is `find_image` + `then: click` with NO offsets:
 
 * the engine's found point is the match **centre** —
-  `pkg/automation/finder.go:408` returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}`
+  `pkg/automation/finder.go:614` returns `MatchDetail{X: cx + nW/2, Y: cy + nH/2}`
   and `setFound` stores it, so `click x:-1 y:-1` clicks THAT. The live board
   confirms it: the step lands on client **(309,215)**, which is exactly the
   `claim_btn` zone centre of the rect (279,210,61,11) — a zone declared at the

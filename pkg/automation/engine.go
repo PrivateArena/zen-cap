@@ -291,11 +291,7 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		case "image":
 			confidence := imageThreshold
 			probe = func(haystack image.Image, offX, offY int) (bool, error) {
-				scale, serr := ctx.templateScale(interpolatedStep.ScaleRef)
-				if serr != nil {
-					return false, serr
-				}
-				d, err := FindImageScaled(haystack, needle, confidence, scale)
+				d, err := matchTemplate(ctx, interpolatedStep, haystack, needle, confidence)
 				if d.Score > bestMissScore {
 					bestMissScore = d.Score
 					bestMiss = d
@@ -411,9 +407,9 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 				ctx.logf("[Automation] Condition NOT MET (found %s)", findType)
 			}
 			if findType == "image" && bestMissScore >= 0 && !unreadable {
-				ctx.logf("[Automation] closest was (%d, %d) score %.4f: colour %.4f, correlation %.4f, threshold %.2f%s",
+				ctx.logf("[Automation] closest was (%d, %d) score %.4f: colour %.4f, correlation %.4f, threshold %.2f%s%s",
 					bestMiss.X, bestMiss.Y, bestMiss.Score, bestMiss.ColourScore, bestMiss.Correlation,
-					imageThreshold, poller.captureNote())
+					imageThreshold, scaleNote(bestMiss.Scale), poller.captureNote())
 			}
 			targetSteps = interpolatedStep.Else
 		}
@@ -423,8 +419,14 @@ func executeStepWithControl(step Step, ctx *ExecContext) error {
 		}
 		return nil
 	case "if_pixel":
-		x := getIntField(interpolatedStep.X, ctx.Variables, -1)
-		y := getIntField(interpolatedStep.Y, ctx.Variables, -1)
+		x, err := resolveCoord(ctx, interpolatedStep.X, true, -1)
+		if err != nil {
+			return err
+		}
+		y, err := resolveCoord(ctx, interpolatedStep.Y, false, -1)
+		if err != nil {
+			return err
+		}
 		if x == -1 || y == -1 {
 			return fmt.Errorf("invalid or missing pixel coordinate for if_pixel: x=%v, y=%v", interpolatedStep.X, interpolatedStep.Y)
 		}

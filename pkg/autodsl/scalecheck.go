@@ -21,7 +21,7 @@ import (
 // scalecheck.go answers the one question the scale card and the lint ask about
 // a template: "the number in `scale_ref` against the frame I expect to run at
 // — what does the engine make of it?". It is a RESTATEMENT-FREE mirror of
-// (*ExecContext).templateScale (pkg/automation/actions.go:1302) for the
+// (*ExecContext).templateScale (pkg/automation/actions.go:1294) for the
 // step-level band, plus finder.checkScale's outer resample band and its
 // "template must fit the frame" rule for the Reason. The parity is not
 // editorial: TestCheckScaleAgreesWithEngine in pkg/automation drives the REAL

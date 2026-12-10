@@ -626,9 +626,14 @@ func (c *linter) templateWidth(abs string) int {
 // which costs the fit rule and the readability chip, never the band).
 func (c *linter) lintScaleFields(st Step, r Ref, context []string, idx int, pathIn string, naturalW int) {
 	if st.ScaleRef == 0 && !c.dynamicNode(r, "scale_ref") {
+		if st.AutoScale {
+			// The 1:1 wording would be a lie: with auto_scale the frame is searched at a
+			// ladder of sizes, which is the other way to survive an unknown crop size.
+			return
+		}
 		c.add(SeverityInfo, CodeScaleNoRef, r, idx, context, "scale_ref",
 			"no scale_ref: this template is matched at 1:1 against the frame it sees",
-			"AGENTS.md: scale_ref is the width of the frame the crop was taken from (the crop's SOURCE frame, measured against the WHOLE capture, not a region) — set it and the matcher resamples the template to the frame it searches")
+			"AGENTS.md: scale_ref is the width of the frame the crop was taken from (the crop's SOURCE frame, measured against the WHOLE capture, not a region) — set it and the matcher resamples the template to the frame it searches; `auto_scale: true` is the version for a crop whose size you do not know")
 	}
 	if c.opts.CaptureWidth <= 0 {
 		return // nothing to judge the factor against

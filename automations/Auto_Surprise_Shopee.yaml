@@ -1,0 +1,214 @@
+# Auto Surprise Shopee — claim the "Bất ngờ" (surprise) reward plate, and close the
+# dialog it opens.
+#
+# What one round does: close a leftover dialog, claim the plate if it is up, flick to the
+# next live video, look again. The flick replaces slide_monthly.ascr, so this one script
+# runs the whole loop and no Actiona instance has to share the display (see the note at the
+# bottom about two mirrors on one phone).
+#
+# Sibling of Auto_Save_Shopee.yaml: same sandbox (Xvfb + scrcpy + this script), same
+# forever loop, different plate. Start it with the shell wrapper:
+#
+#     au_surprise                       # first ADB device, display :55
+#     au_surprise -u 192.168.1.5:5555   # a specific phone
+#
+# or against a display that already shows the mirror:
+#
+#     zen-cap automation-run Auto_Surprise_Shopee --display :55 --loop
+#
+# --------------------------------------------------------------------------------------
+# TEMPLATES: two crops, both in templates/, both cut from a LIVE 464x955 scrcpy client:
+#
+#   templates/surprise_button.png   52x16  the "Bất ngờ" plate in the top-right.
+#   templates/reward_got_it.png    130x34  the "Đã hiểu" button of the reward dialog.
+#
+# Making a third one, in three commands:
+#
+#   au_surprise                 # Xvfb + scrcpy; the line it prints names the client rect
+#   au_check                    # the mirror window itself, 1:1 — not the whole virtual screen
+#   # Shift+F1, drag over the button, then:
+#   au_tpl /tmp/zen-cap/screenshot_region_<ts>.png      # FOUND at x1.000 == ready to paste
+#
+# au_check grabs the window's CLIENT rectangle unscaled, which is the same pixels a
+# window-scoped run captures, so a crop dragged off it is already at capture scale: paste
+# the path, no scale_ref. `auto_scale: true` stays on the steps as insurance for the case
+# the size really does change (another phone, another desktop, a resized mirror).
+#
+# The dialog matters: clicking the plate opens it, and while it is open the plate is
+# covered — so a script that only looks for the plate stops working after its FIRST
+# success and then reports misses forever. That is the failure this file had. Step 1 of
+# the loop closes the dialog, step 2 claims the next reward.
+#
+# --------------------------------------------------------------------------------------
+# SIZE: `auto_scale: true` instead of `scale_ref:`.
+#
+# A crop belongs to the size of the frame it was taken from, and this bot's frame size
+# comes from --max-size / -r / the phone's aspect, none of which the crop can see. Two
+# ways to survive that:
+#
+#   scale_ref: 464     you KNOW the width the crop came from. Exact, cheap, and a wrong
+#                      number is a script error the engine refuses at once.
+#   auto_scale: true   you do not know, or it changes. After the exact pass misses, the
+#                      matcher re-measures the crop at every size from x0.5 to x2.0 and
+#                      keeps the best. A template that matches at 1:1 pays nothing for it.
+#
+# Both are honest about the cost: a sweep finds the size that scores best, so a plate that
+# must stay BELOW the threshold at 1:1 can clear it at another size. That is why the two
+# steps keep `region: TR` where the app has a plate and no threshold below 0.85.
+#
+# --------------------------------------------------------------------------------------
+# MEASURE, DO NOT GUESS. `zen-cap template-check` answers, in one command, whether a crop
+# is in the current frame and at what size:
+#
+#   zen-cap template-check templates/surprise_button.png -d :55 -class scrcpy -region TR
+#   zen-cap template-check templates/reward_got_it.png  -d :55 -class scrcpy -similarity 0.85
+#
+# It prints the score of every size tried, where a click would land, the `scale_ref:` to
+# pin, and which of the four miss causes it is (wrong size / wrong content / covered /
+# not there). Re-cut a template straight from the live mirror — the crop is then, by
+# construction, at the size the bot will capture at:
+#
+#   zen-cap template-check -cut X,Y,W,H -o automations/templates/plate.png -d :55 -class scrcpy
+#
+# Two things this script learned the hard way, both invisible in the log:
+#   - a 15x12 px crop cannot be matched at ANY size: 15 px of a 464 px mirror carries no
+#     picture to correlate, only colour. Cut the label, not a fragment of it (>= 24 px
+#     wide, with text or an edge inside).
+#   - a crop dragged out of an `au_check` preview that was showing the WHOLE virtual screen
+#     is at that preview's scale, not the mirror's. au_check no longer does that (it grabs
+#     the client rect 1:1); `au_check 55 full` still can, and says so when it does.
+#
+# And the state the template must encode is the state worth clicking: the surprise plate
+# only appears once per cycle, so a miss is the correct answer most of the time and the
+# 15 s pause below is what waits for it.
+#
+# ONE MIRROR PER PHONE. If au_run (the Actiona path) starts Xvfb first, it builds a
+# 1024x768 screen, and scrcpy then fits the mirror to 768 px of HEIGHT — about a 326 px
+# window, in which the plate's own text is gone and no matcher or percentage can bring it
+# back (AGENTS.md: "Keep the mirror big enough to read"). The percentages in the swipe
+# survive that resize; the TEMPLATE does not. Run this script on a screen au_save/au_surprise
+# started (560-ish x 1120), not on one an Actiona script left behind.
+name: Auto Surprise Shopee
+target:
+  type: x11
+window:
+  class: scrcpy
+steps:
+  # The run's target is resolved once, before step 1, and the CLI only warns when that
+  # fails, so a mirror that appears DURING this wait leaves the round SCREEN-scoped.
+  # Keep the mirror running before starting the bot; --loop re-resolves every round.
+  - action: wait_until
+    wait_for: window
+    timeout: 60s
+  # Give scrcpy and the Shopee page time to settle before the first probe.
+  - action: wait
+    duration: 5s
+  - action: loop
+    forever: true
+    steps:
+      # 1. A reward dialog left on screen covers the plate, so it is closed first. Its
+      #    button is a plain "Đã hiểu" pill: clicking it when it is not there is
+      #    impossible (this is a find, not a blind click), and clicking it when it is
+      #    there only dismisses a dialog that has already been claimed.
+      - action: if_found
+        type: image
+        target: templates/reward_got_it.png
+        similarity: 0.85
+        auto_scale: true
+        # Short: this is a "is a dialog up right now?" question, and a miss costs the
+        # size sweep on every probe.
+        wait_timeout: 1s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          # The dialog redraws the page underneath; do not probe the old frame.
+          - action: wait
+            duration: 3s
+      # 2. The surprise plate, top-right. A miss here is the normal answer: the reward is
+      #    not up yet, and the swipe below moves on to the next live video.
+      - action: if_found
+        type: image
+        target: templates/surprise_button.png
+        region: TR
+        similarity: 0.85
+        auto_scale: true
+        # Poll for up to 2 s, then branch.
+        wait_timeout: 2s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          # Let the reward dialog finish animating in, then close it BELOW, before the
+          # flick: a swipe under an open dialog is swallowed by the dialog and the scene
+          # does not change, which would leave the loop clicking the same page forever.
+          - action: wait
+            duration: 3s
+      # 2b. The dialog the claim just opened (or one a human left there).
+      - action: if_found
+        type: image
+        target: templates/reward_got_it.png
+        similarity: 0.85
+        auto_scale: true
+        wait_timeout: 1s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          - action: wait
+            duration: 2s
+
+      # 3. Change the scene: a flick from near the bottom of the phone to the top, which is
+      #    the same slide slide_monthly.ascr drove from Actiona.
+      #
+      #    The coordinates are SHARES of the frame, not pixels, because the place they mean
+      #    is a place on the phone:
+      #      x: 58%   a little right of centre — the chat column owns the left, the like and
+      #               share buttons own the right edge, and this lane sits between them.
+      #      y: 80%   the start. Not 95%: the bottom strip is Android's back-gesture area,
+      #               and a press that starts there minimises the app instead of scrolling
+      #               the feed (which is how the old bot lost the live page).
+      #      y2: 22%  the end. High enough that the feed commits to the next video.
+      #    `duration` is the whole gesture, and it is the number to tune first: Android
+      #    decides FLING from DRAG by velocity, so a slow move scrolls and then snaps back,
+      #    while a jump reads as a tap. 350 ms over three quarters of the phone is a fling
+      #    that scrcpy still forwards as motion (max-fps 2 costs nothing here: the input is
+      #    X events, not video frames). The Actiona path this replaces walked the same
+      #    distance as a cursor path with the same result.
+      #    If the feed ever stops turning, lengthen the TRAVEL (y: 85%, y2: 15%) before
+      #    shortening the duration, and watch `Mirror window is WxH` — a 22% end point is a
+      #    different number of pixels on a 768 px screen than on a 1120 px one.
+      - action: drag
+        x: 58%
+        y: 80%
+        x2: 58%
+        y2: 22%
+        duration: 350ms
+
+      # The new live page has to load before its plate can be seen.
+      - action: wait
+        duration: 5s
+
+      # 4. The plate is often up the moment a scene arrives, so look again before the long
+      #    pause; a miss costs nothing but the probe.
+      - action: if_found
+        type: image
+        target: templates/surprise_button.png
+        region: TR
+        similarity: 0.85
+        auto_scale: true
+        wait_timeout: 2s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+
+      # The pace of the whole loop: one scene every ~20 s, which is the interval the reward
+      # timer is measured against. A miss costs the same idle time as a hit; without this
+      # wait the loop would sweep the feed every couple of seconds instead of watching it.
+      - action: wait
+        duration: 15s

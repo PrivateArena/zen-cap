@@ -342,8 +342,10 @@ const defaultClickGap = 40 * time.Millisecond
 const clickSettleDelay = 150 * time.Millisecond
 
 func runClick(step Step, ctx *ExecContext) error {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return err
+	}
 	if x == -1 && y == -1 {
 		x = ctx.LastFoundX
 		y = ctx.LastFoundY
@@ -390,6 +392,25 @@ func runClick(step Step, ctx *ExecContext) error {
 	return nil
 }
 
+// resolvePoint resolves a step's x/y pair. Every pointer and pixel step goes through it,
+// so "a pixel or a percentage of the frame" (see resolveCoord) means the same thing in
+// `click`, `drag`, `scroll` and `if_pixel` instead of being a per-action dialect.
+//
+// An error is a bad *number*, which is a permanent fact about the script: it must reach the
+// operator as a failure, not arrive at the target as coordinate -1, which every one of
+// these actions currently reads as "where the last match was" — a wrong place, silently.
+func resolvePoint(ctx *ExecContext, step Step, def int) (int, int, error) {
+	x, err := resolveCoord(ctx, step.X, true, def)
+	if err != nil {
+		return 0, 0, err
+	}
+	y, err := resolveCoord(ctx, step.Y, false, def)
+	if err != nil {
+		return 0, 0, err
+	}
+	return x, y, nil
+}
+
 // shouldActivateBeforeClick is the whole activation policy, as a predicate so it
 // can be pinned without a window manager: HTTP runs ask for activation (an agent
 // has no other way to focus the field it is about to type into), YAML scripts never
@@ -434,8 +455,10 @@ func sleepAbortable(d time.Duration, abortChan chan struct{}) error {
 }
 
 func runMove(step Step, ctx *ExecContext) error {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return err
+	}
 	if x == -1 && y == -1 {
 		x = ctx.LastFoundX
 		y = ctx.LastFoundY
@@ -448,8 +471,10 @@ func runMove(step Step, ctx *ExecContext) error {
 // runHold presses and keeps the pointer button down at (x, y). Pair with
 // runMove / runRelease to build drag and slide gestures.
 func runHold(step Step, ctx *ExecContext) error {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return err
+	}
 	if x == -1 && y == -1 {
 		x = ctx.LastFoundX
 		y = ctx.LastFoundY
@@ -462,8 +487,10 @@ func runHold(step Step, ctx *ExecContext) error {
 // runRelease lets the pointer button go at (x, y). Tolerates releasing a
 // button that was never pressed.
 func runRelease(step Step, ctx *ExecContext) error {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return err
+	}
 	if x == -1 && y == -1 {
 		x = ctx.LastFoundX
 		y = ctx.LastFoundY
@@ -481,10 +508,18 @@ func runRelease(step Step, ctx *ExecContext) error {
 // leaving a stuck press, escalating to target.PanicReleaser when that release
 // itself fails.
 func runDrag(step Step, ctx *ExecContext) error {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
-	x2 := getIntField(step.X2, ctx.Variables, -1)
-	y2 := getIntField(step.Y2, ctx.Variables, -1)
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return err
+	}
+	x2, err := resolveCoord(ctx, step.X2, true, -1)
+	if err != nil {
+		return err
+	}
+	y2, err := resolveCoord(ctx, step.Y2, false, -1)
+	if err != nil {
+		return err
+	}
 	if x == -1 && y == -1 {
 		x = ctx.LastFoundX
 		y = ctx.LastFoundY
@@ -941,13 +976,7 @@ func runFindImage(step Step, ctx *ExecContext) error {
 	var bestDetail MatchDetail
 	for {
 		res, err := poller.step(step.Region, func(haystack image.Image, offX, offY int) (bool, error) {
-			scale, serr := ctx.templateScale(step.ScaleRef)
-			if serr != nil {
-				// A wrong scale_ref is a permanent script error: say so now instead of
-				// polling the timeout dry and reporting "not found".
-				return false, serr
-			}
-			d, err := FindImageScaled(haystack, needle, confidence, scale)
+			d, err := matchTemplate(ctx, step, haystack, needle, confidence)
 			if d.Score > bestConf {
 				bestConf = d.Score
 				bestDetail = d
@@ -1197,9 +1226,9 @@ func runScroll(step Step, ctx *ExecContext) error {
 		return fmt.Errorf("unknown scroll direction %q (want up, down, left or right)", step.Direction)
 	}
 
-	x, y, ok := coordinateOrDefault(step, ctx, true)
-	if !ok {
-		return fmt.Errorf("scroll needs x/y, a previous match or a sized target to aim at")
+	x, y, err := coordinateOrDefault(step, ctx, true)
+	if err != nil {
+		return fmt.Errorf("scroll %w", err)
 	}
 
 	ctx.logf("[Automation] Scroll: (%d, %d) %s x%d", x, y, step.Direction, n)
@@ -1207,30 +1236,36 @@ func runScroll(step Step, ctx *ExecContext) error {
 	return ctx.Target.Scroll(x, y, dx, dy)
 }
 
-// coordinateOrDefault resolves a step's x/y: explicit values win, then the last
-// successful match, then the centre of the captured area. The third fallback is
-// what makes "scroll the middle of this window" a one-line request.
-func coordinateOrDefault(step Step, ctx *ExecContext, preferLastFound bool) (int, int, bool) {
-	x := getIntField(step.X, ctx.Variables, -1)
-	y := getIntField(step.Y, ctx.Variables, -1)
+// coordinateOrDefault resolves a step's x/y: explicit values win (pixels or percentages,
+// see resolveCoord), then the last successful match, then the centre of the captured area.
+// The third fallback is what makes "scroll the middle of this window" a one-line request.
+//
+// It answers an error rather than a bool: an unreadable coordinate ("58%%" typed as "5o%")
+// is a different fact from "the step named no coordinate", and the second one has a
+// default while the first one deserves to stop the run.
+func coordinateOrDefault(step Step, ctx *ExecContext, preferLastFound bool) (int, int, error) {
+	x, y, err := resolvePoint(ctx, step, -1)
+	if err != nil {
+		return 0, 0, err
+	}
 	if x >= 0 && y >= 0 {
-		return x, y, true
+		return x, y, nil
 	}
 	if preferLastFound && ctx.hasFound {
-		return ctx.LastFoundX, ctx.LastFoundY, true
+		return ctx.LastFoundX, ctx.LastFoundY, nil
 	}
 	w, h := ctx.Target.ScreenSize()
 	if w <= 0 || h <= 0 {
-		return 0, 0, false
+		return 0, 0, fmt.Errorf("needs x/y, a previous match or a sized target to aim at")
 	}
 	cx, cy := w/2, h/2
 	if x >= 0 {
-		return x, cy, true
+		return x, cy, nil
 	}
 	if y >= 0 {
-		return cx, y, true
+		return cx, y, nil
 	}
-	return cx, cy, true
+	return cx, cy, nil
 }
 
 // runScreenshot writes one capture of the run's target to disk. Unlike
@@ -1316,6 +1351,40 @@ func scaleNote(f float64) string {
 		return ""
 	}
 	return fmt.Sprintf(", template resampled x%.3f", f)
+}
+
+// matchTemplate applies one image step to one frame. It is the single place the two
+// size corrections meet, so `find_image`, `if_found` and `wait_until image` cannot drift
+// apart in what `scale_ref` and `auto_scale` mean.
+//
+// The declared factor (or 1:1) is tried first and `auto_scale` only sweeps when that
+// misses: a template that already matches pays nothing for the feature, and one that
+// never matches pays the ladder on every probe. A permanent error from the declared
+// factor is never swept over — a wrong `scale_ref` is a wrong number in the script, and
+// searching sizes is not a licence to ignore it.
+func matchTemplate(ctx *ExecContext, step Step, haystack, needle image.Image, threshold float64) (MatchDetail, error) {
+	scale, err := ctx.templateScale(step.ScaleRef)
+	if err != nil {
+		return MatchDetail{Scale: 1}, err
+	}
+	d, err := FindImageScaled(haystack, needle, threshold, scale)
+	if err == nil || !step.AutoScale || isPermanentMatch(err) {
+		return d, err
+	}
+	// 1 and the declared factor are excluded from the ladder: both were just measured.
+	ad, aerr := FindImageAutoScale(haystack, needle, threshold, 1, scale)
+	if aerr == nil {
+		if ctx != nil {
+			ctx.logf("[Automation] auto_scale: matched at template scale x%.3f (the exact pass scored %.4f)", ad.Scale, d.Score)
+		}
+		return ad, nil
+	}
+	if ad.Score > d.Score {
+		// Both missed: report the nearer one, error and all, so the logged score and the
+		// logged scale belong to the same hypothesis (chooseMatch's rule).
+		return ad, aerr
+	}
+	return d, err
 }
 
 // runWaitUntil blocks on a condition instead of making the agent poll over HTTP.
@@ -1440,11 +1509,7 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 		confidence := step.MatchThreshold(defaultImageConfidence)
 		describe = fmt.Sprintf("image %q at confidence %.2f", path, confidence)
 		match = func(haystack image.Image, offX, offY int) (bool, error) {
-			scale, serr := ctx.templateScale(step.ScaleRef)
-			if serr != nil {
-				return false, serr
-			}
-			d, err := FindImageScaled(haystack, needle, confidence, scale)
+			d, err := matchTemplate(ctx, step, haystack, needle, confidence)
 			if err != nil {
 				if isPermanentMatch(err) {
 					return false, err
@@ -1475,8 +1540,14 @@ func waitUntilScreen(step Step, ctx *ExecContext, cond string, timeout time.Dura
 			return true, nil
 		}
 	case "pixel":
-		x := getIntField(step.X, ctx.Variables, -1)
-		y := getIntField(step.Y, ctx.Variables, -1)
+		x, err := resolveCoord(ctx, step.X, true, -1)
+		if err != nil {
+			return err
+		}
+		y, err := resolveCoord(ctx, step.Y, false, -1)
+		if err != nil {
+			return err
+		}
 		if x < 0 || y < 0 {
 			return fmt.Errorf("wait_until pixel requires x and y")
 		}
@@ -1588,6 +1659,14 @@ func ocrSettings(step Step, ctx *ExecContext) (addr, lang, model string) {
 // 16<<20 pixels = 4096x4096 = 64 MB as NRGBA, far past any UI crop and past the
 // largest frame a template must fit to match at all (a 4K capture is 8.3 Mpx).
 const maxTemplatePixels = 16 << 20
+
+// LoadTemplate is decodeTemplate for callers outside the engine: the CLI's
+// `template-check` must measure the same bytes a step would match, including the
+// script-relative resolution and the header-first pixel cap that refuses a "template"
+// which is really a whole desktop dump (see the AGENTS.md allocation rule).
+func LoadTemplate(path, scriptDir string) (image.Image, error) {
+	return decodeTemplate(path, scriptDir)
+}
 
 // decodeTemplate loads a match template, resolving relative paths against the
 // script directory (for HTTP runs that is cfg.AutomationDir).

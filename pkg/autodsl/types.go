@@ -37,13 +37,21 @@ type Step struct {
 	// When the screen or mirror is currently a different width the matcher resamples the
 	// template to fit, so `--max-size`, `-r` and the window size stop deciding whether an
 	// image can be found at all. 0 (absent) matches at 1:1, the historical behaviour.
-	ScaleRef int    `json:"scale_ref,omitempty" yaml:"scale_ref,omitempty"`
-	Region   string `json:"region,omitempty" yaml:"region,omitempty"`
-	Command  string `json:"command,omitempty" yaml:"command,omitempty"`
-	Mode     string `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
-	Title    string `json:"title,omitempty" yaml:"title,omitempty"`
-	Message  string `json:"message,omitempty" yaml:"message,omitempty"`
-	Count    int    `json:"count,omitempty" yaml:"count,omitempty"`
+	ScaleRef int `json:"scale_ref,omitempty" yaml:"scale_ref,omitempty"`
+	// AutoScale asks the matcher to sweep template sizes when the exact pass misses:
+	// resample the crop at every rung of a fixed scale ladder and keep the best score.
+	// It is the answer to "I captured this at some size and do not know which one" —
+	// `scale_ref` is the same correction when you DO know. The sweep only runs after a
+	// miss, so a template that already matches costs nothing extra; a template that
+	// never matches costs the ladder every probe. Both scales are reported in the log
+	// and in the step data.
+	AutoScale bool   `json:"auto_scale,omitempty" yaml:"auto_scale,omitempty"`
+	Region    string `json:"region,omitempty" yaml:"region,omitempty"`
+	Command   string `json:"command,omitempty" yaml:"command,omitempty"`
+	Mode      string `json:"mode,omitempty" yaml:"mode,omitempty"` // write, read
+	Title     string `json:"title,omitempty" yaml:"title,omitempty"`
+	Message   string `json:"message,omitempty" yaml:"message,omitempty"`
+	Count     int    `json:"count,omitempty" yaml:"count,omitempty"`
 	// Forever runs a `loop` until the run is aborted; the silent, unbounded form
 	// a bot needs (count alone forces you to guess an upper bound).
 	Forever     bool          `json:"forever,omitempty" yaml:"forever,omitempty"`

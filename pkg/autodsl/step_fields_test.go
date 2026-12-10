@@ -592,8 +592,9 @@ func TestAcceptedNodesDecodeIntoTheStepField(t *testing.T) {
 		"offset_x": "1", "offset_y": "1", "tolerance": "2", "amount": "3", "clicks": "2",
 		"chunk_runes": "100", "confidence": "0.9", "similarity": "0.8", "forever": "true",
 		"relative": "true", "inline": "true", "no_activate": "true", "value": "1",
-		"enabled": "true", // step 11: *bool — the probe must decode into the pointer too
-		"mode":    "read", "direction": "up", "then": "click", "wait_for": "image",
+		"enabled":    "true", // step 11: *bool — the probe must decode into the pointer too
+		"auto_scale": "true",
+		"mode":       "read", "direction": "up", "then": "click", "wait_for": "image",
 		"find": "image", "type": "text", "window": "", "args": "", "steps": "", "else": "",
 	}
 	for _, spec := range Catalog() {

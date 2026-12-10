@@ -40,6 +40,7 @@
   "deny_api_input": false,
   "api_max_run_duration_seconds": 60,
   "api_max_inline_bytes": 8388608,
+  "api_pointer_lock_wait_seconds": 30,
   "ocr_language": "en-paddle",
   "ocr_languages": [
     "en-paddle",

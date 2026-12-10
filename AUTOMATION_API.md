@@ -312,6 +312,21 @@ Consequences worth knowing:
 - **A `find_image` → `click` round trip always lands.** The template is matched inside the captured image and the resulting coordinates are injected with the same origin, so a match found at `(x, y)` is clicked at `(x, y)`. Under a reparenting window manager this was not true for window-scoped runs: capture used the client origin while input used the decorated frame origin, so clicks landed one title-bar and border too far down and right.
 - **Window-scoped scripts are position-independent.** A script written against a window's client area keeps working after the window is moved, and never clicks through to whatever is behind it.
 - **Title bars and window borders are not addressable** in a window-scoped run. They are not part of the captured image, so no coordinate can reach them. Use a full-screen run to drive window chrome.
+- **A coordinate can be a share of the frame instead of a pixel.** `x`, `y`, `x2` and `y2` take a plain number (pixels, in the target's own space: client coordinates for a window-scoped run) **or a percentage string** — `x: 58%`, `y: 80%` — measured against the size of that frame (`target.Target.ScreenSize`, the same number the click is checked against). It is legal on `click`, `move`, `hold`, `release`, `drag`, `scroll`, `if_pixel` and `wait_until: pixel`. Written unquoted in YAML (`y: 80%`), it is still a string; `${var}%` interpolates first, so a lane can be a variable.
+
+  ```yaml
+  # the lane between the chat column and the button column, from four fifths down to a
+  # quarter — the same place whether the mirror is 372 px wide or 552 px
+  - action: drag
+    x: 58%
+    y: 80%
+    x2: 58%
+    y2: 25%
+    duration: 450ms
+  ```
+
+  `100%` is the LAST pixel, not one past the frame (a coordinate equal to the extent is outside the window, and a click that leaves the mirror lands on whatever is under it). A percentage outside 0–100, or a string that is neither a number nor a share (`5o%`), is a step error naming the field: the old behaviour was to fall through to `-1`, which every pointer action reads as "where the last match was" — a wrong place, silently. `window: geometry` is the exception; it moves a window in ROOT pixels, where a share of the client would mean nothing. Measured against the autobox board (client 372x800), whose fixture reports every X event: `drag x: 58%, y: 80% → x2: 58%, y2: 25%` produced press (215,639) and release (215,200) — 0.580 of the width, 0.7998 and 0.2503 of the height — and `click x: 50%, y: 10%` produced (186,80). Re-run it with `./box.sh exec` and `GET /events/wait?kind=press,release`.
+
 - **Region shorthands resolve against that same image.** In a window-scoped run `region: BR` is the bottom-right quadrant of the *client area*, `region: "0,0,200,120"` is a box measured from the client top-left. The words are `TL TR BL BR` (quadrants), `HL HR HT HB` (halves), and `FULL` (or `SCREEN`) for all of it — the last one is what to write when a template might be anywhere, and it is a no-op alias for leaving `region` out: no crop, no copy of the frame. A numeric box that does not intersect the capture, or has a non-positive width or height, is a step error naming the region and the capture size (a typo fails loudly instead of costing the whole timeout as a "not found"); a box that hangs partly off an edge is clamped to the overlap. On an odd-sized capture the right/bottom halves own the last row/column, so every pixel is reachable through some shorthand.
 - `window` mode `geometry` reports and accepts **client-area** `x`/`y` too, so a geometry you read back can be reused as a click origin without conversion.
 - **A template can outgrow the size it was cut at; `scale_ref` fixes that.** A mirrored phone is drawn at whatever `--max-size`/`-r` happens to produce, so the same crop is a different number of pixels in the capture. Matching at 1:1 then depends on geometry, not content: on the committed 372 px capture `pkg/automation/testdata/shopee_plate_claimable.png` — every number in this bullet re-measured by `TestDocScaleMarginsAreReproducible` — the December plate scores **0.39** at 1:1 (correlation 0.18) and **0.91** (correlation 0.93) at the correct ×0.545 = 372/682, and no threshold bridges that gap. Say which frame the crop came from and the matcher resamples it to the frame it is looking at:
@@ -322,6 +337,17 @@ Consequences worth knowing:
   ```
 
   The factor is `captured width / scale_ref` — computed against the **whole** capture, so `region: TR` narrows the search without changing the scale. Shrink uses a box average; an interpolator without a pre-filter aliases at these sizes and loses most of the score while still finding the right pixel (`TestAreaScaleIsAreaWeighted`). Reported coordinates stay in the capture's space, so `x: -1` still clicks the middle of what was found, and `Match found …` logs `template resampled x0.545`. Omitted or 0 means 1:1, exactly as before. A factor outside the plausible band **0.4–2.5** — a typo'd `scale_ref: 68` on a 1080 px capture is x15.9, not a resized mirror — is refused with an error and the step fails immediately (a permanent match error: polling stops rather than burning the timeout), instead of degrading to a quiet 1:1 miss; the matcher's own last line of defence (`checkScale`) additionally refuses any factor outside **0.25–4.0** and any resample that would make the template bigger than the image it is searched in, per axis (the region crop when `region:` narrows the search, the whole capture otherwise). Both the 1:1 and the resampled pass are run and the **better score** acts, so a resample that merely clears the threshold cannot discard a sharper 1:1 match (an exact tie keeps 1:1); the `scale` in the log, the step data and the HTTP response is always the factor of the pass that produced the returned match.
+
+- **`auto_scale: true` finds a crop whose original size you do not know.** `scale_ref` is the exact correction, and it needs a number you may not have: the crop can come from a scaled preview, another monitor, or a mirror that got resized since. With `auto_scale`, the step first matches at 1:1 and at the declared factor, and only if both miss does the matcher re-measure the template at every size of a fixed ladder — x0.5 to x2.0, rungs x1.12 apart — and keep the best (`TestAutoScaleFindsACropOfUnknownSize`, `TestAutoScaleEngineClicksAPlateOfUnknownSize`):
+
+  ```yaml
+  image: templates/surprise_button.png
+  auto_scale: true        # after a miss: search x0.5..x2.0 and take the best size
+  ```
+
+  The size is decided on a coarse grid first and the winner's bracket is then narrowed by golden section at full resolution, because the score curve is steep: on the 0.7x test scene a rung 1% off the true factor still costs several points, and a rung 12% off loses the threshold outright. Cost is ~10 exact passes per probe **on a miss** and nothing on a hit, which is why the exact pass goes first and why a step that never matches is the expensive case. Both `scale_ref` and `auto_scale` are legal together: the declared factor is the first hypothesis and the ladder is the fallback, so a mirror resized off the number the script named keeps working. A `scale_ref` outside the plausible band is still a permanent error and is never swept over. The winning factor is logged (`template resampled x1.404`), returned as `scale`, and a miss reports the size of its closest attempt. Because the sweep maximises the score over size, it also widens the door for a false positive: a state that must stay below the threshold at 1:1 can clear it at another size, so keep the region narrow and prefer `scale_ref` when you know the number.
+
+- **`zen-cap template-check` says why a template missed.** A miss has four causes — wrong size, wrong content, covered by something else, genuinely absent — and the run's log shows one score, which is how a threshold ends up lowered onto the wrong button. The command grabs one frame (no input, no focus change, no pipeline), runs the engine's own matcher over the size band, and prints the curve, the click point, the `scale_ref` worth pinning, and which cause it is. `-cut X,Y,W,H -o templates/x.png` crops the LIVE frame instead, which is the deterministic way to make a template: the crop is then at the capture's scale by construction.
 
 - **Only windows with pixels are candidates, and the largest match wins.** SDL2, GTK and friends map a 1x1 `InputOnly` helper window carrying the same `WM_CLASS` as the real window, and on a display without a window manager (any `Xvfb`) that helper is enumerated *before* the visible one. `window: {class: scrcpy}` therefore resolves by area, not by first match, and `InputOnly` windows are excluded from every listing.
 - **A window-scoped run reads the part of the window that is on screen.** X can only return pixels it is displaying: `GetImage` of a rectangle that leaves the visible region is an error, not a partial read (FFmpeg renders it as `failed to read frame: Permission denied`, which is not a permission problem). When the client rectangle does not fit the screen, zen-cap reads the visible part and pastes it into a client-sized canvas, so coordinates keep their meaning; the pixels that are not displayed come back black and nothing drawn there can be found. A window taller than its screen — a portrait phone mirrored into a 1024x768 `Xvfb` — hits this on every frame, and says so once:
@@ -1002,6 +1028,29 @@ zen-cap windows -display :55
 zen-cap windows -class scrcpy -json
 zen-cap windows -all            # include unmapped (minimized) windows
 ```
+
+`zen-cap template-check` diagnoses one template against one live frame — the sizes it was
+tried at, the score of each, where a click would land, and the `scale_ref` to pin. Pixels
+only: no click, no key, no focus change, no pipeline (no clipboard, no upload, no
+notification). `--cut X,Y,W,H -o PATH` writes a crop of the live frame as a template, so a
+crop can never be at the wrong scale:
+
+```bash
+zen-cap template-check templates/save_december_crop.png -d :55 -class scrcpy -region TR
+zen-cap template-check crop.png -d :55 -scale-ref 682 -similarity 0.85   # the size a wrong scale_ref implies
+zen-cap template-check -cut 330,100,110,42 -o automations/templates/plate.png -d :55 -class scrcpy
+```
+
+Exit status is non-zero when the crop was not found, so a wrapper can refuse to start a
+bot on a template that does not match.
+
+The capture side of that loop is `au_check` (in `../zen-bashrc/src/32_automation.sh`), which
+grabs the mirror window's CLIENT rectangle — the pixels a window-scoped run captures — and
+shows it unscaled. A region crop dragged over it is therefore at capture scale, and matches
+with no `scale_ref` and no size search. `au_tpl <crop.png>` is the same command with `:55`
+and `scrcpy` filled in. Two things break that agreement, and both say so: `au_check 55
+full` (the whole virtual screen, scaled to fit the desktop: the note names the factor) and a
+mirror resized after the crop was cut (`auto_scale: true` searches for it again).
 
 `zen-cap automation-run` executes one script with no picker GUI, which is what a
 wrapper (or a systemd unit) needs for an unattended bot:

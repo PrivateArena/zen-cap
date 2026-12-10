@@ -40,6 +40,27 @@ const (
 // pkg/automation/finder.go's maxScaleFactor.)
 const MaxScaleFactor = 4.0
 
+// The band `auto_scale: true` sweeps template resample factors over, and how that
+// sweep is paid for. auto_scale exists because a crop's size is decided twice — once
+// by whatever was on screen when it was cut (a window, a scaled preview, a phone at
+// another --max-size) and once by the frame the bot actually captures — and only one
+// of those two is a number in the script. 0.5–2.0 brackets "the mirror was resized"
+// and "the crop came from a preview or a HiDPI copy" without reaching the sizes that
+// PlausibleScale* already refuses as typos.
+//
+// AutoScaleRatio is the geometric step of the ladder (every factor is 1.12x the one
+// before, which is ~1/8 of an octave: fine enough that a text crop never loses more
+// than a few points of score between two rungs, coarse enough that the band costs 13
+// passes instead of 60). AutoScaleStride is the coarse grid step of the ranking pass:
+// ranking scales does not need the exact pixel, and the stride makes the sweep about
+// 9x cheaper; the winner is then re-measured at full resolution.
+const (
+	AutoScaleMin    = 0.5
+	AutoScaleMax    = 2.0
+	AutoScaleRatio  = 1.12
+	AutoScaleStride = 3
+)
+
 // MinTemplateWidth is a LINT HEURISTIC, not an engine rule: the matcher never
 // refuses a template for being narrow. What the engine actually requires is in
 // pkg/automation/finder.go's checkScale (:204-219) — the resampled template
