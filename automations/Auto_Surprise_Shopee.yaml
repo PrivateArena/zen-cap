@@ -196,7 +196,7 @@ steps:
       #    pause; a miss costs nothing but the probe.
       - action: if_found
         type: image
-        target: templates/surprise_button.png
+        target: templates/surprise_button2.png
         region: TR
         similarity: 0.85
         auto_scale: true
