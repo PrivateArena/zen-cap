@@ -147,22 +147,22 @@ steps:
       #    button is a plain "Đã hiểu" pill: clicking it when it is not there is
       #    impossible (this is a find, not a blind click), and clicking it when it is
       #    there only dismisses a dialog that has already been claimed.
-      # - action: if_found
-      #   type: image
-      #   target: templates/reward_got_it.png
-      #   similarity: 0.85
-      #   auto_scale: true
-      #   # Short: this is a "is a dialog up right now?" question, and a miss costs the
-      #   # size sweep on every probe.
-      #   wait_timeout: 1s
-      #   steps:
-      #     - action: click
-      #       x: -1
-      #       y: -1
-      #       button: left
-      #     # The dialog redraws the page underneath; do not probe the old frame.
-      #     - action: wait
-      #       duration: 3s
+      - action: if_found
+        type: image
+        target: templates/reward_got_it.png
+        similarity: 0.85
+        auto_scale: true
+        # Short: this is a "is a dialog up right now?" question, and a miss costs the
+        # size sweep on every probe.
+        wait_timeout: 1s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          # The dialog redraws the page underneath; do not probe the old frame.
+          - action: wait
+            duration: 3s
       # 2. The surprise plate, top-right. A miss here is the normal answer: the reward is
       #    not up yet, and the swipe below moves on to the next live video.
       - action: if_found
@@ -188,19 +188,19 @@ steps:
           - action: wait
             duration: 3s
       # 2b. The dialog the claim just opened (or one a human left there).
-      # - action: if_found
-      #   type: image
-      #   target: templates/reward_got_it.png
-      #   similarity: 0.85
-      #   auto_scale: true
-      #   wait_timeout: 1s
-      #   steps:
-      #     - action: click
-      #       x: -1
-      #       y: -1
-      #       button: left
-      #     - action: wait
-      #       duration: 2s
+      - action: if_found
+        type: image
+        target: templates/reward_got_it.png
+        similarity: 0.85
+        auto_scale: true
+        wait_timeout: 1s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          - action: wait
+            duration: 2s
 
 
       # 4. The plate is often up the moment a scene arrives, so look again before the long
