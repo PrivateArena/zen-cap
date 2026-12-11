@@ -106,10 +106,25 @@ steps:
   - action: loop
     forever: true
     steps:
-      - action: click
-        x: 120
-        y: 120
-        button: right
+      # Trap guard, first thing every iteration: a tap on a plate that is not claimable
+      # yet redirects to the PHẦN THƯỞNG overview page. That page is not a video — the
+      # phone may sleep on it and the run loses the stream. Detect the overview's banner
+      # (cut from a 456 px mirror frame; scores 1.00 on the trap page, 0.35 on the live
+      # page) and leave with the right click verified to escape it. This replaces the
+      # blind right click that fired on every page, every iteration.
+      - action: if_found
+        type: image
+        target: templates/trap_banner.png
+        similarity: 0.85
+        scale_ref: 456
+        wait_timeout: 1s
+        steps:
+          - action: click
+            x: 120
+            y: 120
+            button: right
+          - action: wait
+            duration: 3s
 
 
 
@@ -178,15 +193,28 @@ steps:
             x: -1
             y: -1
             button: left
-          - action: click
-            x: 120
-            y: 120
-            button: right
           # Let the reward dialog finish animating in, then close it BELOW, before the
           # flick: a swipe under an open dialog is swallowed by the dialog and the scene
           # does not change, which would leave the loop clicking the same page forever.
           - action: wait
             duration: 3s
+          # The tap either opened the reward dialog (the reward_got_it step below closes
+          # it) or hit a plate that was not claimable and landed on the PHẦN THƯỞNG trap
+          # page. Only the second outcome needs the escape, so detect it instead of
+          # right-clicking blind on every plate tap.
+          - action: if_found
+            type: image
+            target: templates/trap_banner.png
+            similarity: 0.85
+            scale_ref: 456
+            wait_timeout: 1s
+            steps:
+              - action: click
+                x: 120
+                y: 120
+                button: right
+              - action: wait
+                duration: 3s
       # 2b. The dialog the claim just opened (or one a human left there).
       - action: if_found
         type: image
@@ -217,10 +245,22 @@ steps:
             x: -1
             y: -1
             button: left
-          - action: click
-            x: 120
-            y: 120
-            button: right
+          # Same guard as the first plate step: this tap is the last action before the
+          # 15 s pause, and a trap page left sitting through it is a trap page the phone
+          # may sleep on.
+          - action: if_found
+            type: image
+            target: templates/trap_banner.png
+            similarity: 0.85
+            scale_ref: 456
+            wait_timeout: 1s
+            steps:
+              - action: click
+                x: 120
+                y: 120
+                button: right
+              - action: wait
+                duration: 3s
       # The pace of the whole loop: one scene every ~20 s, which is the interval the reward
       # timer is measured against. A miss costs the same idle time as a hit; without this
       # wait the loop would sweep the feed every couple of seconds instead of watching it.
