@@ -106,60 +106,12 @@ steps:
   - action: loop
     forever: true
     steps:
-      # 1. A reward dialog left on screen covers the plate, so it is closed first. Its
-      #    button is a plain "Đã hiểu" pill: clicking it when it is not there is
-      #    impossible (this is a find, not a blind click), and clicking it when it is
-      #    there only dismisses a dialog that has already been claimed.
-      - action: if_found
-        type: image
-        target: templates/reward_got_it.png
-        similarity: 0.85
-        auto_scale: true
-        # Short: this is a "is a dialog up right now?" question, and a miss costs the
-        # size sweep on every probe.
-        wait_timeout: 1s
-        steps:
-          - action: click
-            x: -1
-            y: -1
-            button: left
-          # The dialog redraws the page underneath; do not probe the old frame.
-          - action: wait
-            duration: 3s
-      # 2. The surprise plate, top-right. A miss here is the normal answer: the reward is
-      #    not up yet, and the swipe below moves on to the next live video.
-      - action: if_found
-        type: image
-        target: templates/surprise_button.png
-        region: TR
-        similarity: 0.85
-        auto_scale: true
-        # Poll for up to 2 s, then branch.
-        wait_timeout: 2s
-        steps:
-          - action: click
-            x: -1
-            y: -1
-            button: left
-          # Let the reward dialog finish animating in, then close it BELOW, before the
-          # flick: a swipe under an open dialog is swallowed by the dialog and the scene
-          # does not change, which would leave the loop clicking the same page forever.
-          - action: wait
-            duration: 3s
-      # 2b. The dialog the claim just opened (or one a human left there).
-      - action: if_found
-        type: image
-        target: templates/reward_got_it.png
-        similarity: 0.85
-        auto_scale: true
-        wait_timeout: 1s
-        steps:
-          - action: click
-            x: -1
-            y: -1
-            button: left
-          - action: wait
-            duration: 2s
+      - action: click
+        x: 120
+        y: 120
+        button: right
+
+
 
       # 3. Change the scene: a flick from near the bottom of the phone to the top, which is
       #    the same slide slide_monthly.ascr drove from Actiona.
@@ -182,15 +134,74 @@ steps:
       #    shortening the duration, and watch `Mirror window is WxH` — a 22% end point is a
       #    different number of pixels on a 768 px screen than on a 1120 px one.
       - action: drag
-        x: 58%
-        y: 80%
-        x2: 58%
-        y2: 22%
-        duration: 350ms
+        x: 88%
+        y: 90%
+        x2: 88%
+        y2: 0%
+        duration: 450ms
 
       # The new live page has to load before its plate can be seen.
       - action: wait
         duration: 5s
+      # 1. A reward dialog left on screen covers the plate, so it is closed first. Its
+      #    button is a plain "Đã hiểu" pill: clicking it when it is not there is
+      #    impossible (this is a find, not a blind click), and clicking it when it is
+      #    there only dismisses a dialog that has already been claimed.
+      # - action: if_found
+      #   type: image
+      #   target: templates/reward_got_it.png
+      #   similarity: 0.85
+      #   auto_scale: true
+      #   # Short: this is a "is a dialog up right now?" question, and a miss costs the
+      #   # size sweep on every probe.
+      #   wait_timeout: 1s
+      #   steps:
+      #     - action: click
+      #       x: -1
+      #       y: -1
+      #       button: left
+      #     # The dialog redraws the page underneath; do not probe the old frame.
+      #     - action: wait
+      #       duration: 3s
+      # 2. The surprise plate, top-right. A miss here is the normal answer: the reward is
+      #    not up yet, and the swipe below moves on to the next live video.
+      - action: if_found
+        type: image
+        target: templates/surprise_button2.png
+        region: TR
+        similarity: 0.85
+        auto_scale: true
+        # Poll for up to 2 s, then branch.
+        wait_timeout: 2s
+        steps:
+          - action: click
+            x: -1
+            y: -1
+            button: left
+          - action: click
+            x: 120
+            y: 120
+            button: right
+          # Let the reward dialog finish animating in, then close it BELOW, before the
+          # flick: a swipe under an open dialog is swallowed by the dialog and the scene
+          # does not change, which would leave the loop clicking the same page forever.
+          - action: wait
+            duration: 3s
+      # 2b. The dialog the claim just opened (or one a human left there).
+      # - action: if_found
+      #   type: image
+      #   target: templates/reward_got_it.png
+      #   similarity: 0.85
+      #   auto_scale: true
+      #   wait_timeout: 1s
+      #   steps:
+      #     - action: click
+      #       x: -1
+      #       y: -1
+      #       button: left
+      #     - action: wait
+      #       duration: 2s
+
 
       # 4. The plate is often up the moment a scene arrives, so look again before the long
       #    pause; a miss costs nothing but the probe.
@@ -206,7 +217,10 @@ steps:
             x: -1
             y: -1
             button: left
-
+          - action: click
+            x: 120
+            y: 120
+            button: right
       # The pace of the whole loop: one scene every ~20 s, which is the interval the reward
       # timer is measured against. A miss costs the same idle time as a hit; without this
       # wait the loop would sweep the feed every couple of seconds instead of watching it.

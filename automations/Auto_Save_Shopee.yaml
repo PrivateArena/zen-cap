@@ -94,7 +94,7 @@ steps:
     steps:
       - action: if_found
         type: image
-        target: templates/save_december_crop.png
+        target: templates/tap_to_receive.png
         # Top-right quadrant only: the coin plate lives there, it is what the old
         # script could see through its -350,300 window crop, and a TR search reads
         # half the width and half the height of the frame — on the 372x767 capture
