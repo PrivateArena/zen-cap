@@ -16,6 +16,11 @@
           "type": "object"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -57,6 +62,11 @@
           "type": "integer"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -94,6 +104,11 @@
       "action": "clipboard",
       "category": "system",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -141,6 +156,11 @@
           "default": "left",
           "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
           "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -196,6 +216,11 @@
           "description": "File path.",
           "name": "target",
           "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -256,6 +281,11 @@
         {
           "description": "Button for `then: click`.",
           "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -347,6 +377,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -418,6 +453,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -444,6 +484,11 @@
           "default": "left",
           "description": "Which button: left, middle, right, or a raw X button number such as \"8\" (browser Back).",
           "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -483,6 +528,11 @@
           "description": "true = when the exact (or scale_ref-resampled) pass misses, re-measure the crop at every size of a fixed ladder (x0.5 to x2.0, ~x1.12 apart) and take the best score. Use it when you know what the button looks like but not at what size the crop was taken; use scale_ref when you do know, because a known factor is exact where a sweep is a search. A miss pays the ladder on every probe; a hit costs nothing extra. The size that won is logged, returned in the step data and reported by `zen-cap template-check`. Widens false positives: a plate that must stay below threshold at 1:1 can clear it at another size, so keep the region narrow.",
           "name": "auto_scale",
           "type": "bool"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
         },
         {
           "default": "0.9",
@@ -607,6 +657,11 @@
           "type": "integer"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "Run otherwise.",
           "name": "else",
           "type": "array"
@@ -650,6 +705,11 @@
           "name": "window",
           "required": true,
           "type": "object"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
         },
         {
           "description": "Run otherwise.",
@@ -711,6 +771,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -733,6 +798,11 @@
       "action": "log",
       "category": "system",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -766,6 +836,11 @@
       "action": "loop",
       "category": "flow",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "default": "1",
           "description": "Iterations.",
@@ -806,6 +881,11 @@
       "category": "pointer",
       "fields": [
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -838,6 +918,11 @@
       "action": "notify",
       "category": "system",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -876,6 +961,11 @@
         {
           "description": "Button for `then: click`.",
           "name": "button",
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -976,6 +1066,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -1015,6 +1110,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -1048,6 +1148,11 @@
       "action": "screenshot",
       "category": "vision",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -1114,6 +1219,11 @@
           "type": "integer"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -1146,6 +1256,11 @@
       "action": "stop",
       "category": "flow",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -1187,6 +1302,11 @@
           "type": "integer"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "default": "12ms",
           "description": "Per-key delay.",
           "name": "delay",
@@ -1222,6 +1342,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -1249,6 +1374,11 @@
       "action": "wait",
       "category": "waiting",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "default": "1s",
           "description": "How long.",
@@ -1299,6 +1429,11 @@
         {
           "description": "#rrggbb, for wait_for pixel.",
           "name": "color",
+          "type": "string"
+        },
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
           "type": "string"
         },
         {
@@ -1405,6 +1540,11 @@
           "type": "string"
         },
         {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
+        {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
           "type": "bool"
@@ -1453,6 +1593,11 @@
       "action": "window_state",
       "category": "vision",
       "fields": [
+        {
+          "description": "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`).",
+          "name": "comment",
+          "type": "string"
+        },
         {
           "description": "false = the engine skips this step without running it (the editor's checkbox). Default true.",
           "name": "enabled",
@@ -1542,6 +1687,11 @@
     {
       "description": "Shell command for `run`.",
       "name": "command",
+      "type": "string"
+    },
+    {
+      "description": "Authoring note shown by the editor; the engine ignores it.",
+      "name": "comment",
       "type": "string"
     },
     {

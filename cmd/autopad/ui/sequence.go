@@ -527,27 +527,44 @@ func (u *UI) rowKeySummary(r project.Row) string {
 // the description is the sentence the tooltip already carries).
 const seqDescMin unit.Dp = 80
 
-// seqDesc lays the step's summary into the width the row has left, with a
-// REAL ellipsis measured against this very shaper (truncateWidth, the one
-// chrome_test pins) — never the shaper's own truncator, which is what let
-// the tail of a long description run into the right-aligned digest. With
-// tip set, the full sentence hangs on this widget; seqRow sets it only when
-// there is no digest to hang it on instead.
+// seqDesc lays the step's comment (or, when it has none, the catalog summary)
+// into the width the row has left, with a REAL ellipsis measured against this
+// very shaper (truncateWidth, the one chrome_test pins) — never the shaper's
+// own truncator, which is what let the tail of a long description run into the
+// right-aligned digest. With tip set, the full sentence hangs on this widget;
+// seqRow sets it only when there is no digest to hang it on instead. A step
+// that carries a `comment:` gets a markdown card on hover REGARDLESS — the
+// row shows one flattened line, and the note may be many.
 func (u *UI) seqDesc(gtx layout.Context, row project.Row, tip bool) layout.Dimensions {
 	pal := u.pal
 	avail := gtx.Constraints.Max.X
-	if avail < gtx.Dp(seqDescMin) || row.Summary == "" {
+	if avail < gtx.Dp(seqDescMin) {
 		return layout.Dimensions{}
 	}
-	text := truncateWidth(row.Summary, avail, func(s string) int {
+	// the step's own note outranks the catalog sentence: the comment says why
+	// THIS step exists, and the summary it displaces stays reachable on the
+	// digest's tooltip (seqRow) and in the palette.
+	shown, source, isComment := row.Summary, row.Summary, false
+	if row.Comment != "" {
+		if p := mdPlainLine(row.Comment); p != "" {
+			shown, source, isComment = p, row.Comment, true
+		}
+	}
+	if shown == "" {
+		return layout.Dimensions{}
+	}
+	text := truncateWidth(shown, avail, func(s string) int {
 		return u.measureText(gtx, font.Font{}, SizeMeta, s)
 	})
 	if text == "" {
 		return layout.Dimensions{}
 	}
 	draw := u.lblMeta(text, pal.Muted).Layout
-	if tip {
-		draw = u.tip("seq:"+row.Ref.String(), row.Summary, draw)
+	switch {
+	case isComment:
+		draw = u.mdTip("seqc:"+row.Ref.String(), source, draw)
+	case tip:
+		draw = u.tip("seq:"+row.Ref.String(), source, draw)
 	}
 	return draw(gtx)
 }
@@ -647,7 +664,7 @@ func (u *UI) seqRow(gtx layout.Context, i int, row project.Row, labels map[strin
 		// the description: laid into the space that is left AFTER the digest
 		// has been measured and reserved (seqDesc, measure-first). When there is
 		// no digest to make room for, the description carries the tooltip itself.
-		if row.Summary != "" {
+		if row.Summary != "" || row.Comment != "" {
 			cells = append(cells,
 				layout.Rigid(layout.Spacer{Width: Space.SM}.Layout),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {

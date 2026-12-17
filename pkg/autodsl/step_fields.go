@@ -335,6 +335,19 @@ func scalarNode(tag, value string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value}
 }
 
+// textNode is scalarNode for free text: a value carrying a newline (a `comment`
+// typed into the editor's wrapping box) asks for the literal-block style so the
+// file keeps the line breaks readable. yaml.v3 falls back to quoting on its own
+// when the content cannot be represented as a block (a CR, a line-final space —
+// measured), so this never corrupts a value; it only picks a style.
+func textNode(value string) *yaml.Node {
+	n := scalarNode("!!str", value)
+	if strings.Contains(value, "\n") {
+		n.Style = yaml.LiteralStyle
+	}
+	return n
+}
+
 // fieldDiag is a diagnostic about one field of a step this function has never
 // seen. Ref/Line/Column stay zero and ListIndex is -1 ("attached to no step
 // list", diag.go): the caller knows the Ref and fills them in before showing
@@ -445,7 +458,7 @@ func ParseFieldValue(wire string, spec FieldSpec, raw string) (*yaml.Node, Diagn
 		// fields are all string-typed or interface{} (interp.go), so !!str is
 		// the node that keeps the bytes (an !!int node holding "${w}" is a
 		// decode error, not a number).
-		return scalarNode("!!str", v), diags
+		return textNode(v), diags
 	}
 
 	switch kind {
@@ -559,7 +572,7 @@ func ParseFieldValue(wire string, spec FieldSpec, raw string) (*yaml.Node, Diagn
 	// keep EVERY byte the operator typed — a `type` step's trailing space is
 	// payload, and trimming it here would be the silent rewrite rule 2 forbids.
 	// (An all-whitespace buffer is the cleared-editor case, handled above.)
-	return scalarNode("!!str", raw), nil
+	return textNode(raw), nil
 }
 
 // valueCheckApplies reports whether a `${…}` value replaced a check this

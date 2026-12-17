@@ -142,6 +142,14 @@ from the watcher (AGENTS.md "Dev loop", plan P1).
   fixed field set — `autodsl.Interpolable()` — so `x: "${cx}"` is fine and `scale_ref: "${w}"` is an
   **error** the form refuses to commit, not a value that silently becomes 0 — `ParseFieldValue`
   (`pkg/autodsl/step_fields.go:381`) returns `uninterpolable` and no node (plan F16).
+* **Step comments.** Any step may carry `comment:` — an authoring note the engine ignores and the editor
+  owns. The sequence row shows its first line (markdown flattened) where the catalog sentence would sit,
+  and hovering that text opens a card that renders the note: hard line breaks, `#` headings, `-`/`1.`
+  lists, `>` quotes, `**bold**`, `code`, links (`ui/markdown.go`, `ui/chrome.go` `mdTip`). In the
+  inspector the `comment:` box is the form's only multi-line editor: Enter inserts a newline there
+  (every other text row still commits on Enter), and a value with line breaks is written back as a
+  YAML literal block (`pkg/autodsl/step_fields.go` `textNode`). Unlike a `#` head comment, the note
+  travels WITH its step through reorder and delete — that is the whole reason the field exists.
 * **"moves the pointer".** Every palette row whose action has `injects_input: true` carries that chip
   (`ui/palette.go:398`). It means: when this step runs, XTEST moves your cursor or types. It says nothing
   about whether the step will run — that is `enabled` and `when`.

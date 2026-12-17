@@ -957,6 +957,21 @@ Any step can carry `enabled: false` to make the engine skip it without running i
 ```
 This applies to **both transports**: YAML scripts and `POST /automation/exec` / `/automation/run` request bodies honour it alike (`GET /automation/actions` advertises the field). Note the two documented consequences: a disabled step keeps its `label`, so a `goto` to it still resolves and resumes at the *next* step; and the run trace records the skipped step as a success, exactly as the `when` skip does today.
 
+### Step comments (`comment`)
+Any step can carry `comment:` — an authoring note the editor shows and the engine ignores.
+It is the clean alternative to a `#` block above the step: the note lives inside the step's own mapping, so it travels WITH the step through reorder and delete, where a head comment stays glued to the position.
+The autopad sequence row shows the comment's first line (flattened) in place of the catalog sentence, and hovering the row opens a card that renders the rest.
+```yaml
+- action: wait
+  duration: 5s
+  comment: |
+    Why we wait:
+    - scrcpy needs a moment to settle
+    - measured: **5s** is enough
+```
+Multi-line values are written back as YAML literal blocks (`comment: |-`), and the viewer renders a small markdown subset: `#` headings, `-`/`*`/`1.` lists, `>` quotes, `**bold**`, `` `code` ``, `[label](url)`.
+The engine never reads the field, which means a note may quote a `${placeholder}` as prose without the linter refusing it.
+
 ### Control Flow Jumps (`label` and `goto`)
 You can define custom execution labels and jump to them conditionally or unconditionally, enabling loops, retries, and custom branches.
 

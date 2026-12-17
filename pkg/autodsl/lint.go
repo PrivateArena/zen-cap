@@ -401,7 +401,9 @@ func (c *linter) ruleName(field string) string {
 // `call` step's arguments go through evaluateValue, which calls Interpolate
 // itself (eval.go), so they are dynamic by design even though InterpolateStep
 // never touches them.
-var dynamicScanExcluded = map[string]bool{"value": true, "args": true}
+// `comment` is excluded because the engine reads NOTHING from it: a note that
+// quotes a `${placeholder}` as prose must not become an Error.
+var dynamicScanExcluded = map[string]bool{"value": true, "args": true, "comment": true}
 
 func (c *linter) interpolationScan(st Step, r Ref, context []string, idx int) {
 	t := reflect.TypeOf(st)

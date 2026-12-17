@@ -29,6 +29,7 @@ package ui
 import (
 	"image"
 	"image/color"
+	"strings"
 	"time"
 
 	"gioui.org/f32"
@@ -552,6 +553,27 @@ func (u *UI) tip(id, text string, w layout.Widget) layout.Widget {
 	if text == "" {
 		return w
 	}
+	return u.hoverSite(id, w, func(gtx layout.Context, pos image.Point) {
+		u.drawTip(gtx, pos, text)
+	})
+}
+
+// mdTip is tip for a step's `comment:`: the hover card renders the markdown
+// subset of markdown.go (hard line breaks, headings, lists, bold, code) in
+// stead of the plain wrapped label. Blank markdown is "no tooltip".
+func (u *UI) mdTip(id, markdown string, w layout.Widget) layout.Widget {
+	if strings.TrimSpace(markdown) == "" {
+		return w
+	}
+	return u.hoverSite(id, w, func(gtx layout.Context, pos image.Point) {
+		u.drawMdTip(gtx, pos, parseMarkdown(markdown))
+	})
+}
+
+// hoverSite is the shared bookkeeping under tip and mdTip: it registers the
+// area under its own event tag, watches Enter/Move/Leave, and once the
+// pointer has rested for tipDelay it calls show at the resting position.
+func (u *UI) hoverSite(id string, w layout.Widget, show func(gtx layout.Context, pos image.Point)) layout.Widget {
 	return func(gtx layout.Context) layout.Dimensions {
 		dims := w(gtx)
 		if u.tipSites == nil {
@@ -592,7 +614,7 @@ func (u *UI) tip(id, text string, w layout.Widget) layout.Widget {
 				// the synthetic test gtx has no clock: a tooltip can never
 				// light up there, which keeps test frames deterministic.
 			case gtx.Now.Sub(site.hoverAt) >= tipDelay:
-				u.drawTip(gtx, site.pos, text)
+				show(gtx, site.pos)
 			default:
 				gtx.Execute(op.InvalidateCmd{At: site.hoverAt.Add(tipDelay)})
 			}

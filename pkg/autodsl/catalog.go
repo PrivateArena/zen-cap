@@ -118,6 +118,12 @@ var commonFields = []FieldSpec{
 	// so no required field and no first validation error can move: validation
 	// iterates ActionDoc's DECLARATION order, which never sees commonFields).
 	{Name: "enabled", Type: "bool", Description: "false = the engine skips this step without running it (the editor's checkbox). Default true."},
+	// `comment` is the clean alternative to a `#` block above the step: it
+	// travels WITH the step through reorder/delete (a head comment does not —
+	// it stays glued to the position, see source.go's attachment notes).
+	// The engine ignores it, which is why it is in dynamicScanExcluded
+	// (lint.go): a comment may quote a `${placeholder}` as prose.
+	{Name: "comment", Type: "string", Description: "Authoring note shown by the editor (sequence row, hover card); the engine ignores it. Multi-line values are kept as YAML literal blocks; the viewer renders a markdown subset (headings, lists, **bold**, `code`)."},
 }
 
 func field(name, typ, desc string, extra ...string) FieldSpec {
@@ -510,6 +516,7 @@ var stepFieldDocs = map[string]string{
 	"model": "OCR model.", "window": "{title,class} window selector.",
 	"color": "Expected #rrggbb colour.", "tolerance": "Per-channel colour distance.",
 	"label": "Jump target for goto.", "when": "Condition guarding the step.",
+	"comment": "Authoring note shown by the editor; the engine ignores it.",
 	"enabled": "false = the engine skips this step without running it (the editor's checkbox); absent = enabled.",
 	"name":    "Variable name to store a result in.", "value": "Variable value.",
 	"args": "Arguments for `call`.", "direction": "Scroll direction.",

@@ -1,112 +1,62 @@
 # Auto Save Shopee — headless "Tap to claim" clicker.
+# Port of Actiona's autoluu.ascr (find-image at confidence 85, click, loop) to zen-cap.
+# Deliberately silent: no notify popups, no log steps; everything the run prints goes to
+# the caller's stdout.
 #
-# Port of /media/jang/home/actiona/shopee/autoluu.ascr (Actiona's
-# ActionFindImage/correlationcoefficient + ActionClick + Goto loop) to zen-cap.
-# Deliberately silent: no notify popups, no log steps, the forever loop traces one
-# line per 20 iterations. Everything the run prints goes to stdout of the caller.
+# Run:    au_save -u <adb-serial>                                # wrapper starts Xvfb + scrcpy
+#    or:  zen-cap automation-run Auto_Save_Shopee --display :55  # a display already showing the phone
+#    or:  zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
+# The scrcpy window is addressed by WM_CLASS, so the script survives a different phone.
 #
-# Run it from the shell wrapper (starts Xvfb + scrcpy, then this script):
-#     au_save -u <adb-serial>
-# or directly, against any display that already shows the phone:
-#     zen-cap automation-run Auto_Save_Shopee --display :55
-#     zen-cap automation-run Auto_Save_Shopee --class scrcpy --loop
-#
-# The scrcpy window is addressed by WM_CLASS so the script survives a different
-# phone; its title is the device model ("Pixel 3a"), which --title can override.
-#
-# THE TEMPLATE IS THE WHOLE GAME, AND IT IS *tap_to_receive.png*.
-#
-# A template has to match the state that is worth clicking, not merely something
-# stable-looking on screen. Two exhibit crops of the same plate (documentation
-# only, under docs/examples/ — no script references them) show what that means:
-#
-#   tap_to_receive.png        the claimable plate (82x23), cut from a 464 px mirror.
-#                             This is the one this script uses. It MISSES most of the
-#                             time — correctly: the plate is only claimable once per
-#                             cycle (~10 minutes), so a miss is the normal answer and
-#                             the loop is what waits for it. Measured on the committed
-#                             372 px capture: 0.92 claimable, 0.75 not-yet-claimable —
-#                             the two states straddle the 0.85 threshold.
-#   save_december_crop.png    the December plate (112x20) at scale_ref 682. Kept as a
-#                             reference: 0.91 claimable / 0.70 claimed on the same
-#                             frames. It no longer matches today's plate art.
-#   docs/examples/save_ready_label.png      the "Nhấn để nhận" label itself (96x20):
-#                             the *claimable* state's text. It scores 0.98 on the
-#                             claimable frame and 0.70 on the already-claimed one
-#                             (pkg/automation/testdata/shopee_plate_claimable.png
-#                             and shopee_plate_claimed.png; numbers re-measured by
-#                             the test TestDocScaleMarginsAreReproducible). It separates the
-#                             states only by the width of the threshold margin —
-#                             one threshold edit from tapping a finished plate,
-#                             which leaves the live stream and lands on the reward
-#                             collection page: worse than not clicking. Do not
-#                             point a script at it.
-#   docs/examples/save_unfinished_reward.png the "Xem 10 mins để nhận" label (96x20):
-#                             the *not-ready* state — 1.00 on its own frame, 0.70
-#                             on the claimable one. Same lesson, mirrored.
-#
-# A template also belongs to a SCALE. Rather than re-cutting the image whenever the
-# mirror size changes, the step names the frame the crop came from:
-#
-#   scale_ref: 464     # the frame width tap_to_receive.png was cut at
-#
-# The matcher then resamples the template to the capture it is looking at. The curve is
-# steep: 0.05 off the right factor costs more than 0.2 of score, and a scale_ref that
-# does not follow a template swap does not merely lower the score — it stops the script
-# clicking at all (682 against this crop measured 0.68 on both states).
-#
-# The mirror still has to be big enough to read, though: scale correction cannot invent
-# detail, and at a 326 px window the label text itself is gone — the corrected score
-# stayed below any usable threshold. So `au_run` asks for `--max-size
-# 1050` on a 560x1120x24 virtual screen, which keeps the plate legible and the window fully
-# on screen. Check with:
-#   zen-cap windows -class scrcpy     -> CLIENT 464x955 or larger, VISIBLE true
-# Re-cut from a live frame if you ever want a fresh crop:
-#   zen-cap screenshot -w 0x<id> -d :55 -c none -o shot.png
-#
-# Finally: do not make a *live phone* match a test assertion. The reward appears on a
-# timer, so "template found" is true or false depending on when the test runs. The lab
-# (.scratch/xvfb-lab) draws the template into a window instead, so detection and
-# clicking are verified deterministically.
+# The essays that used to live here now live in each step's `comment:` field — autopad
+# shows them on the row and in a hover card. Three rules still belong to the whole file:
+#  - Match the state that is WORTH clicking, not merely something stable-looking. The
+#    exhibit crops under docs/examples/ (save_ready_label.png, save_unfinished_reward.png)
+#    separate claimable from claimed only by the width of the threshold margin — one
+#    threshold edit from tapping a finished plate, which leaves the live stream and lands
+#    on the reward collection page. Do not point a script at them.
+#  - A template belongs to a SCALE. `scale_ref` names the frame the crop came from; 0.05
+#    off the right factor costs more than 0.2 of score, and a wrong one does not merely
+#    lower it — it stops the script clicking at all.
+#  - Keep the mirror big enough to read: scale correction cannot invent detail, and at a
+#    326 px window the label text itself is gone. Check with `zen-cap windows -class
+#    scrcpy` (CLIENT 464x955 or larger, VISIBLE true); re-cut from a live frame with
+#    `zen-cap screenshot -w 0x<id> -d :55 -c none -o shot.png`.
+# Never make a live phone satisfy a test assertion — the reward appears on a timer, so a
+# live check is true or false depending on when it runs. The lab (.scratch/xvfb-lab)
+# draws the template into a window instead, so detection and clicking verify deterministically.
 name: Auto Save Shopee
 target:
   type: x11
 window:
   class: scrcpy
 steps:
-  # An unresolved window selector degrades to absolute screen space, which on a
-  # desktop means the bot would happily click your editor. This step is a WAIT, not
-  # a hard gate: the run's target is resolved once, before step 1, and the CLI path
-  # only *warns* when that resolution fails (it runs without StrictWindow), so if
-  # scrcpy appears during this 60 s wait the round continues SCREEN-scoped — region
-  # TR and clicks measured against the whole virtual screen, not the mirror window.
-  # What keeps the run honest is the scale arithmetic (a 0.05-wrong factor scores
-  # 0.64 against this 0.85 threshold — a screen-scoped frame of the wrong width
-  # misses rather than mis-clicks) and --loop, which re-resolves the window every
-  # round; if the mirror never appears, this step times out, the round fails, and
-  # the wrapper retries.
   - action: wait_until
-    wait_for: window          # no window: here → the script's own selector
+    wait_for: window
     timeout: 60s
-  # Give scrcpy and the Shopee page time to settle before the first probe,
-  # exactly like Actiona's opening 15s pause.
+    comment: |-
+      **Resolve the mirror before any click.** No `window:` key here — `wait_for: window` checks the script's own selector (class `scrcpy`).
+      - The target is resolved ONCE, before step 1, and the CLI only *warns* when that fails (it runs without StrictWindow), so a mirror that appears DURING this wait leaves the round SCREEN-scoped: region TR and clicks measured against the whole virtual screen.
+      - Keep the mirror running before starting the bot; `--loop` re-resolves every round.
+      - The scale arithmetic is what keeps a degraded round honest: a 0.05-wrong factor scores 0.64 against this 0.85 threshold, so a screen-scoped frame of the wrong width MISSES rather than mis-clicks.
+      - If the mirror never appears, this step times out, the round fails, and the wrapper retries.
   - action: wait
     duration: 15s
+    comment: Give scrcpy and the Shopee page time to settle before the first probe — Actiona opened with the same 15 s pause.
   - action: loop
     forever: true
     steps:
-      # Trap guard, first thing every iteration: a tap on a plate that is not claimable
-      # yet redirects to the PHẦN THƯỞNG overview page. That page is not a video — the
-      # phone may sleep on it and the run loses the stream. Detect the overview's banner
-      # (cut from a 456 px mirror frame; scores 1.00 on the trap page, 0.35 on the live
-      # page) and leave with the right click verified to escape it. Detection, not a
-      # blind click: the right click only fires while the trap page is actually up.
       - action: if_found
         type: image
         target: templates/trap_banner.png
         similarity: 0.85
         scale_ref: 456
         wait_timeout: 1s
+        comment: |-
+          **Trap guard, first thing every iteration.**
+          A tap on a plate that is not claimable yet redirects to the PHẦN THƯỞNG overview page, which is not a video — the phone may sleep on it and the run loses the stream.
+          - The banner (cut from a 456 px mirror frame) scores 1.00 on the trap page, 0.35 on the live page.
+          - Detection, not a blind click: the right click fires only while the trap page is actually up — this replaced a blind right click on every page, every iteration.
         steps:
           - action: click
             x: 120
@@ -117,40 +67,27 @@ steps:
       - action: if_found
         type: image
         target: templates/tap_to_receive.png
-        # Top-right quadrant only: the coin plate lives there, it is what the old
-        # script could see through its -350,300 window crop, and a TR search reads
-        # half the width and half the height of the frame — on the 372x767 capture
-        # this bot runs against, 186x383 pixels searched instead of 372x767 (4x
-        # less work, and none of the live video or chat text can raise a false score).
         region: TR
-        # The frame width this crop was taken at, so the matcher resamples it to the
-        # mirror it is actually looking at. tap_to_receive.png was cut from a 464 px
-        # mirror frame: on the committed 372 px capture it scores 0.92 on the claimable
-        # plate and 0.75 on the not-yet-claimable one, so threshold 0.85 taps only the
-        # claimable state. The stale scale_ref: 682 left over from the December crop
-        # scored 0.68 on both and the script never clicked at all.
         scale_ref: 464
-        # Correlation-based; 0.85 matches the old confidenceMinimum=85 and sits
-        # between the two states of the plate: 0.91 for "Nhấn để nhận" (claimable)
-        # and 0.70 for "Xem 10 mins để nhận" (already claimed, do not tap) on those
-        # same committed frames — 0.99 vs 0.70 on the 464 px mirror it was tuned on.
         similarity: 0.85
-        # Poll for up to 2 s (wait_timeout is a deadline, not one pass), then branch;
-        # the 15 s wait below sets the retry pace.
         wait_timeout: 2s
+        comment: |-
+          **The plate hunt — the whole script lives or dies on the four values below, and every one is a measurement, not a guess.**
+          - `region: TR` — the coin plate lives in the top-right quadrant (it is what the old script could see through its -350,300 window crop); a TR search reads 186x383 of this bot's 372x767 capture — 4x less work, and none of the live video or chat text can raise a false score.
+          - `scale_ref: 464` — the mirror width tap_to_receive.png was cut at. On the committed 372 px capture it scores 0.92 claimable / 0.75 not-yet-claimable. A stale 682 (left over from the December crop) scored 0.68 on BOTH states and the script never clicked at all.
+          - `similarity: 0.85` — sits between the two states (0.91 "Nhấn để nhận" claimable vs 0.70 "Xem 10 mins để nhận" already-claimed) and matches Actiona's old confidenceMinimum=85.
+          - `wait_timeout: 2s` is a deadline, not one pass; the 15 s waits set the retry pace.
         steps:
           - action: click
             x: -1
             y: -1
             button: left
-          # The button is gone once claimed; give the app time to redraw before
-          # the next probe (Actiona's 15s pause).
           - action: wait
             duration: 15s
+            comment: The button is gone once claimed; give the app time to redraw before the next probe.
         else:
-          # A miss costs the same idle time as a hit. Without this the loop asks
-          # again every wait_timeout, which is 450 probes an hour of a screen that
-          # is not changing — and if the screen cannot be read at all, it becomes a
-          # stream of failure lines every couple of seconds instead of a pause.
           - action: wait
             duration: 15s
+            comment: |-
+              A miss costs the same idle time as a hit.
+              Without this wait the loop re-asks every `wait_timeout` — 450 probes an hour of a screen that is not changing — and if the screen cannot be read at all, it becomes a stream of failure lines instead of a pause.

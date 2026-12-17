@@ -71,6 +71,12 @@ type Step struct {
 	// Scripting extensions:
 	Label string `json:"label,omitempty" yaml:"label,omitempty"`
 	When  string `json:"when,omitempty" yaml:"when,omitempty"`
+	// Comment is an authoring note attached to the step: the editor shows it
+	// on the sequence row and in a hover card; the engine never reads it.
+	// A multi-line value is written back as a YAML literal block by
+	// ParseFieldValue, and the viewer renders a small markdown subset
+	// (headings, bullet/numbered lists, **bold**, `code`, > quotes).
+	Comment string `json:"comment,omitempty" yaml:"comment,omitempty"`
 	// Enabled is the editor's checkbox (§5-D4): a step with `enabled: false`
 	// is skipped by the engine — the skip lives in pkg/automation/engine.go's
 	// executeStepWithControl, which logs and returns nil without interpolating

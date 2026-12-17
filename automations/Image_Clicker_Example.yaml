@@ -8,7 +8,8 @@ steps:
     type: image
     target: templates/save_december_crop.png
     region: BL
-    similarity: 0.9            # alias of confidence; see AUTOMATION_API.md section 5
+    similarity: 0.9
+    comment: "`similarity` is an alias of `confidence` — see AUTOMATION_API.md section 5."
     wait_timeout: 1s
     steps:
       - action: log

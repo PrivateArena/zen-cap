@@ -399,6 +399,7 @@ type Row struct {
 	Action      string
 	Label       string
 	Summary     string // ActionSpecFor(action).Summary — the one-line doc
+	Comment     string // the step's own `comment:` note (multi-line markdown); "" when unset
 	Enabled     bool   // the node's `enabled:` key; Step.IsEnabled() semantics (absent = true)
 	HasChildren bool   // BranchState over steps/else, resolved THROUGH aliases (K7)
 	Worst       autodsl.Severity
@@ -418,6 +419,9 @@ func (d *Document) Rows() []Row {
 		if n := d.src.FieldNode(r, "label"); n != nil && n.Kind == yaml.ScalarNode {
 			row.Label = n.Value
 		}
+		if n := d.src.FieldNode(r, "comment"); n != nil && n.Kind == yaml.ScalarNode {
+			row.Comment = n.Value
+		}
 		if en := d.src.FieldNode(r, "enabled"); en != nil && en.Kind == yaml.ScalarNode {
 			if b, err := strconv.ParseBool(en.Value); err == nil {
 				row.Enabled = b
@@ -433,6 +437,9 @@ func (d *Document) Rows() []Row {
 				}
 				if row.Label == "" {
 					row.Label = st.Label
+				}
+				if row.Comment == "" {
+					row.Comment = st.Comment
 				}
 				row.Enabled = st.IsEnabled()
 			}

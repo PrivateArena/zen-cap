@@ -278,8 +278,12 @@ func (u *UI) syncInspectors() {
 		}
 		fe := &fieldEditor{row: row, errSev: autodsl.SeverityError}
 		fe.ed = new(widget.Editor)
-		fe.ed.SingleLine = true
-		fe.ed.Submit = true // Enter is a SubmitEvent, not a newline
+		// `comment:` is a multi-line note: its box wraps, Enter inserts a newline
+		// instead of committing, and a ParseFieldValue value that contains a
+		// line break goes out as a YAML literal block (step_fields.go). The
+		// commit is the focus-out one every other text row already has.
+		fe.ed.SingleLine = row.Wire != "comment"
+		fe.ed.Submit = fe.ed.SingleLine // Enter is a SubmitEvent, not a newline
 		fe.tag = fe.ed
 		fe.seed = nodeText(u.doc.FieldNode(u.sel, row.Wire))
 		fe.ed.SetText(fe.seed)
